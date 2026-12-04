@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
-"""same_class_rate trên chỉ mục giả bốn clip, và note ghi một phân số cùng một tên lớp."""
+"""same_class_rate trên chỉ mục giả bốn clip, và note ghi là chưa đo được."""
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import numpy as np
@@ -55,10 +56,9 @@ def test_query_that_retrieves_itself_fails():
         same_class_rate(index, catalog, search=_self)
 
 
-def test_note_records_a_fraction_and_a_class():
+def test_note_states_the_rate_is_not_measured():
     text = NOTE.read_text(encoding="utf-8")
     assert "0.0211" in text
-    import re
-
-    assert re.search(r"\d+\s*/\s*\d+", text), "note không ghi phân số"
-    assert re.search(r"\b[A-Z][a-z]+\b", text), "note không nêu tên lớp"
+    assert "0.2632" in text
+    assert "not measured" in text.casefold()
+    assert not re.search(r"\d+\s*/\s*\d+", text), "note ghi phân số khi chưa đo"

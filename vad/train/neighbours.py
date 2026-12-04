@@ -5,21 +5,25 @@ Mỗi video lấy hit đầu tiên sau khi loại chính nó, rồi đếm phầ
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 
 import numpy as np
 
-from vad.index.siglip import SiglipIndex
+from vad.index.siglip import Hit, SiglipIndex
 from vad.train.raft import Clip
+
+SearchFn = Callable[..., tuple[Hit, ...]]
 
 
 def same_class_rate(
-    index: SiglipIndex, catalog: Mapping[str, Clip], search=None
+    index: SiglipIndex, catalog: Mapping[str, Clip], search: SearchFn | None = None
 ) -> tuple[float, int, str]:
     """(fraction, n_same, worst_class). worst_class là lớp có tỷ lệ cùng lớp thấp nhất.
 
-    `search` mặc định là `index.search`. Một video không có trong catalog, hoặc truy ra
-    chính nó, thì ValueError.
+    `search` mặc định là `index.search` và phải nhận `(embedding, k, exclude_video_id)`.
+    Callable truyền vào thay thế `index.search` toàn bộ, nên nó tự phải loại video của query.
+    Hòa tỷ lệ thì lớp đứng trước theo alphabet thắng, vì khoá sắp là `(tỷ lệ, tên lớp)` tăng dần.
+    Một video không có trong catalog, hoặc truy ra chính nó, thì ValueError.
     """
     if not index.video_ids:
         raise ValueError("chỉ mục rỗng")
