@@ -4,10 +4,10 @@
 |---|---|
 | holdout_count | 161 |
 | disjointness_check | PASS (0 overlap) |
-| citation_accuracy | 0.0316 |
+| citation_accuracy | 0.0632 |
 | class_prior | 0.2632 |
-| diff | -0.2316 |
-| holdout_abstain_rate | 0.9242 |
+| diff | -0.2000 |
+| holdout_abstain_rate | 1.0000 |
 | verdict | Citation accuracy is below the class prior. Evaluation does not start. |
 
 ## Disjointness with manifests/ucf_test.csv

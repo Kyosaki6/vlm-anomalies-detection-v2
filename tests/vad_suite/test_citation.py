@@ -74,3 +74,18 @@ def test_prompt_text_lists_clips_without_role():
     assert "g1" in text and "d2" in text
     assert "golden" not in text
     assert "role" not in text
+
+
+def test_score_holdout_finds_golden_not_at_rank_one():
+    ex = {
+        "query": {"video_id": "q1", "frame_paths": ["q1.mp4"]},
+        "retrieved": [
+            {"video_id": "d1", "rank": 1, "role": "distractor"},
+            {"video_id": "g1", "rank": 2, "role": "golden"},
+        ],
+        "golden_present": True,
+        "abstain": False,
+        "target_text": "Abuse, cited from g1",
+    }
+    scored = score_holdout((ex,), lambda _: "Abuse, cited from g1")
+    assert scored["citation_accuracy"] == pytest.approx(1.0)
