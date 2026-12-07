@@ -13,9 +13,11 @@ REAL_GATE_NOTE = REPO / "notes" / "gb10-gate.md"
 
 
 def test_real_gate_note_returns_false_for_stale_dates():
+    # Mục cuối là no-go 2026-12-06. Go 2026-11-25 không còn là mục mới nhất.
     assert not gate_is_go(REAL_GATE_NOTE, "2026-11-20")
     assert not gate_is_go(REAL_GATE_NOTE, "2026-11-21")
-    assert gate_is_go(REAL_GATE_NOTE, "2026-11-25")
+    assert not gate_is_go(REAL_GATE_NOTE, "2026-11-25")
+    assert not gate_is_go(REAL_GATE_NOTE, "2026-12-06")
 
 
 def test_synthetic_go_note_returns_true(tmp_path: Path):
