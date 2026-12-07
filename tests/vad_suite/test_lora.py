@@ -90,3 +90,37 @@ def test_cli_dry_run_prints_count_and_refuses_real_run(tmp_path: Path):
     code = main(["--run", "--out-dir", str(out), "--smoke-note", str(tmp_path / "absent.md")])
     assert code == 1
     assert "peft" not in sys.modules
+
+
+def _prompt_calls_in(fn) -> list[str]:
+    """Tên hàm sinh chuỗi text trong mọi dict literal của fn. AST, không chạy GPU."""
+    import ast
+
+    names: list[str] = []
+    for node in ast.walk(fn):
+        if not isinstance(node, ast.Dict):
+            continue
+        for key, value in zip(node.keys, node.values):
+            if not isinstance(key, ast.Constant) or key.value != "text":
+                continue
+            if isinstance(value, ast.Call) and isinstance(value.func, ast.Name):
+                names.append(value.func.id)
+            else:
+                names.append("<not a call>")
+    return names
+
+
+def test_train_step_and_grade_step_call_prompt_text():
+    """Bước train và bước chấm phải gọi cùng một hàm. Lệch hàm là lặp lỗi prompt-gap."""
+    import ast
+
+    tree = ast.parse((ROOT / "scripts" / "train_lora.py").read_text(encoding="utf-8"))
+    gpu = next(
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef) and node.name == "_gpu_step"
+    )
+    nested = {
+        node.name: node for node in gpu.body if isinstance(node, ast.FunctionDef)
+    }
+    assert _prompt_calls_in(nested["step"]) == ["prompt_text"]
+    assert _prompt_calls_in(nested["generate"]) == ["prompt_text"]

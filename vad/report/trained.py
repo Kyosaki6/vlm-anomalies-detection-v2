@@ -52,8 +52,10 @@ def render_section(
             f"not run (citation accuracy {_percent(accuracy)}%, "
             f"class prior {_percent(prior)}%)"
         )
+        outcome = "Lượt holdout không vượt class prior, nên đánh giá 290 video không được chạy."
     else:
         r3 = _measured_cell(trained, "R3")
+        outcome = "Lượt holdout vượt class prior, nên đánh giá 290 video đã chạy."
     cells = {
         "A4c": _measured_cell(a4c, "A4c"),
         "A6": _measured_cell(a6, "A6"),
@@ -67,8 +69,7 @@ def render_section(
         "",
         "Fork này đã được huấn luyện bằng Berkeley RAFT "
         f"({ARXIV_ID}): mô hình trích các clip láng giềng rồi buộc phải trích dẫn "
-        "đúng clip trước khi gọi tên lớp. Lượt holdout không vượt class prior, nên "
-        "đánh giá 290 video không được chạy.",
+        f"đúng clip trước khi gọi tên lớp. {outcome}",
         "",
         "| Mã | ROC-AUC (%) [95% CI] |",
         "|---|---|",
