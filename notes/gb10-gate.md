@@ -129,3 +129,19 @@ The box is offline. Nothing on it was read, so nothing is launched.
 | Verdict | **no-go** |
 
 The 2026-11-25 go is another day, so it does not cover this launch. Todo 2 of `notes/2026-12-06-retrain-plan.md` stays blocked. Nobody polls the GPU in a loop. Re-run the reading from a machine that can reach the box, write a new section below this one, and only a same-day `go` unblocks the retrain.
+
+## 2026-12-07 go
+
+The box answers again. Two readings, ten minutes apart, both empty.
+
+| Field | Value |
+|---|---|
+| Timestamp | 2026-12-07T18:40:41+07:00, read from the box (`date -Iseconds`) |
+| Host | `aitopatom-d4ac`, reached as `gx10@100.104.163.47` port 22 |
+| GPU util | 0% |
+| Temperature | 41 C |
+| Memory | `[N/A]` (GB10 unified memory). Host `free -h`: 121 GiB total, 118 GiB available |
+| Resident PIDs | none. `nvidia-smi --query-compute-apps` returned no rows |
+| Verdict | **go** |
+
+First reading 2026-12-07T18:30:37+07:00 was the same: 0%, 40 C, no compute process, 118 GiB available. The 10-minute bar is the gap between the two readings, not a polling loop. This go covers the retrain in `notes/2026-12-06-retrain-plan.md` todo 2 only. One job. No second launch off this line.
