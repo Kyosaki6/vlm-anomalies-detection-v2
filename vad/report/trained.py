@@ -37,23 +37,30 @@ def render_section(
     a4c: Mapping[str, float],
     a6: Mapping[str, float],
     holdout: Mapping[str, float],
+    trained: Mapping[str, float] | None = None,
 ) -> str:
     """Mục tiếng Việt. Đoạn đầu nói fork đã huấn luyện và nêu Berkeley RAFT.
 
     Không ghi 'zero-shot': lần chạy này đã train. Không bịa CI cho R3.
+    `trained` là dict đã đọc từ results/trained/R3.json. None -> ô R3 vẫn
+    'not run'. Hàm không đọc file.
     """
     accuracy = _holdout_number(holdout, "citation_accuracy")
     prior = _holdout_number(holdout, "class_prior")
+    if trained is None:
+        r3 = (
+            f"not run (citation accuracy {_percent(accuracy)}%, "
+            f"class prior {_percent(prior)}%)"
+        )
+    else:
+        r3 = _measured_cell(trained, "R3")
     cells = {
         "A4c": _measured_cell(a4c, "A4c"),
         "A6": _measured_cell(a6, "A6"),
         "R0": NOT_MEASURED,
         "R1": NOT_MEASURED,
         "R2": NOT_MEASURED,
-        "R3": (
-            f"not run (citation accuracy {_percent(accuracy)}%, "
-            f"class prior {_percent(prior)}%)"
-        ),
+        "R3": r3,
     }
     body = [
         "# Lần chạy đã huấn luyện",
