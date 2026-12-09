@@ -14,11 +14,23 @@ from vad.verify.qwen3_soft import (
     Qwen3SoftVerifier,
     SoftClipVerdict,
     fuse_three_way,
+    fuse_vlm_residual,
     plan_peak_centered_clips,
     project_vlm_scores_with_decay,
     tune_three_way_weights,
     yes_no_probability,
 )
+
+
+def test_fuse_vlm_residual_preserves_unevaluated_normal_frames():
+    base = np.full(40, 0.01, dtype=np.float64)
+    base[20:26] = 0.85
+    verdicts = [SoftClipVerdict(video_id="V1", start_s=10.0, end_s=13.0, p_vlm=0.9999)]
+    fused = fuse_vlm_residual(base, sample_fps=2.0, verdicts=verdicts, vlm_weight=0.2, vlm_temp=3.0, decay_tau_s=2.0)
+    # Far outside evaluated clip -> stays near 0.01 (NOT dragged up toward 0.5!)
+    assert fused[0] < 0.02
+    # Inside evaluated clip -> boosted slightly toward calibrated VLM score
+    assert fused[22] > base[22]
 
 
 def test_plan_peak_centered_clips_short_and_long_windows():

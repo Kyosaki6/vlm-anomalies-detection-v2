@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import re
 import sys
 import time
 from pathlib import Path
@@ -24,7 +25,39 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from vad.embed.cache import DEFAULT_CACHE_DIR, has_cached, load_embeddings  # noqa: E402
 from vad.eval.metrics import roc_auc  # noqa: E402
-from vad.models.temporal_mil import TemporalMILModel, mil_bce_loss  # noqa: E402
+from vad.models.temporal_mil import (  # noqa: E402
+    TemporalMILModel,
+    mil_align_text_loss,
+    mil_bce_loss,
+    multiscale_mil_bce_loss,
+)
+
+UCF_CLASSES = (
+    "Normal",
+    "Abuse",
+    "Arrest",
+    "Arson",
+    "Assault",
+    "Burglary",
+    "Explosion",
+    "Fighting",
+    "RoadAccidents",
+    "Robbery",
+    "Shooting",
+    "Shoplifting",
+    "Stealing",
+    "Vandalism",
+)
+UCF_CLASS_TO_IDX = {c: i for i, c in enumerate(UCF_CLASSES)}
+
+
+def _infer_class_idx(video_id: str, path: str) -> int:
+    if _is_normal_video(video_id, path):
+        return 0
+    m = re.match(r"^([A-Za-z]+)", video_id)
+    if not m:
+        return -1
+    return UCF_CLASS_TO_IDX.get(m.group(1), -1)
 
 
 def _is_normal_video(video_id: str, path: str) -> bool:
@@ -59,14 +92,15 @@ class CachedVideoDataset(Dataset):
         self.max_len = max_len
         self.debias_beta = debias_beta
         self.training = training
-        self.items: list[tuple[str, float]] = []
+        self.items: list[tuple[str, float, int]] = []
 
         with open(manifest_path, newline="", encoding="utf-8-sig") as f:
             for row in csv.DictReader(f):
                 vid = row["video_id"]
                 if has_cached(model_id, vid, fps, cache_dir):
                     label = 0.0 if _is_normal_video(vid, row["path"]) else 1.0
-                    self.items.append((vid, label))
+                    cls_idx = _infer_class_idx(vid, row["path"])
+                    self.items.append((vid, label, cls_idx))
 
         if not self.items:
             raise RuntimeError(
@@ -76,8 +110,8 @@ class CachedVideoDataset(Dataset):
     def __len__(self) -> int:
         return len(self.items)
 
-    def __getitem__(self, idx: int) -> tuple[torch.Tensor, float, str]:
-        vid, label = self.items[idx]
+    def __getitem__(self, idx: int) -> tuple[torch.Tensor, float, int, str]:
+        vid, label, cls_idx = self.items[idx]
         embs = load_embeddings(self.model_id, vid, self.fps, self.cache_dir).astype(np.float32)
         if self.debias_beta > 0.0:
             embs = _scene_debias(embs, self.debias_beta)
@@ -96,11 +130,11 @@ class CachedVideoDataset(Dataset):
                 sel = np.linspace(0, n - 1, self.max_len, dtype=int)
                 embs = embs[sel]
 
-        return torch.from_numpy(embs), label, vid
+        return torch.from_numpy(embs), label, cls_idx, vid
 
 
 def collate_padded(batch):
-    seqs, labels, vids = zip(*batch)
+    seqs, labels, cls_idxs, vids = zip(*batch)
     max_t = max(s.shape[0] for s in seqs)
     dim = seqs[0].shape[1]
     x = torch.zeros(len(seqs), max_t, dim, dtype=torch.float32)
@@ -109,14 +143,20 @@ def collate_padded(batch):
         t = s.shape[0]
         x[i, :t] = s
         mask[i, :t] = True
-    return x, mask, torch.tensor(labels, dtype=torch.float32), list(vids)
+    return (
+        x,
+        mask,
+        torch.tensor(labels, dtype=torch.float32),
+        torch.tensor(cls_idxs, dtype=torch.long),
+        list(vids),
+    )
 
 
 @torch.no_grad()
 def eval_video_auc(model: TemporalMILModel, loader: DataLoader, device: torch.device, top_k_frac: float) -> float:
     model.eval()
     scores, labels = [], []
-    for x, mask, y, _ in loader:
+    for x, mask, y, _, _ in loader:
         x, mask = x.to(device), mask.to(device)
         logits, _ = model(x, mask=mask)
         probs = torch.sigmoid(logits)
@@ -146,6 +186,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--max-len", type=int, default=256)
     p.add_argument("--top-k-frac", type=float, default=0.125)
     p.add_argument("--debias-beta", type=float, default=0.0)
+    p.add_argument("--multiscale", action="store_true", help="Use multi-scale Top-K MIL BCE (0.0625, 0.125, 0.25)")
+    p.add_argument("--text-align-weight", type=float, default=0.0, help="A-Branch MIL-Align contrastive weight")
     p.add_argument("--seed", type=int, default=42)
     args = p.parse_args(argv)
 
@@ -179,15 +221,39 @@ def main(argv: list[str] | None = None) -> int:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
 
+    text_embs: torch.Tensor | None = None
+    if args.text_align_weight > 0.0:
+        from vad.embed.siglip import SigLIPEmbedder
+
+        prompts = [
+            "a normal everyday CCTV surveillance scene with no incident" if c == "Normal"
+            else f"a CCTV surveillance video showing {c.lower()} anomaly incident"
+            for c in UCF_CLASSES
+        ]
+        emb_model = SigLIPEmbedder(model_id=args.model, device=str(device))
+        t_arr = np.asarray(emb_model.embed_texts(prompts), dtype=np.float32)
+        t_arr = t_arr / np.maximum(np.linalg.norm(t_arr, axis=-1, keepdims=True), 1e-8)
+        text_embs = torch.from_numpy(t_arr).to(device)
+        del emb_model
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
     for epoch in range(1, args.epochs + 1):
         model.train()
         total_loss = 0.0
         steps = 0
-        for x, mask, y, _ in train_loader:
-            x, mask, y = x.to(device), mask.to(device), y.to(device)
+        for x, mask, y, cls_idx, _ in train_loader:
+            x, mask, y, cls_idx = x.to(device), mask.to(device), y.to(device), cls_idx.to(device)
             opt.zero_grad(set_to_none=True)
-            logits, _ = model(x, mask=mask)
-            loss = mil_bce_loss(logits, y, mask=mask, top_k_frac=args.top_k_frac)
+            logits, aligned = model(x, mask=mask)
+            if args.multiscale:
+                loss = multiscale_mil_bce_loss(logits, y, mask=mask)
+            else:
+                loss = mil_bce_loss(logits, y, mask=mask, top_k_frac=args.top_k_frac)
+            if text_embs is not None and args.text_align_weight > 0.0:
+                loss = loss + args.text_align_weight * mil_align_text_loss(
+                    logits, aligned, cls_idx, text_embs, mask=mask, top_k_frac=args.top_k_frac
+                )
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()

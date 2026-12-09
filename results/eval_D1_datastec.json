@@ -75,38 +75,38 @@
       "Unauthorized_Access",
       "Unknown"
     ],
-    "val_accuracy": 0.8455,
-    "val_macro_f1": 0.3938,
+    "val_accuracy": 0.8545,
+    "val_macro_f1": 0.6026,
     "per_class": {
       "Fallen_Person": {
         "support": 3,
-        "precision": 0.0,
-        "recall": 0.0,
-        "f1": 0.0
+        "precision": 0.75,
+        "recall": 1.0,
+        "f1": 0.8571
       },
       "Fighting": {
         "support": 7,
-        "precision": 0.5,
-        "recall": 1.0,
-        "f1": 0.6667
+        "precision": 0.6,
+        "recall": 0.8571,
+        "f1": 0.7059
       },
       "Normal": {
         "support": 4,
-        "precision": 1.0,
+        "precision": 0.8,
         "recall": 1.0,
-        "f1": 1.0
+        "f1": 0.8889
       },
       "Sleeping_On_Duty": {
         "support": 2,
-        "precision": 0.0,
-        "recall": 0.0,
-        "f1": 0.0
+        "precision": 0.5,
+        "recall": 0.5,
+        "f1": 0.5
       },
       "Stealing": {
         "support": 12,
-        "precision": 0.5,
-        "recall": 0.0833,
-        "f1": 0.1429
+        "precision": 0.4286,
+        "recall": 0.25,
+        "f1": 0.3158
       },
       "Unauthorized_Access": {
         "support": 1,
@@ -116,13 +116,13 @@
       },
       "Unknown": {
         "support": 81,
-        "precision": 0.9,
-        "recall": 1.0,
-        "f1": 0.9474
+        "precision": 0.9506,
+        "recall": 0.9506,
+        "f1": 0.9506
       }
     },
     "checkpoint": "checkpoints/datastec_multiclass_head.pt"
   },
-  "elapsed_s": 23.71,
-  "timestamp": "2026-12-09T12:43:51+00:00"
+  "elapsed_s": 19.32,
+  "timestamp": "2026-12-09T14:33:11+00:00"
 }

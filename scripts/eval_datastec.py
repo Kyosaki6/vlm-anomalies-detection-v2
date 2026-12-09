@@ -108,7 +108,7 @@ def train_datastec_multiclass_head(
     features: np.ndarray,
     labels: list[str],
     val_ratio: float = 0.2,
-    epochs: int = 30,
+    epochs: int = 80,
     lr: float = 1e-3,
     seed: int = 42,
     device: torch.device | str = "cpu",
@@ -145,9 +145,17 @@ def train_datastec_multiclass_head(
     in_dim = features.shape[1] // 2
     head = DataStecMultiClassHead(in_dim=in_dim, num_classes=len(classes)).to(dev)
     opt = torch.optim.AdamW(head.parameters(), lr=lr, weight_decay=1e-2)
-    loss_fn = nn.CrossEntropyLoss()
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs))
 
-    best_acc = -1.0
+    # Inverse-frequency class weights to prevent majority-class collapse on imbalanced Data_stec
+    counts = np.bincount(y_all[train_idx], minlength=len(classes)).astype(np.float32)
+    inv_w = len(train_idx) / (len(classes) * np.maximum(counts, 1.0))
+    inv_w = np.clip(inv_w, 0.5, 10.0)
+    loss_fn = nn.CrossEntropyLoss(weight=torch.from_numpy(inv_w).to(dev))
+
+    y_va_np = y_all[val_idx]
+    best_score = -1.0
+    best_acc = 0.0
     best_state = None
     best_preds = None
     for _ in range(epochs):
@@ -157,18 +165,31 @@ def train_datastec_multiclass_head(
         loss = loss_fn(logits, y_tr)
         loss.backward()
         opt.step()
+        sched.step()
 
         head.eval()
         with torch.no_grad():
-            preds = head(x_va).argmax(dim=-1)
-            acc = float((preds == y_va).float().mean().item())
-            if acc > best_acc:
+            preds_np = head(x_va).argmax(dim=-1).cpu().numpy()
+            acc = float((preds_np == y_va_np).mean())
+            cur_f1s = []
+            for c_idx in range(len(classes)):
+                sup = int((y_va_np == c_idx).sum())
+                if sup == 0:
+                    continue
+                tp = int(((preds_np == c_idx) & (y_va_np == c_idx)).sum())
+                fp = int(((preds_np == c_idx) & (y_va_np != c_idx)).sum())
+                fn = int(((preds_np != c_idx) & (y_va_np == c_idx)).sum())
+                pr = tp / (tp + fp) if (tp + fp) > 0 else 0.0
+                rc = tp / (tp + fn) if (tp + fn) > 0 else 0.0
+                cur_f1s.append((2 * pr * rc / (pr + rc)) if (pr + rc) > 0 else 0.0)
+            macro_f1 = float(np.mean(cur_f1s)) if cur_f1s else acc
+            if macro_f1 > best_score or (macro_f1 == best_score and acc > best_acc):
+                best_score = macro_f1
                 best_acc = acc
-                best_preds = preds.cpu().numpy()
+                best_preds = preds_np
                 best_state = {k: v.cpu().clone() for k, v in head.state_dict().items()}
 
-    # Compute macro-F1 on validation split
-    y_va_np = y_all[val_idx]
+    # Compute final per-class metrics on validation split
     assert best_preds is not None
     f1s: list[float] = []
     per_class: dict[str, dict[str, Any]] = {}
