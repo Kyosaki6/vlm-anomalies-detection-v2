@@ -1,0 +1,431 @@
+# -*- coding: utf-8 -*-
+"""Continuous Soft VLM Verification (Qwen3-VL-8B) & Calibrated 3-Way Fusion (Phase 4 / C3).
+
+Replaces binary hard-gating (which subtracted -5.10 AUC in A6) with:
+  1. Dense peak-centered clip sampling (8-12s at 1-2 fps -> 8-16 frames; sliding 12s sub-windows
+     for long windows > 20s).
+  2. Continuous soft first-token logit probability:
+         p_VLM = P("Yes") / (P("Yes") + P("No"))
+     grounded with the 2-hop GraphRAGContextPacket.
+  3. Structured JSON alert explanation only for confirmed alerts above threshold tau.
+  4. Calibrated continuous fusion:
+         S_final(t) = w1 * S_temp(t) + w2 * S_rag(t) + w3 * S_vlm(t)
+     with smooth exponential decay to a prior outside VLM-evaluated windows (never hard-zeroing).
+"""
+from __future__ import annotations
+
+import json
+import math
+import re
+from dataclasses import dataclass
+from typing import Any, Callable, Sequence
+
+import numpy as np
+
+from vad.eval.metrics import fast_frame_level_auc
+from vad.graph.graphrag import GraphRAGContextPacket
+from vad.types import EventType, Window
+
+DEFAULT_QWEN3_MODEL_ID = "Qwen/Qwen3-VL-8B-Instruct"
+
+# Injectable runners for CPU unit tests (real model is lazy-loaded only when runners are None)
+LogitRunner = Callable[[str, str, Sequence[Any]], tuple[float, float]]
+JsonRunner = Callable[[str, str, Sequence[Any]], str]
+
+
+@dataclass(frozen=True)
+class ClipPlan:
+    """One dense clip to sample and score with Qwen3-VL."""
+
+    video_id: str
+    start_s: float
+    end_s: float
+    peak_s: float
+    timestamps_s: tuple[float, ...]
+
+
+@dataclass(frozen=True)
+class SoftClipVerdict:
+    """Continuous VLM probability for one evaluated clip."""
+
+    video_id: str
+    start_s: float
+    end_s: float
+    p_vlm: float
+
+
+@dataclass(frozen=True)
+class StructuredAlertExplanation:
+    """Structured JSON output emitted for confirmed alerts above operating threshold."""
+
+    event_type: EventType
+    caption: str
+    matched_past_events: tuple[str, ...]
+    visual_cues_confirmed: tuple[str, ...]
+    handling_plan: tuple[str, ...]
+    p_vlm: float
+    esoac: dict[str, Any] | None = None
+
+
+def sample_clip_timestamps(
+    start_s: float,
+    end_s: float,
+    clip_fps: float = 1.5,
+    min_frames: int = 8,
+    max_frames: int = 16,
+) -> tuple[float, ...]:
+    """Compute 8-16 evenly spaced timestamps inside [start_s, end_s]."""
+    if end_s < start_s:
+        raise ValueError(f"end_s ({end_s}) < start_s ({start_s})")
+    if clip_fps <= 0 or min_frames < 1 or max_frames < min_frames:
+        raise ValueError("Invalid clip_fps / min_frames / max_frames")
+    dur = max(0.0, end_s - start_s)
+    n = int(round(dur * clip_fps))
+    n = max(min_frames, min(max_frames, n))
+    if dur == 0.0:
+        return tuple(round(start_s, 3) for _ in range(n))
+    ts = np.linspace(start_s, end_s, n)
+    return tuple(round(float(t), 3) for t in ts)
+
+
+def plan_peak_centered_clips(
+    window: Window,
+    snippet_scores: np.ndarray,
+    sample_fps: float,
+    video_duration_s: float,
+    clip_s: float = 10.0,
+    long_window_s: float = 20.0,
+    sub_clip_s: float = 12.0,
+    sub_stride_s: float = 8.0,
+    clip_fps: float = 1.5,
+    min_frames: int = 8,
+    max_frames: int = 16,
+) -> list[ClipPlan]:
+    """Plan dense 8-12s peak-centered clips (or sliding 12s sub-windows if window > 20s)."""
+    if sample_fps <= 0 or video_duration_s <= 0:
+        raise ValueError("sample_fps and video_duration_s must be > 0")
+    scores = np.asarray(snippet_scores, dtype=np.float64)
+    if scores.ndim != 1 or scores.size == 0:
+        raise ValueError("snippet_scores must be non-empty 1-D array")
+
+    def _peak_in(s_s: float, e_s: float) -> float:
+        i0 = max(0, int(math.floor(s_s * sample_fps)))
+        i1 = min(scores.size, max(i0 + 1, int(math.ceil(e_s * sample_fps))))
+        rel = int(np.argmax(scores[i0:i1]))
+        return min(video_duration_s, (i0 + rel + 0.5) / sample_fps)
+
+    w_start = max(0.0, float(window.start_s))
+    w_end = min(float(video_duration_s), float(window.end_s))
+    if w_end <= w_start:
+        w_end = min(float(video_duration_s), w_start + 1.0)
+
+    plans: list[ClipPlan] = []
+    if (w_end - w_start) <= long_window_s:
+        peak_s = _peak_in(w_start, w_end)
+        half = clip_s / 2.0
+        c_start = max(0.0, peak_s - half)
+        c_end = min(video_duration_s, c_start + clip_s)
+        c_start = max(0.0, c_end - clip_s)
+        plans.append(
+            ClipPlan(
+                video_id=window.video_id,
+                start_s=round(c_start, 3),
+                end_s=round(c_end, 3),
+                peak_s=round(peak_s, 3),
+                timestamps_s=sample_clip_timestamps(c_start, c_end, clip_fps, min_frames, max_frames),
+            )
+        )
+        return plans
+
+    # Long window (> 20s): slide sub_clip_s sub-windows across [w_start, w_end]
+    cur = w_start
+    while cur < w_end:
+        c_end = min(video_duration_s, cur + sub_clip_s)
+        c_start = max(0.0, c_end - sub_clip_s)
+        peak_s = _peak_in(c_start, c_end)
+        plans.append(
+            ClipPlan(
+                video_id=window.video_id,
+                start_s=round(c_start, 3),
+                end_s=round(c_end, 3),
+                peak_s=round(peak_s, 3),
+                timestamps_s=sample_clip_timestamps(c_start, c_end, clip_fps, min_frames, max_frames),
+            )
+        )
+        if c_end >= w_end:
+            break
+        cur += sub_stride_s
+    return plans
+
+
+def yes_no_probability(logit_yes: float, logit_no: float) -> float:
+    """Numerically stable 2-class softmax P('Yes') / (P('Yes') + P('No'))."""
+    if not (math.isfinite(logit_yes) and math.isfinite(logit_no)):
+        raise ValueError(f"Logits must be finite, got yes={logit_yes}, no={logit_no}")
+    diff = max(-60.0, min(60.0, float(logit_yes) - float(logit_no)))
+    return float(1.0 / (1.0 + math.exp(-diff)))
+
+
+def parse_structured_explanation(raw: str, p_vlm: float) -> StructuredAlertExplanation:
+    """Strictly parse confirmed-alert JSON output from Qwen3-VL; raise ValueError if invalid."""
+    match = re.search(r"\{.*\}", raw, flags=re.DOTALL)
+    if not match:
+        raise ValueError(f"No JSON object found in VLM output: {raw[:80]!r}")
+    try:
+        data = json.loads(match.group(0))
+    except json.JSONDecodeError as e:
+        raise ValueError(f"Malformed JSON from VLM: {e}") from e
+
+    for req in ("event_type", "caption", "matched_past_events", "visual_cues_confirmed", "handling_plan"):
+        if req not in data:
+            raise ValueError(f"Missing required key {req!r} in VLM alert JSON")
+
+    def _as_str_tuple(val: Any, key: str) -> tuple[str, ...]:
+        if not isinstance(val, list):
+            raise ValueError(f"Key {key!r} must be a list, got {type(val).__name__}")
+        return tuple(str(x) for x in val)
+
+    esoac = data.get("esoac")
+    if esoac is not None and not isinstance(esoac, dict):
+        raise ValueError("Optional 'esoac' field must be a dict or null")
+
+    return StructuredAlertExplanation(
+        event_type=EventType.from_label(str(data["event_type"])),
+        caption=str(data["caption"]),
+        matched_past_events=_as_str_tuple(data["matched_past_events"], "matched_past_events"),
+        visual_cues_confirmed=_as_str_tuple(data["visual_cues_confirmed"], "visual_cues_confirmed"),
+        handling_plan=_as_str_tuple(data["handling_plan"], "handling_plan"),
+        p_vlm=float(p_vlm),
+        esoac=esoac,
+    )
+
+
+def project_vlm_scores_with_decay(
+    n_samples: int,
+    sample_fps: float,
+    verdicts: Sequence[SoftClipVerdict],
+    prior: float = 0.5,
+    decay_tau_s: float = 6.0,
+) -> np.ndarray:
+    """Project clip-level p_VLM scores onto the snippet timeline with smooth prior decay.
+
+    Outside VLM-evaluated windows, scores decay smoothly toward `prior` (never hard-zeroing).
+    """
+    if n_samples < 0 or sample_fps <= 0:
+        raise ValueError("n_samples must be >= 0 and sample_fps > 0")
+    if n_samples == 0:
+        return np.empty(0, dtype=np.float64)
+    if not verdicts:
+        return np.full(n_samples, float(prior), dtype=np.float64)
+
+    times = (np.arange(n_samples, dtype=np.float64) + 0.5) / sample_fps
+    out = np.full(n_samples, float(prior), dtype=np.float64)
+
+    # For each sample, compute the highest-influence decayed contribution from all evaluated clips
+    best_weight = np.zeros(n_samples, dtype=np.float64)
+    for v in verdicts:
+        if not (0.0 <= v.p_vlm <= 1.0):
+            raise ValueError(f"p_vlm must be in [0, 1], got {v.p_vlm}")
+        dist = np.where(
+            times < v.start_s,
+            v.start_s - times,
+            np.where(times > v.end_s, times - v.end_s, 0.0),
+        )
+        if decay_tau_s <= 0.0:
+            w = (dist == 0.0).astype(np.float64)
+        else:
+            w = np.exp(-dist / decay_tau_s)
+        candidate = prior + w * (v.p_vlm - prior)
+        # Prefer clips with stronger proximity weight; break ties by higher p_vlm
+        take = (w > best_weight + 1e-9) | ((np.abs(w - best_weight) <= 1e-9) & (candidate > out))
+        out = np.where(take, candidate, out)
+        best_weight = np.where(take, w, best_weight)
+    return out
+
+
+def fuse_three_way(
+    s_temp: np.ndarray,
+    s_rag: np.ndarray,
+    s_vlm: np.ndarray,
+    w1: float = 0.5,
+    w2: float = 0.2,
+    w3: float = 0.3,
+    rag_temp: float = 0.1,
+) -> np.ndarray:
+    """Calibrated continuous 3-way fusion: S_final = w1*S_temp + w2*sigmoid(S_rag/T) + w3*S_vlm."""
+    st = np.asarray(s_temp, dtype=np.float64)
+    sr = np.asarray(s_rag, dtype=np.float64)
+    sv = np.asarray(s_vlm, dtype=np.float64)
+    if not (st.shape == sr.shape == sv.shape):
+        raise ValueError(f"Shape mismatch: temp={st.shape}, rag={sr.shape}, vlm={sv.shape}")
+    if not (np.isfinite(st).all() and np.isfinite(sr).all() and np.isfinite(sv).all()):
+        raise ValueError("Input scores contain NaN or Inf")
+    denom = w1 + w2 + w3
+    if denom <= 0 or rag_temp <= 0:
+        raise ValueError("Weights sum and rag_temp must be > 0")
+    sr_prob = 1.0 / (1.0 + np.exp(-np.clip(sr / rag_temp, -60.0, 60.0)))
+    return (w1 * st + w2 * sr_prob + w3 * sv) / denom
+
+
+def tune_three_way_weights(
+    s_temp_pv: Sequence[np.ndarray],
+    s_rag_pv: Sequence[np.ndarray],
+    s_vlm_pv: Sequence[np.ndarray],
+    labels_pv: Sequence[np.ndarray],
+    step: float = 0.1,
+    rag_temp: float = 0.1,
+) -> tuple[tuple[float, float, float], float]:
+    """Grid-search simplex weights (w1, w2, w3) on val_tune ONLY to maximize micro frame AUC."""
+    if not (len(s_temp_pv) == len(s_rag_pv) == len(s_vlm_pv) == len(labels_pv)):
+        raise ValueError("All score/label video lists must have the same length")
+    if step <= 0 or step > 1.0:
+        raise ValueError("step must be in (0, 1]")
+
+    n_steps = int(round(1.0 / step))
+    best_w = (1.0, 0.0, 0.0)
+    best_auc = -1.0
+
+    for i in range(n_steps + 1):
+        for j in range(n_steps + 1 - i):
+            k = n_steps - i - j
+            w1, w2, w3 = round(i * step, 4), round(j * step, 4), round(k * step, 4)
+            if w1 + w2 + w3 <= 0:
+                continue
+            fused_pv = [
+                fuse_three_way(st, sr, sv, w1=w1, w2=w2, w3=w3, rag_temp=rag_temp)
+                for st, sr, sv in zip(s_temp_pv, s_rag_pv, s_vlm_pv)
+            ]
+            auc = fast_frame_level_auc(fused_pv, labels_pv)
+            if not math.isnan(auc) and auc > best_auc:
+                best_auc = auc
+                best_w = (w1, w2, w3)
+    return best_w, float(best_auc)
+
+
+class Qwen3SoftVerifier:
+    """Continuous soft-logit Qwen3-VL-8B verifier grounded with GraphRAG context."""
+
+    SYSTEM_SOFT = (
+        "You are a precision CCTV surveillance anomaly verifier. "
+        "Carefully inspect the sequence of frames and the GraphRAG historical context. "
+        "Check the CONFUSED_WITH false-alarm differentiators before deciding. "
+        "Answer with a single word: Yes if a real security/safety anomaly is occurring, or No if normal."
+    )
+    SYSTEM_EXPLAIN = (
+        "You are a surveillance incident analyst. Return ONLY a valid JSON object with keys: "
+        "event_type (string), caption (1-2 factual sentences), matched_past_events (list of IDs), "
+        "visual_cues_confirmed (list of strings), handling_plan (list of actionable steps), "
+        "and optional esoac (object or null)."
+    )
+
+    def __init__(
+        self,
+        model_id: str = DEFAULT_QWEN3_MODEL_ID,
+        device: str | None = None,
+        quantization: str = "bf16",
+        logit_runner: LogitRunner | None = None,
+        json_runner: JsonRunner | None = None,
+        max_attempts: int = 2,
+    ):
+        self.model_id = model_id
+        self.device = device
+        self.quantization = quantization
+        self._logit_runner = logit_runner
+        self._json_runner = json_runner
+        self.max_attempts = max(1, int(max_attempts))
+        self._model = None
+        self._processor = None
+
+    def _ensure_loaded(self) -> None:
+        if self._model is not None and self._processor is not None:
+            return
+        import torch
+        from transformers import AutoModelForImageTextToText, AutoProcessor
+
+        dtype = torch.bfloat16 if self.quantization == "bf16" else torch.float16
+        kwargs: dict[str, Any] = {"device_map": self.device or "auto"}
+        if self.quantization == "8bit":
+            kwargs["load_in_8bit"] = True
+        else:
+            kwargs["torch_dtype"] = dtype
+
+        self._processor = AutoProcessor.from_pretrained(self.model_id)
+        self._model = AutoModelForImageTextToText.from_pretrained(self.model_id, **kwargs)
+        self._model.eval()
+
+    def _run_logits_real(self, system: str, user: str, frames: Sequence[Any]) -> tuple[float, float]:
+        import torch
+
+        self._ensure_loaded()
+        assert self._model is not None and self._processor is not None
+        content = [{"type": "image", "image": f} for f in frames]
+        content.append({"type": "text", "text": user})
+        messages = [
+            {"role": "system", "content": system},
+            {"role": "user", "content": content},
+        ]
+        prompt = self._processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+        inputs = self._processor(text=[prompt], images=list(frames), return_tensors="pt").to(self._model.device)
+        with torch.no_grad():
+            out = self._model(**inputs)
+            next_logits = out.logits[0, -1, :]
+        tok = self._processor.tokenizer
+        yes_id = tok.encode("Yes", add_special_tokens=False)[0]
+        no_id = tok.encode("No", add_special_tokens=False)[0]
+        return float(next_logits[yes_id].item()), float(next_logits[no_id].item())
+
+    def _run_json_real(self, system: str, user: str, frames: Sequence[Any]) -> str:
+        import torch
+
+        self._ensure_loaded()
+        assert self._model is not None and self._processor is not None
+        content = [{"type": "image", "image": f} for f in frames]
+        content.append({"type": "text", "text": user})
+        messages = [
+            {"role": "system", "content": system},
+            {"role": "user", "content": content},
+        ]
+        prompt = self._processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+        inputs = self._processor(text=[prompt], images=list(frames), return_tensors="pt").to(self._model.device)
+        with torch.no_grad():
+            gen = self._model.generate(**inputs, max_new_tokens=256, do_sample=False)
+        trimmed = gen[0, inputs["input_ids"].shape[1]:]
+        return str(self._processor.decode(trimmed, skip_special_tokens=True))
+
+    def score_clip(
+        self,
+        frames: Sequence[Any],
+        context_packet: GraphRAGContextPacket | None = None,
+    ) -> float:
+        """Compute continuous p_VLM in [0, 1] from first-token Yes/No logits."""
+        if not frames:
+            raise ValueError("frames must be non-empty")
+        ctx = context_packet.to_prompt_text() if context_packet is not None else "No prior context."
+        user = f"{ctx}\n\nQuestion: Is a real security or safety anomaly occurring in these CCTV frames? Reply Yes or No."
+        runner = self._logit_runner or self._run_logits_real
+        logit_yes, logit_no = runner(self.SYSTEM_SOFT, user, frames)
+        return yes_no_probability(logit_yes, logit_no)
+
+    def explain_alert(
+        self,
+        frames: Sequence[Any],
+        p_vlm: float,
+        context_packet: GraphRAGContextPacket | None = None,
+    ) -> StructuredAlertExplanation:
+        """Generate structured JSON explanation for a confirmed alert (retries once with nudge)."""
+        if not frames:
+            raise ValueError("frames must be non-empty")
+        ctx = context_packet.to_prompt_text() if context_packet is not None else "No prior context."
+        base_user = (
+            f"{ctx}\n\nProvide a concise structured incident report in JSON matching the required schema."
+        )
+        runner = self._json_runner or self._run_json_real
+        last_err: Exception | None = None
+        for attempt in range(self.max_attempts):
+            user = base_user if attempt == 0 else base_user + "\nReply with valid JSON ONLY, no markdown prose."
+            raw = runner(self.SYSTEM_EXPLAIN, user, frames)
+            try:
+                return parse_structured_explanation(raw, p_vlm=p_vlm)
+            except ValueError as e:
+                last_err = e
+        raise RuntimeError(f"Failed to parse structured VLM JSON after {self.max_attempts} attempts: {last_err}")
