@@ -1,0 +1,306 @@
+# -*- coding: utf-8 -*-
+"""Evaluate C3 (Continuous Soft Qwen3-VL-8B + 2-Hop GraphRAG + Calibrated 3-Way Fusion) (Phase 4.3).
+
+Usage:
+    python scripts/eval_c3_soft_vlm.py \
+        --checkpoint checkpoints/temporal_mil_so400m.pt \
+        --rag-dir index/rag_so400m \
+        --test-manifest manifests/ucf_test.csv \
+        --annotations datasets/ucf_crime/Temporal_Anomaly_Annotation_for_Testing_Videos.txt \
+        --verdict-cache results/c3_soft_verdicts.jsonl \
+        --weights 0.5,0.2,0.3 \
+        --out results/eval_C3_soft_vlm.json
+
+Resumable: clip-level soft p_VLM verdicts are cached per clip in --verdict-cache JSONL so
+weight tuning and re-evaluation run in seconds without re-running Qwen3-VL.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable
+
+import numpy as np
+import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from scripts.eval_temporal_mil import (  # noqa: E402
+    DEFAULT_ANNOTATIONS,
+    EvalInputError,
+    _git_commit,
+    compute_operating_point_metrics,
+    load_mil_checkpoint,
+    read_eval_manifest,
+    score_embeddings_mil,
+    write_json_atomic,
+)
+from vad.datasets.ucf_crime import Annotation, load_annotations, load_gt  # noqa: E402
+from vad.embed.cache import DEFAULT_CACHE_DIR, load_embeddings  # noqa: E402
+from vad.eval.metrics import fast_frame_level_auc, fast_video_bootstrap_auc_ci  # noqa: E402
+from vad.graph.graphrag import SurveillanceGraphRAG  # noqa: E402
+from vad.rag.store import MultimodalRAGStore, fuse_temp_rag, l2_normalize  # noqa: E402
+from vad.temporal.ops import candidate_windows, expand_to_frames  # noqa: E402
+from vad.verify.qwen3_soft import (  # noqa: E402
+    Qwen3SoftVerifier,
+    SoftClipVerdict,
+    fuse_three_way,
+    plan_peak_centered_clips,
+    project_vlm_scores_with_decay,
+)
+
+ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_OUT = ROOT / "results" / "eval_C3_soft_vlm.json"
+ClipFrameLoader = Callable[[str, tuple[float, ...]], list[Any]]
+
+
+def _default_clip_loader(video_path: str, timestamps_s: tuple[float, ...]) -> list[Any]:
+    import cv2
+    from PIL import Image
+
+    cap = cv2.VideoCapture(video_path)
+    if not cap.isOpened():
+        raise FileNotFoundError(f"Cannot open video: {video_path}")
+    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    frames: list[Any] = []
+    for ts in timestamps_s:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, max(0, int(round(ts * fps))))
+        ok, bgr = cap.read()
+        if ok and bgr is not None:
+            frames.append(Image.fromarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)))
+    cap.release()
+    if not frames:
+        raise RuntimeError(f"Decoded 0 frames from {video_path}")
+    return frames
+
+
+def load_verdict_cache(path: Path) -> dict[str, SoftClipVerdict]:
+    if not path.is_file():
+        return {}
+    out: dict[str, SoftClipVerdict] = {}
+    with open(path, encoding="utf-8-sig") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            d = json.loads(line)
+            key = f"{d['video_id']}:{d['start_s']:.3f}:{d['end_s']:.3f}"
+            out[key] = SoftClipVerdict(
+                video_id=d["video_id"], start_s=float(d["start_s"]), end_s=float(d["end_s"]), p_vlm=float(d["p_vlm"])
+            )
+    return out
+
+
+def append_verdict_cache(path: Path, verdict: SoftClipVerdict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(
+            json.dumps(
+                {
+                    "video_id": verdict.video_id,
+                    "start_s": verdict.start_s,
+                    "end_s": verdict.end_s,
+                    "p_vlm": verdict.p_vlm,
+                },
+                ensure_ascii=False,
+            )
+            + "\n"
+        )
+
+
+def evaluate_c3_soft_vlm(
+    model,
+    rag_store: MultimodalRAGStore,
+    graphrag: SurveillanceGraphRAG,
+    verifier: Qwen3SoftVerifier,
+    test_rows: list[dict[str, Any]],
+    video_paths: dict[str, str],
+    annotations: dict[str, Annotation],
+    model_id: str,
+    sample_fps: float,
+    cache_dir: str | Path,
+    verdict_cache_path: Path,
+    weights: tuple[float, float, float] = (0.5, 0.2, 0.3),
+    rag_alpha: float = 1.0,
+    rag_k: int = 5,
+    trigger_threshold: float = 0.5,
+    prior: float = 0.5,
+    decay_tau_s: float = 6.0,
+    op_threshold: float = 0.5,
+    debias_beta: float = 0.5,
+    n_bootstraps: int = 1000,
+    seed: int = 42,
+    clip_loader: ClipFrameLoader | None = None,
+    device: torch.device | str = "cpu",
+) -> dict[str, Any]:
+    """Run C3 continuous soft VLM verification + 3-way fusion evaluation."""
+    t0 = time.time()
+    test_ids = {r["video_id"] for r in test_rows}
+    rag_store.assert_no_leakage(test_ids)
+    graphrag.assert_no_test_leakage(test_ids)
+
+    cached = load_verdict_cache(verdict_cache_path)
+    loader = clip_loader or _default_clip_loader
+
+    w1, w2, w3 = weights
+    snippet_scores_pv: list[np.ndarray] = []
+    frame_scores_pv: list[np.ndarray] = []
+    labels_pv: list[np.ndarray] = []
+    total_clips_scored = 0
+    newly_scored = 0
+
+    for r in test_rows:
+        vid = r["video_id"]
+        embs = load_embeddings(model_id, vid, sample_fps, cache_dir).astype(np.float32)
+        s_temp, aligned = score_embeddings_mil(
+            model, embs, device=device, debias_beta=debias_beta, return_aligned=True
+        )
+        s_rag = rag_store.score_contrastive(aligned, k=rag_k, alpha=rag_alpha)
+        s_c2 = fuse_temp_rag(s_temp, s_rag, w1=w1, w2=w2) if (w1 + w2) > 0 else s_temp
+
+        wins = candidate_windows(s_c2, sample_fps=sample_fps, threshold=trigger_threshold, video_id=vid)
+        dur_s = r["n_frames"] / r["fps"]
+        verdicts: list[SoftClipVerdict] = []
+
+        for w in wins:
+            plans = plan_peak_centered_clips(w, s_c2, sample_fps=sample_fps, video_duration_s=dur_s)
+            for plan in plans:
+                total_clips_scored += 1
+                key = f"{vid}:{plan.start_s:.3f}:{plan.end_s:.3f}"
+                if key in cached:
+                    verdicts.append(cached[key])
+                    continue
+                vpath = video_paths.get(vid)
+                if not vpath:
+                    raise EvalInputError(f"Missing video path for {vid} needed to decode VLM frames")
+                frames = loader(vpath, plan.timestamps_s)
+                peak_idx = min(len(aligned) - 1, max(0, int(round(plan.peak_s * sample_fps))))
+                matches = rag_store.retrieve_precedents(aligned[peak_idx], top_k=5)
+                pkt = graphrag.build_context_packet(matches)
+                p_vlm = verifier.score_clip(frames, context_packet=pkt)
+                v = SoftClipVerdict(video_id=vid, start_s=plan.start_s, end_s=plan.end_s, p_vlm=p_vlm)
+                cached[key] = v
+                append_verdict_cache(verdict_cache_path, v)
+                verdicts.append(v)
+                newly_scored += 1
+
+        s_vlm = project_vlm_scores_with_decay(
+            len(s_temp), sample_fps=sample_fps, verdicts=verdicts, prior=prior, decay_tau_s=decay_tau_s
+        )
+        s_final = fuse_three_way(s_temp, s_rag, s_vlm, w1=w1, w2=w2, w3=w3)
+        snippet_scores_pv.append(s_final)
+        frame_scores_pv.append(expand_to_frames(s_final, sample_fps, r["fps"], r["n_frames"]))
+        labels_pv.append(load_gt(annotations, vid, r["n_frames"]))
+
+    micro = fast_frame_level_auc(frame_scores_pv, labels_pv)
+    lo, hi = fast_video_bootstrap_auc_ci(frame_scores_pv, labels_pv, n_bootstraps=n_bootstraps, seed=seed)
+    op = compute_operating_point_metrics(
+        test_rows, snippet_scores_pv, annotations, sample_fps=sample_fps, threshold=op_threshold
+    )
+
+    def _clean(v: float) -> float | None:
+        return None if v is None or math.isnan(v) else float(v)
+
+    return {
+        "protocol": "micro-pooled frame-level AUC (LAVAD), CI bootstrap over videos",
+        "auc_micro": _clean(micro),
+        "ci_lo": _clean(lo),
+        "ci_hi": _clean(hi),
+        "n_videos": len(test_rows),
+        "n_frames": int(sum(len(s) for s in frame_scores_pv)),
+        "clips_evaluated": total_clips_scored,
+        "clips_newly_scored": newly_scored,
+        "weights": {"w1_temp": w1, "w2_rag": w2, "w3_vlm": w3},
+        "operating_point": op,
+        "elapsed_s": round(time.time() - t0, 2),
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    import csv
+
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--checkpoint", default="checkpoints/temporal_mil_so400m.pt")
+    p.add_argument("--rag-dir", default="index/rag_so400m")
+    p.add_argument("--test-manifest", default="manifests/ucf_test.csv")
+    p.add_argument("--annotations", default=str(DEFAULT_ANNOTATIONS))
+    p.add_argument("--cache-dir", default=str(DEFAULT_CACHE_DIR))
+    p.add_argument("--verdict-cache", default="results/c3_soft_verdicts.jsonl")
+    p.add_argument("--out", default=str(DEFAULT_OUT))
+    p.add_argument("--weights", default="0.5,0.2,0.3", help="Comma-separated w1,w2,w3 tuned on val_tune")
+    p.add_argument("--rag-alpha", type=float, default=1.0)
+    p.add_argument("--trigger-threshold", type=float, default=0.5)
+    p.add_argument("--op-threshold", type=float, default=0.5)
+    p.add_argument("--prior", type=float, default=0.5)
+    p.add_argument("--decay-tau-s", type=float, default=6.0)
+    p.add_argument("--n-bootstraps", type=int, default=1000)
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--device", default=None)
+    args = p.parse_args(argv)
+
+    w_parts = [float(x.strip()) for x in args.weights.split(",")]
+    if len(w_parts) != 3:
+        p.error("--weights must be 3 comma-separated floats (w1,w2,w3)")
+    weights = (w_parts[0], w_parts[1], w_parts[2])
+
+    dev = torch.device(args.device or ("cuda" if torch.cuda.is_available() else "cpu"))
+    model, ckpt_cfg = load_mil_checkpoint(args.checkpoint, device=dev)
+    mid = str(ckpt_cfg.get("model_id", "google/siglip2-so400m-patch14-384"))
+    fps = float(ckpt_cfg.get("fps", 2.0))
+    beta = float(ckpt_cfg.get("debias_beta", 0.5))
+
+    rag_store = MultimodalRAGStore.load(args.rag_dir)
+    graphrag = SurveillanceGraphRAG()
+    graphrag.add_past_events(rag_store.records)
+    verifier = Qwen3SoftVerifier()
+
+    test_rows = read_eval_manifest(args.test_manifest)
+    video_paths: dict[str, str] = {}
+    with open(args.test_manifest, newline="", encoding="utf-8-sig") as f:
+        for row in csv.DictReader(f):
+            video_paths[row["video_id"]] = row["path"]
+
+    annotations = load_annotations(args.annotations)
+    res = evaluate_c3_soft_vlm(
+        model=model,
+        rag_store=rag_store,
+        graphrag=graphrag,
+        verifier=verifier,
+        test_rows=test_rows,
+        video_paths=video_paths,
+        annotations=annotations,
+        model_id=mid,
+        sample_fps=fps,
+        cache_dir=args.cache_dir,
+        verdict_cache_path=Path(args.verdict_cache),
+        weights=weights,
+        rag_alpha=args.rag_alpha,
+        trigger_threshold=args.trigger_threshold,
+        prior=args.prior,
+        decay_tau_s=args.decay_tau_s,
+        op_threshold=args.op_threshold,
+        debias_beta=beta,
+        n_bootstraps=args.n_bootstraps,
+        seed=args.seed,
+        device=dev,
+    )
+    res["commit"] = _git_commit()
+    res["timestamp"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    out_path = write_json_atomic(Path(args.out), res)
+    fmt = lambda v: "nan" if v is None else f"{100.0 * v:.2f}"  # noqa: E731
+    print(
+        f"C3 (Soft VLM+GraphRAG): AUC micro {fmt(res['auc_micro'])} "
+        f"CI95 [{fmt(res['ci_lo'])}, {fmt(res['ci_hi'])}] "
+        f"clips={res['clips_evaluated']} -> {out_path}"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

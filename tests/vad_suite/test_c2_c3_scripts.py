@@ -1,0 +1,190 @@
+# -*- coding: utf-8 -*-
+"""Unit tests for scripts/caption_rag_kb.py, eval_c2_rag.py, and eval_c3_soft_vlm.py (CPU-only)."""
+from __future__ import annotations
+
+import csv
+import json
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from scripts.caption_rag_kb import caption_and_index_rag_kb, parse_bilingual_caption
+from scripts.eval_c2_rag import main as eval_c2_main
+from scripts.eval_c3_soft_vlm import evaluate_c3_soft_vlm
+from vad.datasets.ucf_crime import Annotation
+from vad.embed.cache import save_embeddings
+from vad.graph.graphrag import SurveillanceGraphRAG
+from vad.models.temporal_mil import TemporalMILModel
+from vad.rag.store import MultimodalRAGStore, PastEventRecord
+from vad.verify.qwen3_soft import Qwen3SoftVerifier
+
+
+def _setup_mini_pipeline(tmp_path: Path, dim: int = 16):
+    torch.manual_seed(0)
+    model = TemporalMILModel(in_dim=dim, hidden_dim=8, num_layers=1, num_heads=2, dropout=0.0)
+    model.eval()
+    ckpt = tmp_path / "mil.pt"
+    torch.save(
+        {
+            "state_dict": model.state_dict(),
+            "config": {"in_dim": dim, "hidden_dim": 8, "num_layers": 1, "num_heads": 2, "dropout": 0.0,
+                       "model_id": "fake/siglip2", "fps": 2.0, "debias_beta": 0.5},
+        },
+        ckpt,
+    )
+
+    abn = np.zeros((4, dim), dtype=np.float32)
+    abn[:, 0] = 1.0
+    norm = np.zeros((4, dim), dtype=np.float32)
+    norm[:, 1] = 1.0
+    recs = [PastEventRecord(f"TrainAbn{i}_p0", f"TrainAbn{i}", "Robbery", 1.0, 5.0, 0.9, i) for i in range(4)]
+    rag_dir = tmp_path / "rag"
+    MultimodalRAGStore.build(abn, recs, norm).save(rag_dir)
+
+    cache_dir = tmp_path / "cache"
+    rng = np.random.default_rng(7)
+    for vid, base in [("ValAbn1", abn[0]), ("ValNorm1", norm[0]), ("TestAbn1", abn[0]), ("TestNorm1", norm[0])]:
+        e = base[None, :] + 0.1 * rng.normal(size=(10, dim)).astype(np.float32)
+        save_embeddings(e, "fake/siglip2", vid, 2.0, cache_dir)
+
+    val_csv = tmp_path / "val.csv"
+    with open(val_csv, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=["video_id", "path", "dataset", "split", "n_frames", "fps"])
+        w.writeheader()
+        w.writerow({"video_id": "ValAbn1", "path": "Robbery/ValAbn1.mp4", "dataset": "ucf", "split": "val_tune", "n_frames": 150, "fps": 30.0})
+        w.writerow({"video_id": "ValNorm1", "path": "Normal/ValNorm1.mp4", "dataset": "ucf", "split": "val_tune", "n_frames": 150, "fps": 30.0})
+
+    test_csv = tmp_path / "test.csv"
+    with open(test_csv, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=["video_id", "path", "dataset", "split", "n_frames", "fps"])
+        w.writeheader()
+        w.writerow({"video_id": "TestAbn1", "path": "Robbery/TestAbn1.mp4", "dataset": "ucf", "split": "test", "n_frames": 150, "fps": 30.0})
+        w.writerow({"video_id": "TestNorm1", "path": "Normal/TestNorm1.mp4", "dataset": "ucf", "split": "test", "n_frames": 150, "fps": 30.0})
+
+    ann = tmp_path / "ann.txt"
+    ann.write_text("TestAbn1.mp4 Robbery 30 89 -1 -1\nTestNorm1.mp4 Normal -1 -1 -1 -1\n", encoding="utf-8")
+
+    kb_csv = tmp_path / "kb.csv"
+    with open(kb_csv, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=["video_id", "path"])
+        w.writeheader()
+        for i in range(4):
+            w.writerow({"video_id": f"TrainAbn{i}", "path": f"fake_{i}.mp4"})
+
+    return model, ckpt, rag_dir, cache_dir, val_csv, test_csv, ann, kb_csv
+
+
+def test_caption_rag_kb_resumable_and_builds_txt_index(tmp_path: Path):
+    _, _, rag_dir, _, _, _, _, kb_csv = _setup_mini_pipeline(tmp_path)
+    en, vi = parse_bilingual_caption('```json\n{"caption_en": "Armed robbery.", "caption_vi": "Cướp có vũ trang."}\n```')
+    assert en == "Armed robbery." and vi == "Cướp có vũ trang."
+
+    calls = {"n": 0}
+
+    def mock_caption(cls_label, frames):
+        calls["n"] += 1
+        return f"Suspect commits {cls_label}", f"Đối tượng thực hiện {cls_label}"
+
+    store = caption_and_index_rag_kb(
+        rag_dir=rag_dir,
+        train_kb_manifest=kb_csv,
+        caption_runner=mock_caption,
+        frame_loader=lambda p, s, e, n: ["f1", "f2"],
+        text_embedder=lambda txts: np.ones((len(txts), 16), dtype=np.float32),
+    )
+    assert calls["n"] == 4
+    assert store.abnormal_txt is not None and store.abnormal_txt.ntotal == 4
+
+    # Re-running skips already-captioned records (resumable!)
+    caption_and_index_rag_kb(
+        rag_dir=rag_dir,
+        train_kb_manifest=kb_csv,
+        caption_runner=mock_caption,
+        frame_loader=lambda p, s, e, n: ["f1", "f2"],
+        text_embedder=lambda txts: np.ones((len(txts), 16), dtype=np.float32),
+    )
+    assert calls["n"] == 4
+
+
+def test_eval_c2_rag_cli_end_to_end(tmp_path: Path):
+    _, ckpt, rag_dir, cache_dir, val_csv, test_csv, ann, _ = _setup_mini_pipeline(tmp_path)
+    out_json = tmp_path / "c2.json"
+    rc = eval_c2_main([
+        "--checkpoint", str(ckpt),
+        "--rag-dir", str(rag_dir),
+        "--val-manifest", str(val_csv),
+        "--test-manifest", str(test_csv),
+        "--annotations", str(ann),
+        "--cache-dir", str(cache_dir),
+        "--out", str(out_json),
+        "--n-bootstraps", "20",
+        "--device", "cpu",
+    ])
+    assert rc == 0
+    payload = json.loads(out_json.read_text(encoding="utf-8"))
+    assert payload["n_videos"] == 2
+    assert 0.0 <= payload["auc_micro"] <= 1.0
+    assert payload["val_tune"]["n_val_videos"] == 2
+
+
+def test_eval_c3_soft_vlm_caches_verdicts_and_fuses(tmp_path: Path):
+    model, _, rag_dir, cache_dir, _, _, _, _ = _setup_mini_pipeline(tmp_path)
+    rag = MultimodalRAGStore.load(rag_dir)
+    grag = SurveillanceGraphRAG()
+    grag.add_past_events(rag.records)
+
+    calls = {"n": 0}
+
+    def mock_logits(s, u, frames):
+        calls["n"] += 1
+        return 3.0, -1.0
+
+    verifier = Qwen3SoftVerifier(logit_runner=mock_logits)
+    test_rows = [
+        {"video_id": "TestAbn1", "n_frames": 150, "fps": 30.0},
+        {"video_id": "TestNorm1", "n_frames": 150, "fps": 30.0},
+    ]
+    annotations = {
+        "TestAbn1": Annotation("TestAbn1", "Robbery", ((30, 89),)),
+        "TestNorm1": Annotation("TestNorm1", "Normal", ()),
+    }
+    vcache = tmp_path / "verdicts.jsonl"
+    res1 = evaluate_c3_soft_vlm(
+        model=model,
+        rag_store=rag,
+        graphrag=grag,
+        verifier=verifier,
+        test_rows=test_rows,
+        video_paths={"TestAbn1": "a.mp4", "TestNorm1": "n.mp4"},
+        annotations=annotations,
+        model_id="fake/siglip2",
+        sample_fps=2.0,
+        cache_dir=cache_dir,
+        verdict_cache_path=vcache,
+        trigger_threshold=0.0,
+        n_bootstraps=20,
+        clip_loader=lambda p, ts: ["f1", "f2"],
+    )
+    assert res1["clips_evaluated"] >= 2
+    assert res1["clips_newly_scored"] == calls["n"]
+    assert 0.0 <= res1["auc_micro"] <= 1.0
+
+    # Second run reuses verdict cache -> 0 new VLM calls!
+    res2 = evaluate_c3_soft_vlm(
+        model=model,
+        rag_store=rag,
+        graphrag=grag,
+        verifier=verifier,
+        test_rows=test_rows,
+        video_paths={"TestAbn1": "a.mp4", "TestNorm1": "n.mp4"},
+        annotations=annotations,
+        model_id="fake/siglip2",
+        sample_fps=2.0,
+        cache_dir=cache_dir,
+        verdict_cache_path=vcache,
+        trigger_threshold=0.0,
+        n_bootstraps=20,
+        clip_loader=lambda p, ts: ["f1", "f2"],
+    )
+    assert res2["clips_newly_scored"] == 0
