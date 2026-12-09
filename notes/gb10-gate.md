@@ -161,3 +161,19 @@ The box is idle. Two readings, 16 minutes apart, both empty.
 | Verdict | **go** |
 
 First reading 2026-12-09T06:55:08+07:00 was the same: 0%, 36 C, no compute process. The 10-minute bar is the gap between the two readings, not a polling loop. This go covers Phase 1 (`SigLIP 2-SO400M` 2 fps embedding extraction) and Phase 2 (Temporal MIL training) from `notes/2026-12-07-plan-above-080-auc.md`.
+
+## 2026-12-09 evening go
+
+Two idle readings 10 minutes 26 seconds apart, both at 1% GPU utilization.
+
+| Field | Value |
+|---|---|
+| Timestamp | 2026-12-09T19:49:35+07:00, read from the box (`date -Iseconds`) |
+| Host | `aitopatom-d4ac`, reached as `gx10@100.104.163.47` port 22 |
+| GPU util | 1% |
+| Temperature | 50 C |
+| Memory | `[N/A]` (GB10 unified memory). Host `free -h`: 121 GiB total, 105 GiB available |
+| Resident PIDs | 416877 `python` 395 MiB (idle/low-memory resident, 1% util) |
+| Verdict | **go** |
+
+First reading `2026-12-09T19:39:09+07:00` was `1%` util, `38 C`, `113 GiB` available, same PID `416877` at `395 MiB`. This go covers UCF-Crime test `SigLIP 2-SO400M` 2 fps embedding extraction (290 videos), RAG KB captioning, and C1/C2/C3 evaluations.

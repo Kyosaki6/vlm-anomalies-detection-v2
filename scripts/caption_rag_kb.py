@@ -30,28 +30,27 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from vad.rag.store import MultimodalRAGStore, PastEventRecord, l2_normalize  # noqa: E402
 from vad.verify.qwen3_soft import DEFAULT_QWEN3_MODEL_ID  # noqa: E402
 
-CaptionRunner = Callable[[str, Sequence[Any]], tuple[str, str]]
+CaptionRunner = Callable[[str, Sequence[Any]], str]
 FrameLoader = Callable[[str, float, float, int], list[Any]]
 TextEmbedder = Callable[[list[str]], np.ndarray]
 
 CAPTION_SYSTEM = (
-    "You are a factual CCTV surveillance captioner. Describe the security/safety anomaly "
-    "in these frames in 1-2 concise factual sentences in both English and Vietnamese. "
-    "Return ONLY valid JSON: {\"caption_en\": \"...\", \"caption_vi\": \"...\"}."
+    "You are a factual CCTV surveillance captioner. Describe the security or safety anomaly "
+    "in these frames in 1-2 concise factual English sentences. "
+    "Return ONLY valid JSON: {\"caption_en\": \"...\"}."
 )
 
 
-def parse_bilingual_caption(raw: str) -> tuple[str, str]:
-    """Parse {"caption_en": ..., "caption_vi": ...} from VLM output."""
+def parse_english_caption(raw: str) -> str:
+    """Parse {"caption_en": ...} from VLM output."""
     match = re.search(r"\{.*\}", raw, flags=re.DOTALL)
     if not match:
         raise ValueError(f"No JSON object in caption output: {raw[:80]!r}")
     data = json.loads(match.group(0))
     en = str(data.get("caption_en", "")).strip()
-    vi = str(data.get("caption_vi", "")).strip()
     if not en:
         raise ValueError("Missing non-empty 'caption_en' in VLM caption JSON")
-    return en, vi
+    return en
 
 
 def _default_frame_loader(video_path: str, t_start: float, t_end: float, n_frames: int = 6) -> list[Any]:
@@ -93,11 +92,11 @@ def _make_qwen3_caption_runner(model_id: str, quantization: str = "bf16") -> Cap
     model = AutoModelForImageTextToText.from_pretrained(model_id, **kwargs)
     model.eval()
 
-    def _run(class_label: str, frames: Sequence[Any]) -> tuple[str, str]:
+    def _run(class_label: str, frames: Sequence[Any]) -> str:
         content = [{"type": "image", "image": f} for f in frames]
         content.append({
             "type": "text",
-            "text": f"Event category hint: {class_label}. Describe what happens in 1-2 factual sentences (EN + VI JSON).",
+            "text": f"Event category hint: {class_label}. Describe what happens in 1-2 factual English sentences (JSON).",
         })
         messages = [
             {"role": "system", "content": CAPTION_SYSTEM},
@@ -106,10 +105,10 @@ def _make_qwen3_caption_runner(model_id: str, quantization: str = "bf16") -> Cap
         prompt = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
         inputs = processor(text=[prompt], images=list(frames), return_tensors="pt").to(model.device)
         with torch.no_grad():
-            gen = model.generate(**inputs, max_new_tokens=192, do_sample=False)
+            gen = model.generate(**inputs, max_new_tokens=160, do_sample=False)
         trimmed = gen[0, inputs["input_ids"].shape[1]:]
         raw = str(processor.decode(trimmed, skip_special_tokens=True))
-        return parse_bilingual_caption(raw)
+        return parse_english_caption(raw)
 
     return _run
 
@@ -152,8 +151,8 @@ def caption_and_index_rag_kb(
         if runner is None:
             runner = _make_qwen3_caption_runner(vlm_model_id, quantization=quantization)
         frames = loader(vpath, rec.t_start, rec.t_end, n_frames)
-        cap_en, cap_vi = runner(rec.class_label, frames)
-        updated_records[i] = replace(rec, caption_en=cap_en, caption_vi=cap_vi)
+        cap_en = runner(rec.class_label, frames)
+        updated_records[i] = replace(rec, caption_en=cap_en, caption_vi="")
         n_captioned += 1
         if save_every > 0 and n_captioned % save_every == 0:
             store.records = updated_records

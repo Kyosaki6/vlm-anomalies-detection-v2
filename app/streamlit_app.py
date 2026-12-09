@@ -217,15 +217,9 @@ def _graphrag_stec_tab(run) -> None:
     g5.metric("Protocol", panel["protocol"])
     st.progress(min(100, max(0, int(esoac["total_score"]))) / 100.0)
 
-    col_en, col_vi = st.columns(2)
-    with col_en:
-        st.markdown("**Bilingual SOP Checklist (EN)**")
-        for i, step in enumerate(panel["handling_sop_en"]):
-            st.checkbox(step, key=f"sop-en-{run.video_id}-{i}")
-    with col_vi:
-        st.markdown("**Quy trình xử lý (VI)**")
-        for i, step in enumerate(panel["handling_sop_vi"]):
-            st.checkbox(step, key=f"sop-vi-{run.video_id}-{i}")
+    st.markdown("**Standard Operating Procedure (SOP) Checklist**")
+    for i, step in enumerate(panel["handling_sop_en"]):
+        st.checkbox(step, key=f"sop-en-{run.video_id}-{i}")
 
     st.markdown("**Past Event Precedents**")
     if panel["precedents"]:
