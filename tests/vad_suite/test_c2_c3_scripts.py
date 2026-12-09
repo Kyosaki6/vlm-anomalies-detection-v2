@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from scripts.caption_rag_kb import caption_and_index_rag_kb, parse_bilingual_caption
+from scripts.caption_rag_kb import caption_and_index_rag_kb, parse_english_caption
 from scripts.eval_c2_rag import main as eval_c2_main
 from scripts.eval_c3_soft_vlm import evaluate_c3_soft_vlm
 from vad.datasets.ucf_crime import Annotation
@@ -77,14 +77,14 @@ def _setup_mini_pipeline(tmp_path: Path, dim: int = 16):
 
 def test_caption_rag_kb_resumable_and_builds_txt_index(tmp_path: Path):
     _, _, rag_dir, _, _, _, _, kb_csv = _setup_mini_pipeline(tmp_path)
-    en, vi = parse_bilingual_caption('```json\n{"caption_en": "Armed robbery.", "caption_vi": "Cướp có vũ trang."}\n```')
-    assert en == "Armed robbery." and vi == "Cướp có vũ trang."
+    en = parse_english_caption('```json\n{"caption_en": "Armed robbery."}\n```')
+    assert en == "Armed robbery."
 
     calls = {"n": 0}
 
     def mock_caption(cls_label, frames):
         calls["n"] += 1
-        return f"Suspect commits {cls_label}", f"Đối tượng thực hiện {cls_label}"
+        return f"Suspect commits {cls_label}"
 
     store = caption_and_index_rag_kb(
         rag_dir=rag_dir,
