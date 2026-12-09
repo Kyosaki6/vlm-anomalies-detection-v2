@@ -145,11 +145,11 @@ Upgrade `vad/graph/policy.py` and `configs/policy.yaml` into a genuine **Event-P
 
 #### 3.1 Graph Schema (NetworkX MultiDiGraph, JSON/YAML-backed, Zero External DB Overhead)
 - **Node Types:**
-  1. `EventType` (13 UCF-Crime classes + `Normal` + `Unknown`) — includes Vietnamese & English definitions, legal/safety severity baseline.
-  2. `PastEvent` (the ~1,800 mined historical incidents from `train_kb`) — stores `incident_id`, `event_type`, `caption`, `visual_summary`, `outcome`, `embedding_idx`.
+  1. `EventType` (13 UCF-Crime classes + `Normal` + `Unknown`; extensible to S-TEC commercial security classes in Phase 6) — includes Vietnamese & English definitions, legal/safety severity baseline.
+  2. `PastEvent` (the ~1,800 mined historical incidents from `train_kb`, plus optional real-world S-TEC NAVI E-S-O-A-C incident records in Phase 6) — stores `incident_id`, `event_type`, `caption`, `visual_summary`, `outcome`, `embedding_idx`.
   3. `VisualCue` (~50–80 atomic visual/behavioral indicators, e.g., `visible_fire_or_smoke`, `forced_door_entry`, `concealing_item`, `weapon_brandished`, `physical_strike`, `vehicle_collision`, `person_knocked_down`).
-  4. `HandlingProcedure` (detailed step-by-step SOPs in Vietnamese & English: immediate containment, responder dispatch, evidence preservation, notification chain, safety warnings).
-  5. `Context` (`Zone`: `school_gate`, `market`, `highway`, `parking_lot`, `retail_store`; `TimeBand`: `day`, `night`).
+  4. `HandlingProcedure` (detailed step-by-step SOPs in Vietnamese & English: immediate containment, responder dispatch, evidence preservation, notification chain, safety warnings; aligned with S-TEC `Yellow` / `Orange` / `Red Alert` tiers in Phase 6).
+  5. `Context` (`Zone`: `school_gate`, `market`, `highway`, `parking_lot`, `retail_store`; `TimeBand`: `day`, `night`; extensible to S-TEC E-S-O-A-C `Environment` + `Space` security tiers).
 - **Edge Types:**
   - `(PastEvent) -[INSTANCE_OF]-> (EventType)`
   - `(PastEvent) -[SIMILAR_TO {weight}]-> (PastEvent)` (k-NN graph in SigLIP 2 space — enables finding *clusters* of analogous past cases!)
@@ -238,6 +238,31 @@ Fix everything that went wrong in `A6` (which dropped AUC by -5.10) and `LoRA RA
 
 ---
 
+### Phase 6 (Expansion Improvement): S-TEC NAVI E-S-O-A-C Knowledge Base & `Data_stec` Domain Adaptation
+
+After locking the UCF-Crime >0.80 AUC benchmark (Tracks 1 & 2), expand the system from an academic crime benchmark into a **real-world commercial physical-security deployment** using the **S-TEC NAVI E-S-O-A-C dataset** (translated to English) paired with the **`Data_stec`** visual dataset:
+
+#### 6.1 Real-World GraphRAG Knowledge Base (E-S-O-A-C + 100-Point Risk Score)
+- **Ingest Real Historical Precedents:** Load the translated S-TEC NAVI prevention records (`STEC-2011-*` through `STEC-2025-*`) as real `PastEvent` nodes in `vad/graph/graphrag.py`, replacing hand-crafted placeholder precedents with ~470+ documented field-agent cases across hospitals, factories, apartments, hotels, and commercial buildings.
+- **Upgrade Alert Policy (`configs/policy.yaml` & `vad/graph/policy.py`) with S-TEC's 100-Point Risk Score Rubric:**
+  - **Environment `[E]` (20 pts):** Time of day (`Day`/`Night`/`Late Night`, 10 pts) + Weather/Lighting (`Indoor`/`Outdoor`/`Low-light`/`Rain`, 10 pts).
+  - **Space `[S]` (20 pts):** Physical zone (parking lot, entrance, manufacturing floor, mechanical room, lobby, 10 pts) + Security tier (restricted area, pedestrian zone, vehicle zone, public/uncontrolled, 10 pts).
+  - **Object `[O]` (30 pts):** Primary object type (person, vehicle, internal/external facility, object, drone, 15 pts) + State/possessions (15 pts).
+  - **Action `[A]` (30 pts):** Temporal trajectory escalation stage (`10 → 20 → 25 → 30 pts`) + physical interaction.
+  - **Context `[C]` & Automated SOP Tiers:** Map total Risk Score + predicted intent directly to S-TEC's `Yellow Alert`, `Orange Alert`, and `Red Alert` escalation workflows.
+
+#### 6.2 Extended Tier-2 VLM Output Schema (E-S-O-A-C Grounded)
+- Extend the Phase 4.2 structured JSON output with an optional `esoac` block (`environment`, `space`, `object`, `action_trajectory`, `predicted_risk`, `risk_score_100`, `sop_tier`) so Qwen3-VL-8B produces operator-ready security reports aligned with real S-TEC SOPs.
+
+#### 6.3 Cross-Domain Transfer & Evaluation on `Data_stec` (Track 3)
+- **Taxonomy Mapping:** Map the 21 `Data_stec` folders cleanly to S-TEC incident categories (deduplicating bilingual/overlapping folder names):
+  - **Theft / Trespassing / Violence:** `Ăn trộm` + `TRỘM CẮP` → `Theft/Burglary`; `Đánh nhau` → `Assault/Fighting`; `Unauthorized_person`, `Masked_people` → `Unauthorized Access`.
+  - **Fire / Safety / Medical / Suicide Prevention:** `Fire_and_Smoke` → `Fire/Facility Hazard`; `Fallen_person` + `NGÃ` → `Medical Emergency / Fall`; `NHẢY` → `Suicide Prevention / Jump`; `Person_Approaching_a_Hazardous_Area`, `Crowd`, `Luggage`, `Car_parking` → `Zone/Safety Hazard`.
+  - **Workplace & Guard Compliance (`Rule Violation`):** `No-PPE`, `PPE`, `NGỦ`, `Security_guard_smoking`, `Security_guard_using_phone`, `Security_guard_sitting_in_motorbike`, `Security_guard_unprofessional_posture`.
+- **Zero-Shot + RAG Transfer Check:** Evaluate the Phase 1–4 pipeline (with S-TEC E-S-O-A-C prompts & GraphRAG SOPs) on `Data_stec` as **Track 3 (Commercial Security Domain Transfer)**, keeping it strictly separate from the locked UCF-Crime 290-video benchmark.
+
+---
+
 ## 4. Disciplined Ablation Roadmap (Proving Every Gain)
 
 Every row is evaluated on the exact same frozen **UCF-Crime 290 test videos** with **micro frame-level AUC + video-level 95% bootstrap CI**, **FA/hour**, **Incident Recall**, and **Past-Event Top-3 Accuracy**:
@@ -252,6 +277,7 @@ Every row is evaluated on the exact same frozen **UCF-Crime 290 test videos** wi
 | **C1** | `SigLIP 2-SO400M` (2 fps) + Lightweight Temporal MIL + Text-Align Head | Yes (video-level labels, 1,360 train) | **84 – 87** |
 | **C2** | C1 + Clean Anomaly-Mined Multimodal RAG (`S_temp + S_rag`) | Yes | **85 – 88** |
 | **C3 (Track 2 — Headline)** | C2 + GraphRAG 2-Hop Cues + Qwen3-VL-8B Continuous Soft Fusion + SOP Output | Yes | **86 – 89+** |
+| **D1 (Track 3 — Expansion)** | C3 adapted to `Data_stec` + S-TEC NAVI E-S-O-A-C GraphRAG & 100-pt Risk Score SOP | Domain Transfer (`Data_stec`) | Evaluated separately (Recall / SOP Accuracy) |
 
 ---
 

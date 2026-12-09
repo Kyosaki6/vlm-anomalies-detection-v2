@@ -58,7 +58,7 @@ class SigLIPEmbedder:
     def __init__(self, model_id: str = DEFAULT_MODEL_ID, device: str | None = None,
                  dtype: str = "float32", batch_size: int = DEFAULT_BATCH_SIZE,
                  model: Any = None, processor: Any = None):
-        if dtype not in ("float32", "float16", "float64"):
+        if dtype not in ("float32", "float16", "bfloat16", "float64"):
             raise ValueError(f"dtype không hỗ trợ: {dtype!r}")
         if batch_size < 1:
             raise ValueError(f"batch_size phải >= 1, nhận {batch_size}")

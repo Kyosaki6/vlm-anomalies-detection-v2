@@ -1,0 +1,161 @@
+# -*- coding: utf-8 -*-
+"""Lightweight Weakly-Supervised Temporal MIL + Text-Align Head (Phase 2.1).
+
+Operates on frozen SigLIP 2-SO400M snippet embeddings (T, D):
+  - Local-Global Temporal Encoder: multi-scale dilated 1D conv + Transformer encoder layer.
+  - C-Branch (Binary Anomaly): per-snippet anomaly logit/probability trained with Top-K MIL BCE
+    + temporal smoothness + sparsity regularization.
+  - A-Branch (Text-Aligned Query): residual projection back into SigLIP 2 embedding space,
+    L2-normalized so it remains compatible with SigLIP 2 text & FAISS RAG retrieval.
+"""
+from __future__ import annotations
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+class LocalGlobalTemporalBlock(nn.Module):
+    """Multi-scale 1D dilated conv (local motion) + self-attention (global context)."""
+
+    def __init__(self, hidden_dim: int, num_heads: int = 4, dropout: float = 0.5):
+        super().__init__()
+        self.conv1 = nn.Conv1d(hidden_dim, hidden_dim, kernel_size=3, padding=1, dilation=1)
+        self.conv2 = nn.Conv1d(hidden_dim, hidden_dim, kernel_size=3, padding=2, dilation=2)
+        self.norm1 = nn.LayerNorm(hidden_dim)
+        self.attn = nn.MultiheadAttention(
+            embed_dim=hidden_dim, num_heads=num_heads, dropout=dropout, batch_first=True
+        )
+        self.norm2 = nn.LayerNorm(hidden_dim)
+        self.ffn = nn.Sequential(
+            nn.Linear(hidden_dim, hidden_dim * 2),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim * 2, hidden_dim),
+            nn.Dropout(dropout),
+        )
+        self.norm3 = nn.LayerNorm(hidden_dim)
+        self.dropout = nn.Dropout(dropout)
+
+    def forward(self, x: torch.Tensor, key_padding_mask: torch.Tensor | None = None) -> torch.Tensor:
+        # x: (B, T, H)
+        xt = x.transpose(1, 2)
+        local_feat = F.gelu(self.conv1(xt)) + F.gelu(self.conv2(xt))
+        x = self.norm1(x + self.dropout(local_feat.transpose(1, 2)))
+        attn_out, _ = self.attn(x, x, x, key_padding_mask=key_padding_mask, need_weights=False)
+        x = self.norm2(x + self.dropout(attn_out))
+        x = self.norm3(x + self.ffn(x))
+        return x
+
+
+class TemporalMILModel(nn.Module):
+    """Dual-branch Temporal MIL + SigLIP-Aligned Query Encoder."""
+
+    def __init__(
+        self,
+        in_dim: int = 1152,
+        hidden_dim: int = 512,
+        num_layers: int = 2,
+        num_heads: int = 4,
+        dropout: float = 0.5,
+    ):
+        super().__init__()
+        self.in_dim = in_dim
+        self.hidden_dim = hidden_dim
+
+        self.in_proj = nn.Sequential(
+            nn.Linear(in_dim, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+        )
+        self.blocks = nn.ModuleList(
+            [LocalGlobalTemporalBlock(hidden_dim, num_heads=num_heads, dropout=dropout) for _ in range(num_layers)]
+        )
+        # C-Branch: binary anomaly logit per snippet
+        self.c_head = nn.Sequential(
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim, 1),
+        )
+        # A-Branch: residual projection back to SigLIP 2 embedding space
+        self.a_head = nn.Sequential(
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim, in_dim),
+        )
+        # Learnable residual gate initialized small so A-Branch starts near frozen SigLIP 2
+        self.a_gate = nn.Parameter(torch.tensor(0.1))
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Forward pass.
+
+        Args:
+            x: (B, T, D) L2-normalized SigLIP 2 embeddings.
+            mask: (B, T) bool tensor, True for valid tokens, False for padding.
+
+        Returns:
+            logits: (B, T) per-snippet anomaly logits.
+            aligned: (B, T, D) L2-normalized temporally enriched SigLIP embeddings.
+        """
+        key_padding_mask = (~mask) if mask is not None else None
+        h = self.in_proj(x)
+        for blk in self.blocks:
+            h = blk(h, key_padding_mask=key_padding_mask)
+        logits = self.c_head(h).squeeze(-1)
+        aligned = F.normalize(x + self.a_gate * self.a_head(h), p=2, dim=-1)
+        return logits, aligned
+
+
+def mil_bce_loss(
+    logits: torch.Tensor,
+    labels: torch.Tensor,
+    mask: torch.Tensor | None = None,
+    top_k_frac: float = 0.125,
+    smooth_weight: float = 8e-5,
+    sparse_weight: float = 8e-5,
+) -> torch.Tensor:
+    """Top-K Multiple Instance Learning BCE + temporal smoothness + sparsity loss.
+
+    Args:
+        logits: (B, T) per-snippet logits.
+        labels: (B,) float tensor in {0.0, 1.0} (video-level normal/abnormal).
+        mask: (B, T) bool tensor (True = valid snippet).
+    """
+    bsz, seq_len = logits.shape
+    probs = torch.sigmoid(logits)
+    video_logits = []
+    smooth_terms = []
+    sparse_terms = []
+
+    for i in range(bsz):
+        if mask is not None:
+            valid = mask[i]
+            li = logits[i, valid]
+            pi = probs[i, valid]
+        else:
+            li = logits[i]
+            pi = probs[i]
+
+        n = li.numel()
+        if n == 0:
+            continue
+        k = max(1, int(round(n * top_k_frac)))
+        topk_vals, _ = torch.topk(li, k=k)
+        video_logits.append(topk_vals.mean())
+
+        if n > 1:
+            smooth_terms.append(torch.mean((pi[1:] - pi[:-1]) ** 2))
+        if labels[i] > 0.5:
+            sparse_terms.append(torch.mean(pi))
+
+    if not video_logits:
+        return logits.sum() * 0.0
+
+    vid_logit_tensor = torch.stack(video_logits)
+    bce = F.binary_cross_entropy_with_logits(vid_logit_tensor, labels[: len(video_logits)])
+    smooth = torch.stack(smooth_terms).mean() if smooth_terms else logits.new_tensor(0.0)
+    sparse = torch.stack(sparse_terms).mean() if sparse_terms else logits.new_tensor(0.0)
+    return bce + smooth_weight * smooth + sparse_weight * sparse

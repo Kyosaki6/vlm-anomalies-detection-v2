@@ -11,7 +11,7 @@ env/
 .coverage
 
 # --- Model / tệp lớn (tải lại được, không đưa lên repo) ---
-models/
+/models/
 *.gguf
 *.bin
 *.pt
