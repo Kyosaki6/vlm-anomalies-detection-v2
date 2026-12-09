@@ -1,0 +1,343 @@
+# -*- coding: utf-8 -*-
+"""Track 3 Evaluation on Data_stec: S-TEC E-S-O-A-C Mapping, Zero-Shot MIL + Lightweight Multi-Class Head.
+
+Usage:
+    python scripts/eval_datastec.py \
+        --manifest manifests/datastec_videos.csv \
+        --checkpoint checkpoints/temporal_mil_so400m.pt \
+        --out results/eval_D1_datastec.json \
+        --train-head
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import math
+import os
+import sys
+import time
+import unicodedata
+from collections import Counter, defaultdict
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+import torch.nn as nn
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from scripts.eval_temporal_mil import load_mil_checkpoint, score_embeddings_mil  # noqa: E402
+from vad.embed.cache import DEFAULT_CACHE_DIR, has_cached, load_embeddings  # noqa: E402
+from vad.eval.metrics import roc_auc  # noqa: E402
+from vad.graph.graphrag import SurveillanceGraphRAG  # noqa: E402
+
+ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_OUT = ROOT / "results" / "eval_D1_datastec.json"
+
+
+def _norm_key(text: str) -> str:
+    """Fold Unicode accents and lowercase for robust Vietnamese/English folder matching."""
+    nfd = unicodedata.normalize("NFD", text.strip().lower())
+    stripped = "".join(ch for ch in nfd if unicodedata.category(ch) != "Mn")
+    return stripped.replace("đ", "d")
+
+
+def map_datastec_folder_to_event(split_or_path: str) -> tuple[str, bool]:
+    """Map a Data_stec folder/path name to (canonical S-TEC EventType, is_anomalous).
+
+    Returns ("Normal", False) for benign baseline folders, or (EventType, True) for incident folders.
+    """
+    k = _norm_key(split_or_path)
+    if any(tok in k for tok in ("normal", "benign", "patrol_normal", "standing", "walking")):
+        return "Normal", False
+    if any(tok in k for tok in ("an trom", "trom cap", "steal", "theft", "shoplift")):
+        return "Stealing", True
+    if any(tok in k for tok in ("danh nhau", "fight", "assault", "violence")):
+        return "Fighting", True
+    if any(tok in k for tok in ("nga", "fallen", "fall_")):
+        return "Fallen_Person", True
+    if any(tok in k for tok in ("ngu", "sleep")):
+        return "Sleeping_On_Duty", True
+    if any(tok in k for tok in ("nhay", "jump", "climb", "trespass", "unauthorized")):
+        return "Unauthorized_Access", True
+    if "crowd" in k:
+        return "Crowd_Surge", True
+    if any(tok in k for tok in ("luggage", "bag", "unattended")):
+        return "Unattended_Luggage", True
+    if any(tok in k for tok in ("fire", "smoke", "arson", "leak")):
+        return "Fire_Leak_Damage", True
+    if "security_guard" in k:
+        # Non-sleeping guard activity folders without explicit anomaly cue default to Normal
+        if any(tok in k for tok in ("phone", "absent", "leaving")):
+            return "Sleeping_On_Duty", True
+        return "Normal", False
+    return "Unknown", True
+
+
+class DataStecMultiClassHead(nn.Module):
+    """Lightweight 2-layer MLP head over mean+max pooled SigLIP 2 embeddings."""
+
+    def __init__(self, in_dim: int, num_classes: int, hidden_dim: int = 256, dropout: float = 0.3):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(in_dim * 2, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim, num_classes),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.net(x)
+
+
+def pool_video_embedding(embs: np.ndarray) -> np.ndarray:
+    """Mean + max pooling over (T, D) -> (2*D,) float32 video descriptor."""
+    arr = np.asarray(embs, dtype=np.float32)
+    if arr.ndim != 2 or arr.shape[0] == 0:
+        raise ValueError(f"Expected non-empty 2-D embeddings, got {arr.shape}")
+    mean_v = arr.mean(axis=0)
+    max_v = arr.max(axis=0)
+    return np.concatenate([mean_v, max_v], axis=0).astype(np.float32)
+
+
+def train_datastec_multiclass_head(
+    features: np.ndarray,
+    labels: list[str],
+    val_ratio: float = 0.2,
+    epochs: int = 30,
+    lr: float = 1e-3,
+    seed: int = 42,
+    device: torch.device | str = "cpu",
+    save_path: Path | None = None,
+) -> dict[str, Any]:
+    """Train a lightweight multi-class head on pooled Data_stec embeddings (trains in < 2 min)."""
+    classes = sorted(set(labels))
+    if len(classes) < 2:
+        return {"trained": False, "reason": f"Need >= 2 classes, got {classes}"}
+
+    cls_to_idx = {c: i for i, c in enumerate(classes)}
+    y_all = np.array([cls_to_idx[c] for c in labels], dtype=np.int64)
+
+    rng = np.random.default_rng(seed)
+    train_idx: list[int] = []
+    val_idx: list[int] = []
+    for c_idx in range(len(classes)):
+        idxs = np.where(y_all == c_idx)[0]
+        rng.shuffle(idxs)
+        n_val = max(1, int(round(len(idxs) * val_ratio))) if len(idxs) >= 2 else 0
+        val_idx.extend(idxs[:n_val].tolist())
+        train_idx.extend(idxs[n_val:].tolist())
+
+    if not train_idx or not val_idx:
+        return {"trained": False, "reason": "Insufficient samples for stratified train/val split"}
+
+    torch.manual_seed(seed)
+    dev = torch.device(device)
+    x_tr = torch.from_numpy(features[train_idx]).to(dev)
+    y_tr = torch.from_numpy(y_all[train_idx]).to(dev)
+    x_va = torch.from_numpy(features[val_idx]).to(dev)
+    y_va = torch.from_numpy(y_all[val_idx]).to(dev)
+
+    in_dim = features.shape[1] // 2
+    head = DataStecMultiClassHead(in_dim=in_dim, num_classes=len(classes)).to(dev)
+    opt = torch.optim.AdamW(head.parameters(), lr=lr, weight_decay=1e-2)
+    loss_fn = nn.CrossEntropyLoss()
+
+    best_acc = -1.0
+    best_state = None
+    best_preds = None
+    for _ in range(epochs):
+        head.train()
+        opt.zero_grad(set_to_none=True)
+        logits = head(x_tr)
+        loss = loss_fn(logits, y_tr)
+        loss.backward()
+        opt.step()
+
+        head.eval()
+        with torch.no_grad():
+            preds = head(x_va).argmax(dim=-1)
+            acc = float((preds == y_va).float().mean().item())
+            if acc > best_acc:
+                best_acc = acc
+                best_preds = preds.cpu().numpy()
+                best_state = {k: v.cpu().clone() for k, v in head.state_dict().items()}
+
+    # Compute macro-F1 on validation split
+    y_va_np = y_all[val_idx]
+    assert best_preds is not None
+    f1s: list[float] = []
+    per_class: dict[str, dict[str, Any]] = {}
+    for c_name, c_idx in cls_to_idx.items():
+        tp = int(((best_preds == c_idx) & (y_va_np == c_idx)).sum())
+        fp = int(((best_preds == c_idx) & (y_va_np != c_idx)).sum())
+        fn = int(((best_preds != c_idx) & (y_va_np == c_idx)).sum())
+        support = int((y_va_np == c_idx).sum())
+        prec = tp / (tp + fp) if (tp + fp) > 0 else 0.0
+        rec = tp / (tp + fn) if (tp + fn) > 0 else 0.0
+        f1 = (2 * prec * rec / (prec + rec)) if (prec + rec) > 0 else 0.0
+        if support > 0:
+            f1s.append(f1)
+        per_class[c_name] = {"support": support, "precision": round(prec, 4), "recall": round(rec, 4), "f1": round(f1, 4)}
+
+    if save_path is not None and best_state is not None:
+        save_path.parent.mkdir(parents=True, exist_ok=True)
+        torch.save({"state_dict": best_state, "classes": classes, "in_dim": in_dim}, save_path)
+
+    return {
+        "trained": True,
+        "n_train": len(train_idx),
+        "n_val": len(val_idx),
+        "classes": classes,
+        "val_accuracy": round(best_acc, 4),
+        "val_macro_f1": round(float(np.mean(f1s)) if f1s else 0.0, 4),
+        "per_class": per_class,
+        "checkpoint": str(save_path) if save_path is not None else None,
+    }
+
+
+def evaluate_datastec(
+    manifest_path: str | Path,
+    checkpoint_path: str | Path,
+    cache_dir: str | Path = DEFAULT_CACHE_DIR,
+    model_id: str | None = None,
+    sample_fps: float | None = None,
+    debias_beta: float | None = None,
+    top_k_frac: float = 0.125,
+    threshold: float = 0.5,
+    train_head: bool = False,
+    head_out: Path | None = None,
+    device: str | None = None,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Run zero-shot TemporalMIL + S-TEC GraphRAG mapping on Data_stec, plus optional multi-class head."""
+    t0 = time.time()
+    dev = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
+    model, ckpt_cfg = load_mil_checkpoint(checkpoint_path, device=dev)
+    mid = model_id or str(ckpt_cfg.get("model_id", "google/siglip2-so400m-patch14-384"))
+    fps = sample_fps if sample_fps is not None else float(ckpt_cfg.get("fps", 2.0))
+    beta = debias_beta if debias_beta is not None else float(ckpt_cfg.get("debias_beta", 0.5))
+
+    grag = SurveillanceGraphRAG()
+    with open(manifest_path, newline="", encoding="utf-8-sig") as f:
+        rows = list(csv.DictReader(f))
+
+    video_scores: list[float] = []
+    video_is_anom: list[bool] = []
+    per_category_scores: dict[str, list[float]] = defaultdict(list)
+    pooled_feats: list[np.ndarray] = []
+    mapped_labels: list[str] = []
+    flagged_count = 0
+    skipped = 0
+
+    for r in rows:
+        vid = r["video_id"]
+        if not has_cached(mid, vid, fps, cache_dir):
+            skipped += 1
+            continue
+        embs = load_embeddings(mid, vid, fps, cache_dir).astype(np.float32)
+        probs = score_embeddings_mil(model, embs, device=dev, debias_beta=beta, return_aligned=False)
+        assert isinstance(probs, np.ndarray)
+        k = max(1, int(round(len(probs) * top_k_frac)))
+        vid_score = float(np.sort(probs)[-k:].mean())
+
+        ev_label, is_anom = map_datastec_folder_to_event(r.get("split") or r.get("path", ""))
+        video_scores.append(vid_score)
+        video_is_anom.append(is_anom)
+        per_category_scores[ev_label].append(vid_score)
+        pooled_feats.append(pool_video_embedding(embs))
+        mapped_labels.append(ev_label)
+        if vid_score >= threshold:
+            flagged_count += 1
+
+    if not video_scores:
+        raise RuntimeError(f"No cached Data_stec embeddings found for manifest={manifest_path}, model={mid}, fps={fps}")
+
+    raw_auc = roc_auc(video_scores, video_is_anom)
+    vid_auc = None if math.isnan(raw_auc) else round(float(raw_auc), 4)
+
+    category_summary = {}
+    for cat, scs in sorted(per_category_scores.items()):
+        has_sop = ("event", cat) in grag.graph or cat == "Normal"
+        category_summary[cat] = {
+            "count": len(scs),
+            "mean_mil_score": round(float(np.mean(scs)), 4),
+            "pct_above_threshold": round(float(np.mean([s >= threshold for s in scs])), 4),
+            "graphrag_sop_mapped": has_sop,
+        }
+
+    head_res = None
+    if train_head:
+        feat_mat = np.stack(pooled_feats, axis=0)
+        head_res = train_datastec_multiclass_head(
+            feat_mat, mapped_labels, seed=seed, device=dev, save_path=head_out
+        )
+
+    return {
+        "dataset": "Data_stec",
+        "manifest": str(manifest_path),
+        "checkpoint": str(checkpoint_path),
+        "n_evaluated": len(video_scores),
+        "n_skipped": skipped,
+        "n_anomalous": int(sum(video_is_anom)),
+        "n_normal": int(len(video_is_anom) - sum(video_is_anom)),
+        "zero_shot_video_auc": vid_auc,
+        "threshold": threshold,
+        "flagged_above_threshold": flagged_count,
+        "category_counts": dict(Counter(mapped_labels)),
+        "category_summary": category_summary,
+        "multiclass_head": head_res,
+        "elapsed_s": round(time.time() - t0, 2),
+        "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--manifest", default="manifests/datastec_videos.csv")
+    p.add_argument("--checkpoint", default="checkpoints/temporal_mil_so400m.pt")
+    p.add_argument("--cache-dir", default=str(DEFAULT_CACHE_DIR))
+    p.add_argument("--out", default=str(DEFAULT_OUT))
+    p.add_argument("--model", default=None)
+    p.add_argument("--fps", type=float, default=None)
+    p.add_argument("--debias-beta", type=float, default=None)
+    p.add_argument("--threshold", type=float, default=0.5)
+    p.add_argument("--train-head", action="store_true")
+    p.add_argument("--head-out", default="checkpoints/datastec_multiclass_head.pt")
+    p.add_argument("--device", default=None)
+    p.add_argument("--seed", type=int, default=42)
+    args = p.parse_args(argv)
+
+    res = evaluate_datastec(
+        manifest_path=args.manifest,
+        checkpoint_path=args.checkpoint,
+        cache_dir=args.cache_dir,
+        model_id=args.model,
+        sample_fps=args.fps,
+        debias_beta=args.debias_beta,
+        threshold=args.threshold,
+        train_head=args.train_head,
+        head_out=Path(args.head_out) if args.train_head else None,
+        device=args.device,
+        seed=args.seed,
+    )
+    out_path = Path(args.out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out_path.with_name(out_path.name + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(res, f, ensure_ascii=False, indent=2, allow_nan=False)
+    os.replace(tmp, out_path)
+    print(
+        f"Data_stec D1: evaluated={res['n_evaluated']} (skipped={res['n_skipped']}) | "
+        f"zero_shot_video_auc={res['zero_shot_video_auc']} | "
+        f"head={res['multiclass_head']['val_accuracy'] if res['multiclass_head'] and res['multiclass_head'].get('trained') else 'off'} -> {out_path}"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
