@@ -65,7 +65,8 @@ def score_holdout(
     for ex in examples:
         text = generate_fn(ex)
         if ex.get("golden_present"):
-            cited = str(ex["retrieved"][0]["video_id"])
+            golden_rows = [r for r in ex["retrieved"] if r.get("role") == "golden"]
+            cited = str((golden_rows[0] if golden_rows else ex["retrieved"][0])["video_id"])
             if cited and cited in text:
                 hits += 1
         if ex.get("abstain"):

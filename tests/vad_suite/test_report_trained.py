@@ -49,6 +49,43 @@ def test_missing_citation_accuracy_raises():
         render_section(_load("ablation_A4c.json"), _load("ablation_A6.json"), {"class_prior": 0.26})
 
 
+def test_trained_mapping_fills_the_r3_cell():
+    """Bỏ trained, hoặc render từ adapter cũ, ô R3 vẫn 'not run'. Thiếu auc_micro phải ném."""
+    text = render_section(
+        _load("ablation_A4c.json"),
+        _load("ablation_A6.json"),
+        _holdout(),
+        trained={"auc_micro": 0.7012, "ci_lo": 0.6123, "ci_hi": 0.7845},
+    )
+    assert "| R3 | 70.12 [61.23, 78.45] |" in text
+    assert "not run" not in text
+    # Đoạn mở phải nói eval đã chạy. Câu "không được chạy" ở đây là nói dối.
+    paragraph = text.split("\n\n")[1]
+    assert "đã chạy" in paragraph
+    assert "không được chạy" not in paragraph
+    with pytest.raises(ValueError, match="auc_micro"):
+        render_section(
+            _load("ablation_A4c.json"),
+            _load("ablation_A6.json"),
+            _holdout(),
+            trained={"ci_lo": 0.61, "ci_hi": 0.78},
+        )
+    with pytest.raises(ValueError, match="ci_lo"):
+        render_section(
+            _load("ablation_A4c.json"),
+            _load("ablation_A6.json"),
+            _holdout(),
+            trained={"auc_micro": 0.70, "ci_hi": 0.78},
+        )
+    with pytest.raises(ValueError, match="ci_hi"):
+        render_section(
+            _load("ablation_A4c.json"),
+            _load("ablation_A6.json"),
+            _holdout(),
+            trained={"auc_micro": 0.70, "ci_lo": 0.61},
+        )
+
+
 def test_written_section_equals_the_renderer():
     """File đã sinh phải trùng byte với render_section trên đúng các nguồn."""
     if not SECTION.is_file():

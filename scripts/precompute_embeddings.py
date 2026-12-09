@@ -109,7 +109,8 @@ def main(argv=None) -> int:
     p.add_argument("--model", action="append", default=None,
                    help=f"HF model id; lặp lại để embed nhiều model trong một lượt giải mã (mặc định {DEFAULT_MODEL_ID})")
     p.add_argument("--fps", type=float, default=1.0, help="tần suất lấy mẫu (khung/giây)")
-    p.add_argument("--dtype", default="float32", choices=["float32", "float16"])
+    p.add_argument("--dtype", default="float32", choices=["float32", "float16", "bfloat16"])
+    p.add_argument("--batch-size", type=int, default=8, help="batch size cho GPU (ví dụ 64 trên GB10)")
     p.add_argument("--device", default=None)
     p.add_argument("--cache-dir", default=str(DEFAULT_CACHE_DIR))
     p.add_argument("--dry-run", action="store_true")
@@ -127,7 +128,10 @@ def main(argv=None) -> int:
 
     from vad.embed.siglip import SigLIPEmbedder
 
-    embedders = [SigLIPEmbedder(model_id=m, device=args.device, dtype=args.dtype) for m in models]
+    embedders = [
+        SigLIPEmbedder(model_id=m, device=args.device, dtype=args.dtype, batch_size=args.batch_size)
+        for m in models
+    ]
     # KHÔNG gọi embedder.load() ở đây: lần encode đầu tiên sẽ tự nạp. Nhờ vậy chạy với video hỏng/
     # không tồn tại vẫn báo lỗi mà không cần tải model (CI không bao giờ được tải model).
     total_frames, failed = 0, []

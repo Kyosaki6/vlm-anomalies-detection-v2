@@ -110,3 +110,54 @@ The first launch trained and exited 0, then freed the weights because nothing sa
 | Verdict | **go** |
 
 First reading 2026-11-25T23:09:08+07:00 was the same: 0%, 60 C, no compute process, 96 GiB available. The 10-minute bar is the gap between the two readings, not a polling loop. This go covers the LoRA rerun only.
+
+## 2026-12-06 no-go
+
+The box is offline. Nothing on it was read, so nothing is launched.
+
+| Field | Value |
+|---|---|
+| Timestamp | 2026-12-06T22:35:42+07:00, read on this workstation (`date -Iseconds`) |
+| From | this workstation, `100.122.43.111` (`fedora`), on the tailnet |
+| Command | `ssh -o BatchMode=yes -o ConnectTimeout=8 gx10@100.104.163.47` |
+| SSH result | `ssh: connect to host 100.104.163.47 port 22: Connection timed out` |
+| Tailscale | `aitopatom-d4ac` offline, last seen 2d ago, relay `hkg`, tx 780 rx 0 |
+| Ping | `tailscale ping --timeout 8s --c 3 100.104.163.47`: three timeouts, no reply, exit 1 |
+| GPU util | not read. The host did not answer. |
+| Temperature | not read. |
+| Resident PIDs | not read. |
+| Verdict | **no-go** |
+
+The 2026-11-25 go is another day, so it does not cover this launch. Todo 2 of `notes/2026-12-06-retrain-plan.md` stays blocked. Nobody polls the GPU in a loop. Re-run the reading from a machine that can reach the box, write a new section below this one, and only a same-day `go` unblocks the retrain.
+
+## 2026-12-07 go
+
+The box answers again. Two readings, ten minutes apart, both empty.
+
+| Field | Value |
+|---|---|
+| Timestamp | 2026-12-07T18:40:41+07:00, read from the box (`date -Iseconds`) |
+| Host | `aitopatom-d4ac`, reached as `gx10@100.104.163.47` port 22 |
+| GPU util | 0% |
+| Temperature | 41 C |
+| Memory | `[N/A]` (GB10 unified memory). Host `free -h`: 121 GiB total, 118 GiB available |
+| Resident PIDs | none. `nvidia-smi --query-compute-apps` returned no rows |
+| Verdict | **go** |
+
+First reading 2026-12-07T18:30:37+07:00 was the same: 0%, 40 C, no compute process, 118 GiB available. The 10-minute bar is the gap between the two readings, not a polling loop. This go covers the retrain in `notes/2026-12-06-retrain-plan.md` todo 2 only. One job. No second launch off this line.
+
+## 2026-12-09 go
+
+The box is idle. Two readings, 16 minutes apart, both empty.
+
+| Field | Value |
+|---|---|
+| Timestamp | 2026-12-09T07:11:08+07:00, read from the box (`date -Iseconds`) |
+| Host | `aitopatom-d4ac`, reached as `gx10@100.104.163.47` port 22 |
+| GPU util | 0% |
+| Temperature | 36 C |
+| Memory | `[N/A]` (GB10 unified memory). Host `free -h`: 121 GiB total, 117 GiB available |
+| Resident PIDs | none. `nvidia-smi --query-compute-apps` returned no rows |
+| Verdict | **go** |
+
+First reading 2026-12-09T06:55:08+07:00 was the same: 0%, 36 C, no compute process. The 10-minute bar is the gap between the two readings, not a polling loop. This go covers Phase 1 (`SigLIP 2-SO400M` 2 fps embedding extraction) and Phase 2 (Temporal MIL training) from `notes/2026-12-07-plan-above-080-auc.md`.

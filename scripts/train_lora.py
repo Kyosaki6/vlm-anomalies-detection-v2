@@ -19,6 +19,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from vad.embed.cache import DEFAULT_CACHE_DIR, has_cached, load_embeddings  # noqa: E402
 from vad.index.siglip import build  # noqa: E402
 from vad.train.citation import holdout_examples, prompt_text, score_holdout  # noqa: E402
 from vad.leakcheck import read_ids  # noqa: E402
@@ -56,11 +57,31 @@ def _video_paths(manifest: str) -> dict[str, str]:
     return out
 
 
-def training_examples(manifest: str, seed: int):
-    """Catalog trừ holdout, ví dụ RAFT ở p=0.6. Trả về (examples, holdout ids, bundle).
+def _load_video_vecs(
+    vids: list[str],
+    rng: np.random.Generator,
+    dim: int,
+    cache_dir: Path | None = None,
+    model_id: str = "google/siglip2-base-patch16-384",
+    sample_fps: float = 1.0,
+) -> dict[str, np.ndarray]:
+    """Tải embedding SigLIP 2 từ cache (mean-pool + L2 norm) nếu đủ, không thì fallback vector ngẫu nhiên."""
+    if cache_dir is not None and vids and all(has_cached(model_id, vid, sample_fps, cache_dir) for vid in vids):
+        out: dict[str, np.ndarray] = {}
+        for vid in vids:
+            arr = load_embeddings(model_id, vid, sample_fps, cache_dir)
+            mean = arr.mean(axis=0).astype(np.float32)
+            norm = float(np.linalg.norm(mean))
+            out[vid] = mean / (norm + 1e-12)
+        return out
+    return {vid: rng.standard_normal(dim).astype(np.float32) for vid in vids}
+
+
+def training_examples(manifest: str, seed: int, cache_dir: Path | None = DEFAULT_CACHE_DIR):
+    """Catalog trừ holdout, ví dụ RAFT ở p=0.6 (đã xáo trộn). Trả về (examples, holdout ids, bundle).
 
     `bundle` dựng lại đúng ví dụ holdout: cùng index, cùng catalog train, vector holdout
-    lấy tiếp từ cùng rng nên không trùng vector train.
+    lấy từ cache SigLIP 2 khi có sẵn (hoặc tiếp từ cùng rng trong test).
     """
     catalog = read_train_catalog(manifest)
     paths = _video_paths(manifest)
@@ -68,14 +89,18 @@ def training_examples(manifest: str, seed: int):
     train_catalog = {vid: clip for vid, clip in catalog.items() if vid not in set(held)}
     dim = min(len(train_catalog), 64)
     rng = np.random.default_rng(seed)
-    vecs = {vid: rng.standard_normal(dim).astype(np.float32) for vid in train_catalog}
+    all_vids = list(train_catalog) + list(held)
+    all_vecs = _load_video_vecs(all_vids, rng, dim, cache_dir=cache_dir)
+    vecs = {vid: all_vecs[vid] for vid in train_catalog}
+    held_vecs = {vid: all_vecs[vid] for vid in held}
     index = build(vecs, "google/siglip2-base-patch16-384", 1.0, test_ids=set())
     queries = tuple(
         Query(vid, 0.0, 8.0, (paths.get(vid, f"frames/{vid}.jpg"),), clip.event_class, vecs[vid])
         for vid, clip in train_catalog.items()
     )
     examples = list(build_dataset(queries, index, train_catalog, p=0.6, seed=seed))
-    held_vecs = {vid: rng.standard_normal(dim).astype(np.float32) for vid in held}
+    order = np.random.default_rng(seed + 1).permutation(len(examples))
+    examples = [examples[int(i)] for i in order]
     bundle = (catalog, train_catalog, index, paths, held_vecs)
     return examples, held, bundle
 
@@ -254,24 +279,40 @@ def _gpu_step(spec: LoRASpec, lora_config, out_dir: Path):
     verifier._load_model()
     model = peft.get_peft_model(verifier._model, lora_config)
     model.train()
-    optimizer = torch.optim.AdamW((p for p in model.parameters() if p.requires_grad), lr=1e-4)
+    trainable = [p for p in model.parameters() if p.requires_grad]
+    optimizer = torch.optim.AdamW(trainable, lr=3e-5)
     processor = verifier._processor
+    grad_accum = 8
+    accum_state = {"count": 0}
 
-    def step(example: dict) -> float:
+    def _sample_images(video_path: str, max_frames: int = 4) -> list:
         from vad.io.video import iter_sampled_frames
 
+        raw = [f[1] for f in iter_sampled_frames(video_path, sample_fps=0.5)]
+        if not raw:
+            raise RuntimeError(f"không lấy được khung hình từ {video_path}")
+        if len(raw) > max_frames:
+            idxs = np.linspace(0, len(raw) - 1, max_frames, dtype=int)
+            raw = [raw[int(i)] for i in idxs]
+        return [Image.fromarray(arr) for arr in raw]
+
+    def _flush_grad() -> None:
+        if accum_state["count"] > 0:
+            torch.nn.utils.clip_grad_norm_(trainable, 1.0)
+            optimizer.step()
+            optimizer.zero_grad(set_to_none=True)
+            accum_state["count"] = 0
+
+    def step(example: dict) -> float:
         paths = example.get("query", {}).get("frame_paths") or []
         if not paths or not Path(paths[0]).is_file():
             raise FileNotFoundError(f"không có video để train: {paths[:1]}")
-        frame = next(iter_sampled_frames(paths[0], sample_fps=1.0), None)
-        if frame is None:
-            raise RuntimeError(f"không lấy được khung hình từ {paths[0]}")
-        image = Image.fromarray(frame[1])
+        images = _sample_images(paths[0], max_frames=4)
         target = str(example.get("target_text", ""))
         user = {
             "role": "user",
             "content": [
-                {"type": "image"},
+                *({"type": "image"} for _ in images),
                 {"type": "text", "text": prompt_text(example)},
             ],
         }
@@ -282,8 +323,8 @@ def _gpu_step(spec: LoRASpec, lora_config, out_dir: Path):
         prefix = processor.apply_chat_template(
             [user], tokenize=False, add_generation_prompt=True,
         )
-        batch = processor(text=[full], images=[image], return_tensors="pt")
-        prefix_ids = processor(text=[prefix], images=[image], return_tensors="pt")
+        batch = processor(text=[full], images=images, return_tensors="pt")
+        prefix_ids = processor(text=[prefix], images=images, return_tensors="pt")
         batch = {k: v.to(model.device) for k, v in batch.items()}
         n_prefix = prefix_ids["input_ids"].shape[1]
         if n_prefix >= batch["input_ids"].shape[1]:
@@ -293,40 +334,36 @@ def _gpu_step(spec: LoRASpec, lora_config, out_dir: Path):
         batch["labels"] = labels
         out = model(**batch)
         loss = out.loss
-        loss.backward()
-        optimizer.step()
-        optimizer.zero_grad(set_to_none=True)
+        (loss / grad_accum).backward()
+        accum_state["count"] += 1
+        if accum_state["count"] >= grad_accum:
+            _flush_grad()
         step.peak_mib = torch.cuda.max_memory_allocated() / (1024 * 1024)
         value = float(loss.detach().cpu())
         print(f"step loss={value:.4f} peak_mib={step.peak_mib:.0f}", flush=True)
         return value
 
     def save() -> None:
+        _flush_grad()
         out_dir.mkdir(parents=True, exist_ok=True)
         model.save_pretrained(out_dir)
         step.saved = True
         print(f"saved adapter to {out_dir}", flush=True)
 
     def generate(example: dict) -> str:
-        import torch
-        from vad.io.video import iter_sampled_frames
-
         paths = example.get("query", {}).get("frame_paths") or []
         if not paths or not Path(paths[0]).is_file():
             raise FileNotFoundError(f"không có video để chấm: {paths[:1]}")
-        frame = next(iter_sampled_frames(paths[0], sample_fps=1.0), None)
-        if frame is None:
-            raise RuntimeError(f"không lấy được khung hình từ {paths[0]}")
-        image = Image.fromarray(frame[1])
+        images = _sample_images(paths[0], max_frames=4)
         user = {
             "role": "user",
             "content": [
-                {"type": "image"},
+                *({"type": "image"} for _ in images),
                 {"type": "text", "text": prompt_text(example)},
             ],
         }
         text = processor.apply_chat_template([user], tokenize=False, add_generation_prompt=True)
-        batch = processor(text=[text], images=[image], return_tensors="pt")
+        batch = processor(text=[text], images=images, return_tensors="pt")
         batch = {k: v.to(model.device) for k, v in batch.items()}
         was_training = model.training
         model.eval()

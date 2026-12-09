@@ -9,4 +9,4 @@ Fork này đã được huấn luyện bằng Berkeley RAFT (arXiv:2403.10131): 
 | R0 | not measured |
 | R1 | not measured |
 | R2 | not measured |
-| R3 | not run (citation accuracy 2.11%, class prior 26.32%) |
+| R3 | not run (citation accuracy 6.32%, class prior 26.32%) |

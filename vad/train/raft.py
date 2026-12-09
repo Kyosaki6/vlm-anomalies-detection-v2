@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Sequence
+import zlib
 
 import numpy as np
 
@@ -91,7 +92,11 @@ def build_example(query: Query, index: SiglipIndex, catalog: dict[str, Clip],
 def _assemble(query: Query, hits: tuple[Hit, ...], golden_present: bool,
               target: str, abstain: bool) -> dict[str, object]:
     role0 = "golden" if golden_present else "distractor"
-    retrieved = [_row(h, role0 if i == 0 else "distractor", i + 1) for i, h in enumerate(hits)]
+    tagged = [(h, role0 if i == 0 else "distractor") for i, h in enumerate(hits)]
+    if len(tagged) > 1:
+        order = np.random.default_rng(zlib.crc32(query.video_id.encode("utf-8"))).permutation(len(tagged))
+        tagged = [tagged[int(idx)] for idx in order]
+    retrieved = [_row(h, role, i + 1) for i, (h, role) in enumerate(tagged)]
     return {
         "schema_version": SCHEMA_VERSION,
         "query": {"video_id": query.video_id, "start_s": query.start_s, "end_s": query.end_s,
