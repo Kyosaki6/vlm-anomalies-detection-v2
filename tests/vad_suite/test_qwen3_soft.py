@@ -1,0 +1,115 @@
+# -*- coding: utf-8 -*-
+"""Unit tests for vad/verify/qwen3_soft.py (CPU-only, no model downloads)."""
+from __future__ import annotations
+
+import json
+
+import numpy as np
+import pytest
+
+from vad.graph.graphrag import SurveillanceGraphRAG
+from vad.rag.store import PastEventMatch, PastEventRecord
+from vad.types import EventType, Window
+from vad.verify.qwen3_soft import (
+    Qwen3SoftVerifier,
+    SoftClipVerdict,
+    fuse_three_way,
+    plan_peak_centered_clips,
+    project_vlm_scores_with_decay,
+    tune_three_way_weights,
+    yes_no_probability,
+)
+
+
+def test_plan_peak_centered_clips_short_and_long_windows():
+    # 60s video at 2 fps -> 120 samples
+    scores = np.zeros(120, dtype=np.float64)
+    scores[30] = 0.95  # peak at 15.25s
+
+    short_win = Window(video_id="V1", start_s=12.0, end_s=18.0, score=0.95)
+    plans = plan_peak_centered_clips(short_win, scores, sample_fps=2.0, video_duration_s=60.0)
+    assert len(plans) == 1
+    assert 8 <= len(plans[0].timestamps_s) <= 16
+    assert abs(plans[0].end_s - plans[0].start_s - 10.0) < 1e-3
+
+    # Long window (> 20s) -> multiple sliding 12s sub-windows
+    long_win = Window(video_id="V1", start_s=5.0, end_s=40.0, score=0.95)
+    long_plans = plan_peak_centered_clips(long_win, scores, sample_fps=2.0, video_duration_s=60.0)
+    assert len(long_plans) >= 4
+    assert all(8 <= len(p.timestamps_s) <= 16 for p in long_plans)
+
+
+def test_yes_no_probability_monotonic_and_stable():
+    assert abs(yes_no_probability(0.0, 0.0) - 0.5) < 1e-9
+    assert yes_no_probability(5.0, 0.0) > 0.99
+    assert yes_no_probability(-5.0, 0.0) < 0.01
+    assert yes_no_probability(1000.0, -1000.0) == 1.0
+    with pytest.raises(ValueError):
+        yes_no_probability(float("nan"), 0.0)
+
+
+def test_project_vlm_scores_with_smooth_prior_decay():
+    verdicts = [SoftClipVerdict(video_id="V1", start_s=10.0, end_s=14.0, p_vlm=0.9)]
+    timeline = project_vlm_scores_with_decay(n_samples=60, sample_fps=2.0, verdicts=verdicts, prior=0.5, decay_tau_s=4.0)
+    assert timeline.shape == (60,)
+    # Inside [10, 14] -> sample index 20..27 should equal 0.9
+    assert np.allclose(timeline[20:28], 0.9)
+    # Outside -> decays smoothly toward 0.5 (never hard-zeroed!)
+    assert 0.5 < timeline[18] < 0.9
+    assert 0.5 <= timeline[0] < timeline[18]
+
+
+def test_tune_three_way_weights_prefers_informative_branch():
+    # VLM + Temp carry strong signal, RAG is noisy -> tuner should achieve near-1.0 AUC
+    y1 = np.array([False] * 10 + [True] * 10)
+    y2 = np.array([False] * 20)
+    st = [np.linspace(0.1, 0.9, 20), np.full(20, 0.2)]
+    sr = [np.zeros(20), np.zeros(20)]
+    sv = [np.array([0.1] * 10 + [0.95] * 10), np.full(20, 0.1)]
+
+    best_w, best_auc = tune_three_way_weights(st, sr, sv, [y1, y2], step=0.25)
+    assert best_auc >= 0.99
+    assert abs(sum(best_w) - 1.0) < 1e-6
+
+    fused = fuse_three_way(st[0], sr[0], sv[0], *best_w)
+    assert fused.shape == (20,)
+    assert fused[15] > fused[2]
+
+
+def test_qwen3_soft_verifier_with_graphrag_context_and_retry():
+    grag = SurveillanceGraphRAG()
+    rec = PastEventRecord("Arson001_p0", "Arson001", "Arson", 2.0, 8.0, 0.9, 0, caption_en="Suspect ignites fuel")
+    grag.add_past_events([rec])
+    pkt = grag.build_context_packet([PastEventMatch(rec, 0.92)], zone="market", hour=23)
+
+    captured_prompts: list[str] = []
+
+    def mock_logits(system: str, user: str, frames):
+        captured_prompts.append(user)
+        return 3.0, -1.0  # strong Yes
+
+    calls = {"n": 0}
+
+    def mock_json(system: str, user: str, frames):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return "not valid json"
+        return json.dumps({
+            "event_type": "Arson",
+            "caption": "Subject pours flammable liquid and ignites fire near entrance.",
+            "matched_past_events": ["Arson001_p0"],
+            "visual_cues_confirmed": ["deliberate_ignition_with_lighter_or_torch"],
+            "handling_plan": ["Trigger fire alarm", "Call fire department"],
+            "esoac": {"total_score": 90, "alert_tier": "Red Alert"},
+        })
+
+    verifier = Qwen3SoftVerifier(logit_runner=mock_logits, json_runner=mock_json, max_attempts=2)
+    p_vlm = verifier.score_clip(frames=["frame1", "frame2"], context_packet=pkt)
+    assert p_vlm > 0.95
+    assert "Arson001_p0" in captured_prompts[0]
+
+    expl = verifier.explain_alert(frames=["frame1", "frame2"], p_vlm=p_vlm, context_packet=pkt)
+    assert calls["n"] == 2  # retried once on malformed JSON
+    assert expl.event_type == EventType.ARSON
+    assert expl.matched_past_events == ("Arson001_p0",)
+    assert expl.esoac["alert_tier"] == "Red Alert"

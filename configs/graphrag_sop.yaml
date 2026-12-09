@@ -1,0 +1,555 @@
+# configs/graphrag_sop.yaml — Source of truth for Surveillance GraphRAG + S-TEC E-S-O-A-C Risk Rubric.
+# Loaded into NetworkX MultiDiGraph by vad/graph/graphrag.py.
+
+severity_order: [low, medium, high, critical]
+
+esoac_rubric:
+  max_score: 100
+  environment_time:
+    day: 3
+    night: 7
+    late_night: 10
+  environment_lighting:
+    bright_good: 2
+    indoor_general: 5
+    low_light_rain_severe: 8
+    severe_visibility_restriction: 10
+  space_zone:
+    open_space: 3
+    general_work_area: 5
+    restricted_zone: 8
+    hazardous_facility: 10
+  space_security:
+    general_access: 3
+    access_controlled: 6
+    security_zone: 8
+    critical_core_facility: 10
+  object_type:
+    general_personnel: 5
+    anomalous_person: 10
+    dangerous_person: 15
+    internal_facility_hazard: 15
+  object_status:
+    minor_anomaly: 5
+    theft_unauthorized_removal: 10
+    tool_usage: 12
+    fire_weapon_self_harm: 15
+  action_trajectory:
+    anomaly_signs: 10
+    suspicious_in_progress: 20
+    execution_stage: 25
+    dangerous_execution: 30
+  alert_tiers:
+    - name: Yellow Alert
+      min_score: 0
+      max_score: 49
+      sop_en: "Log incident, increase CCTV focus, and assign nearest guard for visual verification."
+      sop_vi: "Ghi nhận sự cố, tập trung theo dõi camera và điều nhân viên bảo vệ gần nhất kiểm tra trực tiếp."
+    - name: Orange Alert
+      min_score: 50
+      max_score: 74
+      sop_en: "Dispatch on-duty security team immediately, screen subject/zone, and notify site supervisor."
+      sop_vi: "Điều đội bảo vệ trực ca tiếp cận ngay, kiểm tra đối tượng/khu vực và báo cáo giám sát mục tiêu."
+    - name: Red Alert
+      min_score: 75
+      max_score: 100
+      sop_en: "Trigger emergency protocol immediately: evacuate/secure perimeter and dispatch police/fire/ambulance."
+      sop_vi: "Kích hoạt quy trình khẩn cấp ngay lập tức: sơ tán/phong tỏa khu vực và gọi công an/PCCC/cấp cứu."
+
+zones:
+  default:     {severity_shift: 0,  space_zone: open_space,         space_security: general_access}
+  school_gate: {severity_shift: 1,  space_zone: open_space,         space_security: access_controlled}
+  market:      {severity_shift: 0,  space_zone: general_work_area,  space_security: general_access}
+  highway:     {severity_shift: 0,  space_zone: open_space,         space_security: general_access}
+  parking_lot: {severity_shift: -1, space_zone: general_work_area,  space_security: access_controlled}
+  restricted:  {severity_shift: 1,  space_zone: restricted_zone,    space_security: security_zone}
+  core_plant:  {severity_shift: 2,  space_zone: hazardous_facility, space_security: critical_core_facility}
+
+time_bands:
+  day:        {start: 6,  end: 18, severity_shift: 0, environment_time: day}
+  night:      {start: 18, end: 22, severity_shift: 0, environment_time: night}
+  late_night: {start: 22, end: 6,  severity_shift: 1, environment_time: late_night}
+
+escalations:
+  - {when: [RoadAccidents, Explosion], add_responders: [fire_dept], severity_shift: 1}
+  - {when: [Fighting, Shooting],       add_responders: [ambulance], severity_shift: 1}
+  - {when: [Arson, Explosion],         add_responders: [fire_dept, ambulance], severity_shift: 1}
+  - {when: [Burglary, Assault],        add_responders: [police, ambulance], severity_shift: 1}
+  - {when: [Protest_Disturbance, Assault], add_responders: [police], severity_shift: 1}
+
+stec_category_map:
+  "Fire / Leak / Freeze / Damage": Fire_Leak_Damage
+  "Theft / Burglary": Burglary
+  "Inbound/Outbound Accident": RoadAccidents
+  "Medical Emergency": Medical_Emergency
+  "Unauthorized Access": Unauthorized_Access
+  "Suicide Prevention": Suicide_Prevention
+  "Protest / Rally / Disturbance": Protest_Disturbance
+  "Assault": Assault
+  "Rule Violation": Vandalism
+  "Lost & Found": Unattended_Luggage
+  "Other": Unknown
+  "Commendation": Unknown
+
+events:
+  Abuse:
+    severity: high
+    responders: [police, security]
+    protocol: P-ABUSE
+    visual_cues:
+      - repeated_striking_of_vulnerable_victim
+      - dragging_or_forcing_victim_to_ground
+      - victim_cowering_or_shielding_head
+      - one_sided_physical_aggression
+    confused_with:
+      - normal_activity: Helping_Person_Up
+        differentiator: "Abuse involves forceful blows, kicks, or violent shoving rather than gentle physical support."
+    sop_en:
+      - "Lock camera tracking on aggressor and victim; preserve continuous video evidence."
+      - "Dispatch security to intervene safely and separate victim from aggressor."
+      - "Notify police immediately and call medical aid if victim shows injury."
+    sop_vi:
+      - "Khóa theo dõi camera vào đối tượng và nạn nhân; lưu trích xuất video làm chứng cứ."
+      - "Điều bảo vệ can thiệp an toàn và tách nạn nhân khỏi đối tượng."
+      - "Báo công an ngay lập tức và gọi y tế nếu nạn nhân bị thương."
+
+  Arrest:
+    severity: low
+    responders: [security]
+    protocol: P-LOG
+    visual_cues:
+      - uniformed_officers_restraining_subject
+      - handcuffing_or_pat_down_posture
+      - patrol_vehicle_with_flashing_lights
+      - subject_escorted_in_custody
+    confused_with:
+      - normal_activity: Routine_Security_Check
+        differentiator: "Arrest involves physical restraint, handcuffing, or forcible detention by multiple officers."
+    sop_en:
+      - "Log law-enforcement activity with timestamp and camera ID."
+      - "Keep bystanders clear of the arrest perimeter and cooperate with officers."
+    sop_vi:
+      - "Ghi nhật ký hoạt động bắt giữ của lực lượng chức năng kèm thời gian và mã camera."
+      - "Giữ người xung quanh tránh xa khu vực và phối hợp với lực lượng chức năng."
+
+  Arson:
+    severity: critical
+    responders: [fire_dept, police]
+    protocol: P-FIRE
+    visual_cues:
+      - deliberate_ignition_with_lighter_or_torch
+      - pouring_flammable_liquid_from_container
+      - sudden_bright_flame_flare_and_smoke_plume
+      - suspect_fleeing_immediately_after_ignition
+    confused_with:
+      - normal_activity: Normal_Lighting_Or_Headlights
+        differentiator: "Arson shows visible flame growth, rising smoke plume, or deliberate ignition rather than static light glare."
+    sop_en:
+      - "Trigger fire alarm and dispatch fire department immediately."
+      - "Evacuate nearby occupants and cut power/gas supply if safe."
+      - "Preserve footage of suspect escape route and hand over to police."
+    sop_vi:
+      - "Kích hoạt báo cháy và gọi lực lượng PCCC ngay lập tức."
+      - "Sơ tán người dân xung quanh và ngắt điện/gas khu vực nếu an toàn."
+      - "Lưu video hướng tẩu thoát của nghi phạm để bàn giao công an."
+
+  Assault:
+    severity: high
+    responders: [police, security, ambulance]
+    protocol: P-VIOLENCE
+    visual_cues:
+      - sudden_unprovoked_punch_kick_or_weapon_strike
+      - victim_knocked_unconscious_or_falling_hard
+      - attacker_chasing_fleeing_victim
+      - blunt_or_sharp_object_swung_at_person
+    confused_with:
+      - normal_activity: Playful_Roughhousing
+        differentiator: "Assault shows forceful impact, defensive fleeing, or victim collapsing without mutual play."
+    sop_en:
+      - "Dispatch nearest security officers immediately to stop the attack."
+      - "Call police and ambulance if victim is down or weapon is visible."
+      - "Track suspect departure direction across adjacent cameras."
+    sop_vi:
+      - "Điều đội bảo vệ gần nhất tiếp cận ngay để ngăn chặn hành vi hành hung."
+      - "Gọi công an và xe cấp cứu nếu nạn nhân gục ngã hoặc có hung khí."
+      - "Theo dõi hướng di chuyển của đối tượng qua các camera kế cận."
+
+  Burglary:
+    severity: high
+    responders: [police, security]
+    protocol: P-THEFT
+    visual_cues:
+      - prying_forcing_door_window_or_shutter
+      - climbing_fence_or_entering_closed_premises_after_hours
+      - carrying_crowbar_flashlight_or_loot_bag
+      - rummaging_through_register_or_storage_in_dark
+    confused_with:
+      - normal_activity: Authorized_After_Hours_Maintenance
+        differentiator: "Burglary exhibits forced entry, furtive glancing, or unscheduled access without uniform/badge."
+    sop_en:
+      - "Verify no authorized after-hours work permit exists for the zone."
+      - "Lock down perimeter exits and dispatch security + police."
+      - "Record suspect appearance, tools, and vehicle plate if visible."
+    sop_vi:
+      - "Kiểm tra nhanh giấy phép làm việc ngoài giờ tại khu vực."
+      - "Phong tỏa lối ra vào và điều bảo vệ phối hợp công an."
+      - "Ghi nhận nhận dạng đối tượng, dụng cụ phá khóa và biển số xe."
+
+  Explosion:
+    severity: critical
+    responders: [fire_dept, ambulance, police]
+    protocol: P-BLAST
+    visual_cues:
+      - sudden_blinding_flash_and_shockwave_camera_shake
+      - flying_debris_and_rapidly_expanding_fireball
+      - dense_dark_smoke_cloud_engulfing_scene
+      - bystanders_fleeing_in_panic
+    confused_with:
+      - normal_activity: Camera_Glitch_Or_Lightning_Flash
+        differentiator: "Explosion produces persistent debris, smoke, fire, and panicked crowd reaction after the flash."
+    sop_en:
+      - "Activate mass-casualty emergency protocol; call fire, ambulance, and police."
+      - "Evacuate blast radius and keep clear for secondary explosions."
+      - "Mark exact timestamp and preserve raw footage for investigation."
+    sop_vi:
+      - "Kích hoạt quy trình khẩn cấp thảm họa; gọi ngay PCCC, cấp cứu và công an."
+      - "Sơ tán khẩn cấp khỏi vùng nổ và đề phòng nổ thứ cấp."
+      - "Đánh dấu mốc thời gian chính xác và bảo toàn video gốc phục vụ điều tra."
+
+  Fighting:
+    severity: medium
+    responders: [security, police]
+    protocol: P-VIOLENCE
+    visual_cues:
+      - multiple_people_exchanging_punches_or_grappling
+      - crowd_gathering_around_physical_altercation
+      - thrown_chairs_bottles_or_objects
+      - subjects_wrestling_on_ground
+    confused_with:
+      - normal_activity: Sports_Or_Friendly_Embrace
+        differentiator: "Fighting shows repeated aggressive strikes, bystanders backing away, or chaotic grappling."
+    sop_en:
+      - "Dispatch at least two security officers to de-escalate and separate parties."
+      - "Escalate to police if weapons appear or brawl expands."
+      - "Check for injured participants and log witness details."
+    sop_vi:
+      - "Điều tối thiểu hai bảo vệ tiếp cận tách đám đông và hạ nhiệt xung đột."
+      - "Báo công an ngay nếu xuất hiện hung khí hoặc xô xát lan rộng."
+      - "Kiểm tra người bị thương và ghi nhận thông tin nhân chứng."
+
+  RoadAccidents:
+    severity: high
+    responders: [traffic_police, ambulance]
+    protocol: P-ACCIDENT
+    visual_cues:
+      - violent_vehicle_to_vehicle_or_pedestrian_collision
+      - vehicle_swerving_overturning_or_mounting_curb
+      - sudden_abrupt_halt_with_flying_parts_or_smoke
+      - fallen_rider_or_pedestrian_lying_in_roadway
+    confused_with:
+      - normal_activity: Heavy_Traffic_Braking
+        differentiator: "RoadAccidents involve physical impact, trajectory deflection, debris, or fallen rider/pedestrian."
+    sop_en:
+      - "Alert traffic police and ambulance with exact location and lane blockage."
+      - "Deploy on-site guards with warning cones to prevent secondary collisions."
+      - "Preserve pre-impact and post-impact video clips."
+    sop_vi:
+      - "Báo CSGT và xe cấp cứu kèm vị trí chính xác và tình trạng cản trở giao thông."
+      - "Điều bảo vệ đặt cọc tiêu cảnh báo tránh va chạm liên hoàn."
+      - "Lưu trích xuất video trước và sau thời điểm va chạm."
+
+  Robbery:
+    severity: high
+    responders: [police, security]
+    protocol: P-THEFT
+    visual_cues:
+      - weapon_pointed_at_clerk_or_victim
+      - victim_raising_hands_or_handing_over_cash
+      - suspect_leaping_counter_or_snatching_bag_forcibly
+      - rapid_escape_on_foot_or_getaway_vehicle
+    confused_with:
+      - normal_activity: Normal_Checkout_Transaction
+        differentiator: "Robbery involves intimidation, weapon display, forcible snatching, or clerk raising hands in fear."
+    sop_en:
+      - "Trigger silent police alarm immediately; prioritize staff safety over property."
+      - "Do not physically confront armed suspect; track getaway direction via CCTV."
+      - "Secure crime scene for police forensics once suspect departs."
+    sop_vi:
+      - "Kích hoạt báo động im lặng cho công an; ưu tiên an toàn tính mạng hơn tài sản."
+      - "Không đối đầu trực diện nếu đối tượng có vũ khí; bám theo hướng tẩu thoát qua camera."
+      - "Giữ nguyên hiện trường cho công an sau khi đối tượng rời đi."
+
+  Shooting:
+    severity: critical
+    responders: [police, ambulance]
+    protocol: P-SHOOT
+    visual_cues:
+      - person_aiming_handgun_or_rifle
+      - muzzle_flash_or_puff_of_smoke_from_weapon
+      - people_dropping_to_floor_or_sprinting_for_cover
+      - victim_collapsing_suddenly_at_distance
+    confused_with:
+      - normal_activity: Pointing_Phone_Or_Gesture
+        differentiator: "Shooting shows firearm silhouette/recoil, muzzle flash, and immediate panicked scattering."
+    sop_en:
+      - "Issue immediate active-shooter lockdown alert and call police/SWAT + ambulance."
+      - "Track shooter live across all cameras and relay real-time location to police."
+      - "Keep unarmed personnel out of line of sight."
+    sop_vi:
+      - "Phát cảnh báo phong tỏa khẩn cấp và gọi ngay công an + cấp cứu."
+      - "Theo dõi trực tiếp đối tượng qua toàn hệ thống camera và cung cấp vị trí cho công an."
+      - "Tuyệt đối giữ nhân sự không vũ trang tránh khỏi tầm bắn."
+
+  Shoplifting:
+    severity: low
+    responders: [security]
+    protocol: P-THEFT
+    visual_cues:
+      - concealing_merchandise_inside_coat_bag_or_pocket
+      - frequent_furtive_glances_at_staff_or_cameras
+      - bypassing_checkout_counter_with_unpaid_items
+      - removing_security_tags_or_packaging_in_aisle
+    confused_with:
+      - normal_activity: Normal_Shopping
+        differentiator: "Shoplifting involves concealing unpaid goods inside personal clothing/bags and bypassing checkout."
+    sop_en:
+      - "Keep continuous visual track from concealment to store exit."
+      - "Dispatch plainclothes/floor security to politely verify receipt at exit."
+      - "Log item details and escalate to police if value exceeds threshold or suspect resists."
+    sop_vi:
+      - "Giữ quan sát liên tục từ lúc giấu hàng cho tới khi qua khu vực thanh toán."
+      - "Điều bảo vệ kiểm tra hóa đơn lịch sự tại lối ra."
+      - "Lập biên bản và báo công an nếu tài sản giá trị lớn hoặc đối tượng chống đối."
+
+  Stealing:
+    severity: medium
+    responders: [security, police]
+    protocol: P-THEFT
+    visual_cues:
+      - tampering_with_parked_vehicle_bicycle_or_package
+      - taking_unattended_property_and_leaving_quickly
+      - lookout_accomplice_scanning_surroundings
+      - cutting_lock_or_forcing_trunk
+    confused_with:
+      - normal_activity: Owner_Retrieving_Own_Item
+        differentiator: "Stealing shows lock-tampering, furtive lookout behavior, or taking another person's unattended property."
+    sop_en:
+      - "Dispatch security to intercept and verify ownership before suspect exits site."
+      - "Capture clear face and license plate snapshots from closest camera."
+      - "File police report with clipped video evidence."
+    sop_vi:
+      - "Điều bảo vệ tiếp cận xác minh quyền sở hữu trước khi đối tượng rời khu vực."
+      - "Chụp rõ khuôn mặt và biển số xe từ camera gần nhất."
+      - "Trích xuất video trình báo công an."
+
+  Vandalism:
+    severity: low
+    responders: [security]
+    protocol: P-LOG
+    visual_cues:
+      - smashing_windows_signs_or_parked_cars
+      - spray_painting_graffiti_on_walls_or_property
+      - kicking_over_fixtures_or_barriers
+      - intentional_property_destruction
+    confused_with:
+      - normal_activity: Maintenance_Or_Cleaning_Work
+        differentiator: "Vandalism lacks work uniform/equipment and involves destructive striking or unauthorized graffiti."
+    sop_en:
+      - "Dispatch security to halt damage and identify perpetrator."
+      - "Document property damage and preserve video for restitution/police report."
+    sop_vi:
+      - "Điều bảo vệ ngăn chặn hành vi phá hoại và xác định đối tượng."
+      - "Chụp ảnh hiện trường thiệt hại và lưu video phục vụ xử lý."
+
+  Fire_Leak_Damage:
+    severity: critical
+    responders: [fire_dept, security]
+    protocol: P-STEC-FIRE
+    visual_cues:
+      - visible_smoke_flames_or_electrical_sparks
+      - water_pipe_burst_or_chemical_liquid_pooling
+      - damaged_equipment_or_ceiling_collapse
+      - heat_haze_or_activated_sprinkler_spray
+    confused_with:
+      - normal_activity: Routine_Cleaning_Or_Steam
+        differentiator: "Fire_Leak_Damage shows uncontrolled spread, dense smoke, sparking, or structural hazard."
+    sop_en:
+      - "Verify hazard type (fire/leak/electrical) and shut off local valve/breaker if safe."
+      - "Dispatch facility maintenance + fire department for active smoke/fire."
+      - "Cordon off area to prevent slip or electrocution injuries."
+    sop_vi:
+      - "Xác định loại sự cố (cháy/rò rỉ/điện) và ngắt van/aptomat cục bộ nếu an toàn."
+      - "Báo kỹ thuật tòa nhà và gọi PCCC ngay nếu có khói lửa."
+      - "Khoanh vùng cảnh báo tránh trượt ngã hoặc điện giật."
+
+  Medical_Emergency:
+    severity: high
+    responders: [ambulance, security]
+    protocol: P-STEC-MED
+    visual_cues:
+      - person_collapsing_suddenly_and_remaining_motionless
+      - person_clutching_chest_or_convulsing
+      - bystanders_waving_for_help_around_fallen_person
+    confused_with:
+      - normal_activity: Resting_Or_Tying_Shoelaces
+        differentiator: "Medical_Emergency shows abrupt collapse, unresponsive motionless posture, or distress cues."
+    sop_en:
+      - "Dispatch nearest first-aid trained guard with AED/first-aid kit immediately."
+      - "Call emergency medical services (ambulance) and clear access route."
+      - "Stay with patient until paramedics assume care."
+    sop_vi:
+      - "Điều bảo vệ có kỹ năng sơ cứu mang túi y tế/máy AED tiếp cận ngay."
+      - "Gọi xe cấp cứu và mở lối thông thoáng cho lực lượng y tế."
+      - "Hỗ trợ nạn nhân cho đến khi nhân viên y tế tiếp nhận."
+
+  Unauthorized_Access:
+    severity: high
+    responders: [security, police]
+    protocol: P-STEC-ACCESS
+    visual_cues:
+      - tailgating_through_badge_controlled_door
+      - climbing_turnstile_or_perimeter_barrier
+      - entering_restricted_room_without_badge_or_escort
+      - propping_open_secured_exit_door
+    confused_with:
+      - normal_activity: Badged_Employee_Entry
+        differentiator: "Unauthorized_Access involves bypassing access control, tailgating without badge tap, or barrier jumping."
+    sop_en:
+      - "Dispatch security to intercept subject and verify ID/access authorization."
+      - "Inspect secured door/turnstile for tampering or propped latch."
+      - "Escort unauthorized individual out or detain for police if restricted core zone."
+    sop_vi:
+      - "Điều bảo vệ tiếp cận kiểm tra thẻ ra vào và giấy phép của đối tượng."
+      - "Kiểm tra cửa từ/cổng kiểm soát xem có bị chèn hoặc phá khóa không."
+      - "Mời đối tượng ra khỏi khu vực hoặc báo công an nếu xâm nhập vùng lõi."
+
+  Suicide_Prevention:
+    severity: critical
+    responders: [security, ambulance, police]
+    protocol: P-STEC-CRISIS
+    visual_cues:
+      - person_climbing_over_rooftop_or_balcony_railing
+      - prolonged_lingering_at_ledge_edge_in_distress
+      - self_harm_object_held_near_body
+    confused_with:
+      - normal_activity: Sightseeing_Behind_Railing
+        differentiator: "Suicide_Prevention shows crossing over the safety barrier, sitting on the outer ledge, or self-harm gesture."
+    sop_en:
+      - "Dispatch crisis-trained security quietly to engage calmly without startling subject."
+      - "Call emergency services (ambulance + police + rescue) immediately."
+      - "Clear onlookers from the area and secure lower perimeter."
+    sop_vi:
+      - "Điều nhân sự tiếp cận bình tĩnh, tránh kích động đối tượng."
+      - "Gọi ngay lực lượng cứu hộ, cấp cứu và công an."
+      - "Giải tán đám đông hiếu kỳ và đảm bảo an toàn khu vực phía dưới."
+
+  Protest_Disturbance:
+    severity: medium
+    responders: [security, police]
+    protocol: P-STEC-CROWD
+    visual_cues:
+      - agitated_group_shouting_or_blocking_entrance
+      - banners_megaphones_or_pushing_against_security_line
+      - erratic_confrontation_with_staff_at_lobby
+    confused_with:
+      - normal_activity: Normal_Queue_Or_Tour_Group
+        differentiator: "Protest_Disturbance shows entrance blockage, aggressive gesturing, or refusal to disperse."
+    sop_en:
+      - "Reinforce entrance security line and protect reception/staff."
+      - "Notify site management and alert local police if disturbance escalates."
+      - "Record continuous footage for incident documentation."
+    sop_vi:
+      - "Tăng cường lực lượng bảo vệ lối vào và bảo vệ nhân viên lễ tân."
+      - "Báo ban quản lý và công an địa phương nếu đám đông có dấu hiệu quá khích."
+      - "Ghi hình liên tục làm hồ sơ sự vụ."
+
+  Fallen_Person:
+    severity: high
+    responders: [security, ambulance]
+    protocol: P-STEC-FALL
+    visual_cues:
+      - person_slipping_tripping_and_hitting_floor
+      - body_lying_prone_on_walkway_or_stairs
+      - inability_to_stand_after_fall
+    confused_with:
+      - normal_activity: Bending_Or_Sitting
+        differentiator: "Fallen_Person involves sudden uncontrolled descent and remaining prone on the ground."
+    sop_en:
+      - "Send nearest guard to check responsiveness and call medical aid if injured."
+      - "Inspect floor for wet/obstacle hazard and place warning sign."
+    sop_vi:
+      - "Cử bảo vệ gần nhất kiểm tra tình trạng nạn nhân và gọi y tế nếu cần."
+      - "Kiểm tra sàn trơn trượt/vật cản và đặt biển cảnh báo."
+
+  Crowd_Surge:
+    severity: high
+    responders: [security, police]
+    protocol: P-STEC-CROWD
+    visual_cues:
+      - dense_compressed_crowd_pushing_toward_bottleneck
+      - sudden_collective_running_or_panic_wave
+      - barriers_toppling_under_crowd_pressure
+    confused_with:
+      - normal_activity: Busy_Peak_Hour_Foot_Traffic
+        differentiator: "Crowd_Surge shows dangerous compression, sudden running wave, or barrier collapse."
+    sop_en:
+      - "Open auxiliary exits immediately and redirect foot traffic via PA system."
+      - "Deploy crowd-control team to relieve bottleneck pressure."
+    sop_vi:
+      - "Mở ngay lối thoát phụ và phát loa điều tiết luồng người."
+      - "Triển khai đội kiểm soát đám đông giảm áp lực tại điểm nghẽn."
+
+  Unattended_Luggage:
+    severity: medium
+    responders: [security]
+    protocol: P-STEC-ITEM
+    visual_cues:
+      - bag_or_package_left_stationary_without_owner_nearby
+      - owner_deliberately_placing_bag_and_walking_away_rapidly
+      - abandoned_item_near_high_traffic_entrance_or_transit
+    confused_with:
+      - normal_activity: Owner_Standing_Nearby
+        differentiator: "Unattended_Luggage remains stationary while the depositor leaves the camera zone completely."
+    sop_en:
+      - "Backtrack CCTV to identify depositor and time left unattended."
+      - "Dispatch guard to inspect visually without touching; announce owner call."
+      - "Cordon area and escalate to police if suspicious wiring/behavior observed."
+    sop_vi:
+      - "Truy ngược camera xác định người để đồ và thời gian bỏ lại."
+      - "Cử bảo vệ quan sát từ xa không chạm vào và phát loa tìm chủ nhân."
+      - "Phong tỏa và báo công an nếu phát hiện dấu hiệu nghi vấn."
+
+  Sleeping_On_Duty:
+    severity: low
+    responders: [security]
+    protocol: P-STEC-OPS
+    visual_cues:
+      - guard_head_slumped_down_motionless_at_post
+      - eyes_closed_leaning_back_for_extended_duration
+      - unresponsive_to_passing_pedestrians
+    confused_with:
+      - normal_activity: Reading_Logbook_Or_Checking_Monitor
+        differentiator: "Sleeping_On_Duty shows prolonged motionless slumped posture without head/hand movement."
+    sop_en:
+      - "Contact post via radio/intercom to verify alertness."
+      - "Log shift-supervisor compliance check and arrange relief if fatigued."
+    sop_vi:
+      - "Liên hệ chốt trực qua bộ đàm/điện thoại để kiểm tra tỉnh táo."
+      - "Báo ca trưởng kiểm tra và bố trí thay ca nếu nhân viên mệt mỏi."
+
+  Unknown:
+    severity: medium
+    responders: [security]
+    protocol: P-REVIEW
+    visual_cues:
+      - anomalous_motion_or_unusual_scene_change
+      - behavior_deviating_from_normal_camera_baseline
+    confused_with:
+      - normal_activity: Camera_Artifact_Or_Benign_Activity
+        differentiator: "Verify sustained human/hazard anomaly rather than brief lighting shift or compression glitch."
+    sop_en:
+      - "Assign operator to review clip and classify incident manually."
+      - "Dispatch patrol if any safety or security threat is suspected."
+    sop_vi:
+      - "Giao vận hành viên xem lại đoạn video và phân loại thủ công."
+      - "Điều tuần tra kiểm tra nếu nghi ngờ nguy cơ mất an toàn/an ninh."
