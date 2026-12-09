@@ -4,7 +4,12 @@ from __future__ import annotations
 
 import torch
 
-from vad.models.temporal_mil import TemporalMILModel, mil_bce_loss
+from vad.models.temporal_mil import (
+    TemporalMILModel,
+    mil_align_text_loss,
+    mil_bce_loss,
+    multiscale_mil_bce_loss,
+)
 
 
 def test_temporal_mil_forward_and_loss_shapes():
@@ -24,5 +29,10 @@ def test_temporal_mil_forward_and_loss_shapes():
     labels = torch.tensor([0.0, 1.0])
     loss = mil_bce_loss(logits, labels, mask=mask)
     assert torch.isfinite(loss)
-    loss.backward()
-    assert model.a_gate.grad is not None or model.c_head[1].weight.grad is not None
+    ms_loss = multiscale_mil_bce_loss(logits, labels, mask=mask)
+    assert torch.isfinite(ms_loss)
+    text_embs = torch.nn.functional.normalize(torch.randn(14, 64), p=2, dim=-1)
+    align_loss = mil_align_text_loss(logits, aligned, torch.tensor([0, 3]), text_embs, mask=mask)
+    assert torch.isfinite(align_loss)
+    (ms_loss + 0.2 * align_loss).backward()
+    assert model.a_gate.grad is not None and model.c_head[1].weight.grad is not None

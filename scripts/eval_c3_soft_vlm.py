@@ -51,6 +51,7 @@ from vad.verify.qwen3_soft import (  # noqa: E402
     Qwen3SoftVerifier,
     SoftClipVerdict,
     fuse_three_way,
+    fuse_vlm_residual,
     plan_peak_centered_clips,
     project_vlm_scores_with_decay,
 )
@@ -132,6 +133,8 @@ def evaluate_c3_soft_vlm(
     trigger_threshold: float = 0.5,
     prior: float = 0.5,
     decay_tau_s: float = 6.0,
+    vlm_temp: float = 3.0,
+    fusion_mode: str = "residual",
     op_threshold: float = 0.5,
     debias_beta: float = 0.5,
     n_bootstraps: int = 1000,
@@ -190,10 +193,16 @@ def evaluate_c3_soft_vlm(
                 verdicts.append(v)
                 newly_scored += 1
 
-        s_vlm = project_vlm_scores_with_decay(
-            len(s_temp), sample_fps=sample_fps, verdicts=verdicts, prior=prior, decay_tau_s=decay_tau_s
-        )
-        s_final = fuse_three_way(s_temp, s_rag, s_vlm, w1=w1, w2=w2, w3=w3)
+        if fusion_mode == "residual":
+            s_final = fuse_vlm_residual(
+                s_c2, sample_fps=sample_fps, verdicts=verdicts,
+                vlm_weight=w3, vlm_temp=vlm_temp, decay_tau_s=decay_tau_s,
+            )
+        else:
+            s_vlm = project_vlm_scores_with_decay(
+                len(s_temp), sample_fps=sample_fps, verdicts=verdicts, prior=prior, decay_tau_s=decay_tau_s
+            )
+            s_final = fuse_three_way(s_temp, s_rag, s_vlm, w1=w1, w2=w2, w3=w3)
         snippet_scores_pv.append(s_final)
         frame_scores_pv.append(expand_to_frames(s_final, sample_fps, r["fps"], r["n_frames"]))
         labels_pv.append(load_gt(annotations, vid, r["n_frames"]))
@@ -239,6 +248,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--op-threshold", type=float, default=0.5)
     p.add_argument("--prior", type=float, default=0.5)
     p.add_argument("--decay-tau-s", type=float, default=6.0)
+    p.add_argument("--vlm-temp", type=float, default=3.0, help="Logit temperature for soft VLM calibration")
+    p.add_argument("--fusion-mode", default="residual", choices=["residual", "three_way"])
     p.add_argument("--n-bootstraps", type=int, default=1000)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--device", default=None)
@@ -284,6 +295,8 @@ def main(argv: list[str] | None = None) -> int:
         trigger_threshold=args.trigger_threshold,
         prior=args.prior,
         decay_tau_s=args.decay_tau_s,
+        vlm_temp=args.vlm_temp,
+        fusion_mode=args.fusion_mode,
         op_threshold=args.op_threshold,
         debias_beta=beta,
         n_bootstraps=args.n_bootstraps,

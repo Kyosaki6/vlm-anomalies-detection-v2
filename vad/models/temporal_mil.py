@@ -159,3 +159,65 @@ def mil_bce_loss(
     smooth = torch.stack(smooth_terms).mean() if smooth_terms else logits.new_tensor(0.0)
     sparse = torch.stack(sparse_terms).mean() if sparse_terms else logits.new_tensor(0.0)
     return bce + smooth_weight * smooth + sparse_weight * sparse
+
+
+def multiscale_mil_bce_loss(
+    logits: torch.Tensor,
+    labels: torch.Tensor,
+    mask: torch.Tensor | None = None,
+    top_k_fracs: tuple[float, ...] = (0.0625, 0.125, 0.25),
+    smooth_weight: float = 8e-5,
+    sparse_weight: float = 8e-5,
+) -> torch.Tensor:
+    """Multi-scale Top-K MIL BCE covering short bursts (6.25%) through long events (25%)."""
+    losses = [
+        mil_bce_loss(
+            logits, labels, mask=mask, top_k_frac=frac,
+            smooth_weight=smooth_weight if i == 0 else 0.0,
+            sparse_weight=sparse_weight if i == 0 else 0.0,
+        )
+        for i, frac in enumerate(top_k_fracs)
+    ]
+    return torch.stack(losses).mean()
+
+
+def mil_align_text_loss(
+    logits: torch.Tensor,
+    aligned: torch.Tensor,
+    class_indices: torch.Tensor,
+    text_embs: torch.Tensor,
+    mask: torch.Tensor | None = None,
+    top_k_frac: float = 0.125,
+    temperature: float = 0.07,
+) -> torch.Tensor:
+    """A-Branch MIL-Align contrastive loss: align top-K snippet embeddings to class text prototypes."""
+    bsz = logits.shape[0]
+    pooled_list = []
+    valid_cls = []
+
+    for i in range(bsz):
+        if class_indices[i].item() < 0:
+            continue
+        if mask is not None:
+            valid = mask[i]
+            li = logits[i, valid]
+            ai = aligned[i, valid]
+        else:
+            li = logits[i]
+            ai = aligned[i]
+        n = li.numel()
+        if n == 0:
+            continue
+        k = max(1, int(round(n * top_k_frac)))
+        _, top_idx = torch.topk(li, k=k)
+        pooled = F.normalize(ai[top_idx].mean(dim=0), p=2, dim=-1)
+        pooled_list.append(pooled)
+        valid_cls.append(class_indices[i])
+
+    if not pooled_list:
+        return logits.sum() * 0.0
+
+    vid_embs = torch.stack(pooled_list, dim=0)  # (N, D)
+    targets = torch.stack(valid_cls, dim=0)     # (N,)
+    sim = (vid_embs @ text_embs.T) / temperature
+    return F.cross_entropy(sim, targets)

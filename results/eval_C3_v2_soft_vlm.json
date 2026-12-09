@@ -1,0 +1,31 @@
+{
+  "protocol": "micro-pooled frame-level AUC (LAVAD), CI bootstrap over videos",
+  "auc_micro": 0.8863593778919308,
+  "ci_lo": 0.8407086813087593,
+  "ci_hi": 0.9221637689435298,
+  "n_videos": 290,
+  "n_frames": 1111808,
+  "clips_evaluated": 1706,
+  "clips_newly_scored": 826,
+  "weights": {
+    "w1_temp": 0.85,
+    "w2_rag": 0.0,
+    "w3_vlm": 0.15
+  },
+  "operating_point": {
+    "threshold": 0.5,
+    "total_windows": 206,
+    "videos_with_windows": 139,
+    "n_false_alarms": 20,
+    "normal_seconds": 21630.17,
+    "fa_per_hour": 3.3287,
+    "total_incidents": 156,
+    "recalled_incidents": 139,
+    "incident_recall": 0.891,
+    "tp_windows": 128,
+    "window_precision": 0.6214
+  },
+  "elapsed_s": 1218.39,
+  "commit": "unknown",
+  "timestamp": "2026-12-09T15:56:48+00:00"
+}

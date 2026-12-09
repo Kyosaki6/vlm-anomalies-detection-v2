@@ -267,6 +267,52 @@ def fuse_three_way(
     return (w1 * st + w2 * sr_prob + w3 * sv) / denom
 
 
+def fuse_vlm_residual(
+    s_base: np.ndarray,
+    sample_fps: float,
+    verdicts: Sequence[SoftClipVerdict],
+    vlm_weight: float = 0.15,
+    vlm_temp: float = 3.0,
+    decay_tau_s: float = 6.0,
+) -> np.ndarray:
+    """Proximity-gated residual fusion with temperature-scaled VLM probabilities.
+
+    Outside VLM-evaluated windows, influence m(t) decays smoothly to 0 so un-evaluated
+    normal frames retain their exact Tier-1 score s_base(t) instead of drifting to a flat prior.
+    """
+    base = np.asarray(s_base, dtype=np.float64)
+    if base.ndim != 1:
+        raise ValueError(f"s_base must be 1-D, got shape {base.shape}")
+    if base.size == 0 or not verdicts or vlm_weight <= 0.0:
+        return base.copy()
+    if sample_fps <= 0 or vlm_temp <= 0:
+        raise ValueError("sample_fps and vlm_temp must be > 0")
+    if not (0.0 <= vlm_weight <= 1.0):
+        raise ValueError(f"vlm_weight must be in [0, 1], got {vlm_weight}")
+
+    times = (np.arange(base.size, dtype=np.float64) + 0.5) / sample_fps
+    best_m = np.zeros(base.size, dtype=np.float64)
+    best_p = np.zeros(base.size, dtype=np.float64)
+
+    for v in verdicts:
+        p_clamped = min(1.0 - 1e-6, max(1e-6, float(v.p_vlm)))
+        logit = math.log(p_clamped / (1.0 - p_clamped))
+        p_cal = 1.0 / (1.0 + math.exp(-max(-60.0, min(60.0, logit / vlm_temp))))
+
+        dist = np.where(
+            times < v.start_s,
+            v.start_s - times,
+            np.where(times > v.end_s, times - v.end_s, 0.0),
+        )
+        m = (dist == 0.0).astype(np.float64) if decay_tau_s <= 0.0 else np.exp(-dist / decay_tau_s)
+        take = (m > best_m + 1e-9) | ((np.abs(m - best_m) <= 1e-9) & (p_cal > best_p))
+        best_p = np.where(take, p_cal, best_p)
+        best_m = np.where(take, m, best_m)
+
+    eff_w = vlm_weight * best_m
+    return (1.0 - eff_w) * base + eff_w * best_p
+
+
 def tune_three_way_weights(
     s_temp_pv: Sequence[np.ndarray],
     s_rag_pv: Sequence[np.ndarray],
