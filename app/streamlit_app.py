@@ -21,7 +21,9 @@ import pandas as pd  # noqa: E402
 import streamlit as st  # noqa: E402
 
 import data  # noqa: E402
+import graphrag_view  # noqa: E402
 import trained  # noqa: E402
+from vad.graph.graphrag import ESOACInput, load_graphrag_config  # noqa: E402
 
 VERDICT_COLORS = {"confirmed": "#2e9e5b", "rejected": "#d9534f", "not verified": "#9aa0a6"}
 
@@ -65,6 +67,9 @@ def _alert_card(run, alert) -> None:
         if c["vlm_type"] and c["vlm_type"] != c["type"]:
             st.caption(f"Alert type comes from the zero-shot typer. VLM said: {c['vlm_type']} (info only).")
         st.caption("Why: " + " → ".join(c["path"]))
+        if st.button("Confirm & Archive to Past Events", key=f"arch-{run.video_id}-{alert.start_s}-{alert.event_type.value}"):
+            rec = graphrag_view.archive_confirmed_event(alert)
+            st.success(f"Archived to Past Events memory: {rec['past_event_id']}")
 
 
 def _replay_tab(run, threshold: float, min_sev: str) -> None:
@@ -160,6 +165,88 @@ def _overview_tab(root: Path) -> None:
         st.warning("No cost block in ablation_A6.json.")
 
 
+def _graphrag_stec_tab(run) -> None:
+    cfg = load_graphrag_config()
+    rubric = cfg["esoac_rubric"]
+
+    st.subheader("S-TEC 100-Point E-S-O-A-C Risk Gauge & GraphRAG SOP")
+    alerts = list(run.alerts)
+    selected_alert = None
+    if alerts:
+        idx = st.selectbox(
+            "Inspect alert",
+            range(len(alerts)),
+            format_func=lambda i: f"{alerts[i].event_type.value} · {alerts[i].start_s:.0f}s–{alerts[i].end_s:.0f}s ({alerts[i].severity})",
+            key=f"grag-alert-{run.video_id}",
+        )
+        selected_alert = alerts[idx]
+    else:
+        st.info("No alerts in this video; showing baseline GraphRAG & S-TEC rubric simulator.")
+
+    c1, c2, c3, c4 = st.columns(4)
+    with c1:
+        zone = st.selectbox("Zone", list(cfg["zones"].keys()), key=f"z-{run.video_id}")
+        env_time = st.selectbox("E: Time", list(rubric["environment_time"].keys()), key=f"et-{run.video_id}")
+    with c2:
+        env_light = st.selectbox("E: Lighting", list(rubric["environment_lighting"].keys()), key=f"el-{run.video_id}")
+        sp_zone = st.selectbox("S: Physical Zone", list(rubric["space_zone"].keys()), key=f"sz-{run.video_id}")
+    with c3:
+        sp_sec = st.selectbox("S: Security Level", list(rubric["space_security"].keys()), key=f"ss-{run.video_id}")
+        obj_type = st.selectbox("O: Object Type", list(rubric["object_type"].keys()), key=f"ot-{run.video_id}")
+    with c4:
+        obj_stat = st.selectbox("O: Status/Belongings", list(rubric["object_status"].keys()), key=f"os-{run.video_id}")
+        act_traj = st.selectbox("A: Trajectory", list(rubric["action_trajectory"].keys()), key=f"at-{run.video_id}")
+
+    esoac_in = ESOACInput(
+        environment_time=env_time,
+        environment_lighting=env_light,
+        space_zone=sp_zone,
+        space_security=sp_sec,
+        object_type=obj_type,
+        object_status=obj_stat,
+        action_trajectory=act_traj,
+    )
+    panel = graphrag_view.build_alert_graphrag_panel(run, selected_alert, zone=zone, esoac_input=esoac_in)
+    esoac = panel["esoac"]
+
+    g1, g2, g3, g4, g5 = st.columns(5)
+    g1.metric("Risk Score", f"{esoac['total_score']} / 100")
+    g2.metric("Alert Tier", esoac["alert_tier"])
+    g3.metric("E + S", f"{esoac['breakdown']['E_environment']} + {esoac['breakdown']['S_space']}")
+    g4.metric("O + A", f"{esoac['breakdown']['O_object']} + {esoac['breakdown']['A_action']}")
+    g5.metric("Protocol", panel["protocol"])
+    st.progress(min(100, max(0, int(esoac["total_score"]))) / 100.0)
+
+    col_en, col_vi = st.columns(2)
+    with col_en:
+        st.markdown("**Bilingual SOP Checklist (EN)**")
+        for i, step in enumerate(panel["handling_sop_en"]):
+            st.checkbox(step, key=f"sop-en-{run.video_id}-{i}")
+    with col_vi:
+        st.markdown("**Quy trình xử lý (VI)**")
+        for i, step in enumerate(panel["handling_sop_vi"]):
+            st.checkbox(step, key=f"sop-vi-{run.video_id}-{i}")
+
+    st.markdown("**Past Event Precedents**")
+    if panel["precedents"]:
+        st.dataframe(pd.DataFrame(panel["precedents"]), use_container_width=True, hide_index=True)
+    else:
+        st.caption("No past event precedents attached to this run.")
+
+    st.markdown("**GraphRAG 2-Hop Subgraph & False-Alarm Differentiators**")
+    if panel["subgraph_edges"]:
+        edge_df = pd.DataFrame(panel["subgraph_edges"], columns=["source", "relation", "target"])
+        st.dataframe(edge_df, use_container_width=True, hide_index=True)
+    if panel["confused_with_checks"]:
+        for chk in panel["confused_with_checks"]:
+            st.caption(f"CONFUSED_WITH `{chk['normal_activity']}`: {chk['differentiator']}")
+
+    archived = graphrag_view.load_archived_events()
+    if archived:
+        st.markdown(f"**Operator-Archived Past Events ({len(archived)})**")
+        st.dataframe(pd.DataFrame(archived[-10:]), use_container_width=True, hide_index=True)
+
+
 def main() -> None:
     st.set_page_config(page_title="Zero-Shot Video Anomaly Alerting", layout="wide")
     st.title("Zero-Shot Video Anomaly & Surveillance Alerting")
@@ -211,9 +298,11 @@ def main() -> None:
     elif data.is_placeholder(run):
         st.warning(f"Placeholder result: {data.run_note(run)}")
 
-    replay, overview = st.tabs(["Replay", "Overview"])
+    replay, graphrag_tab, overview = st.tabs(["Replay", "GraphRAG & S-TEC SOP", "Overview"])
     with replay:
         _replay_tab(run, threshold, min_sev)
+    with graphrag_tab:
+        _graphrag_stec_tab(run)
     with overview:
         _overview_tab(ablation_dir)
 
