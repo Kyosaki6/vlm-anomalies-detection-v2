@@ -31,10 +31,13 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from vad.datasets.ucf_crime import Annotation, load_annotations, load_gt  # noqa: E402
+from vad.datasets.xd_violence import XDAnnotation, is_xd_normal, load_xd_annotations, load_xd_gt  # noqa: E402
 from vad.embed.cache import DEFAULT_CACHE_DIR, has_cached, load_embeddings  # noqa: E402
 from vad.eval.metrics import (  # noqa: E402
     false_alarms_per_hour,
+    fast_frame_level_ap,
     fast_frame_level_auc,
+    fast_video_bootstrap_ap_ci,
     fast_video_bootstrap_auc_ci,
 )
 from vad.models.temporal_mil import TemporalMILModel  # noqa: E402
@@ -262,7 +265,7 @@ def compute_operating_point_metrics(
 def evaluate_temporal_mil(
     model: TemporalMILModel,
     rows: list[dict[str, Any]],
-    annotations: dict[str, Annotation],
+    annotations: dict[str, Annotation | XDAnnotation],
     model_id: str,
     sample_fps: float,
     cache_dir: str | Path = DEFAULT_CACHE_DIR,
@@ -279,15 +282,22 @@ def evaluate_temporal_mil(
     merge_gap_s: float = 5.0,
     n_bootstraps: int = 1000,
     seed: int = 42,
+    dataset: str = "ucf_crime",
 ) -> dict[str, Any]:
-    """Run full frame-level micro-AUC + bootstrap CI + operating-point evaluation."""
+    """Run full frame-level micro-AUC + micro-AP + bootstrap CI + operating-point evaluation."""
     t0 = time.time()
     missing = [r["video_id"] for r in rows if not has_cached(model_id, r["video_id"], sample_fps, cache_dir)]
     if missing:
         raise EvalInputError(
             f"Missing cached embeddings ({model_id}, fps={sample_fps:g}) for {len(missing)} videos: {missing[:10]}"
         )
-    unannotated = [r["video_id"] for r in rows if r["video_id"] not in annotations]
+    if dataset == "xd_violence":
+        unannotated = [
+            r["video_id"] for r in rows
+            if r["video_id"] not in annotations and not is_xd_normal(r["video_id"])
+        ]
+    else:
+        unannotated = [r["video_id"] for r in rows if r["video_id"] not in annotations]
     if unannotated:
         raise EvalInputError(
             f"{len(unannotated)} videos missing from annotations file: {unannotated[:10]}"
@@ -318,7 +328,8 @@ def evaluate_temporal_mil(
             raise EvalInputError(f"Non-finite scores produced for {vid}")
         snippet_scores_pv.append(sm)
         frame_scores_pv.append(expand_to_frames(sm, sample_fps, r["fps"], r["n_frames"]))
-        labels_pv.append(load_gt(annotations, vid, r["n_frames"]))
+        gt_fn = load_xd_gt if dataset == "xd_violence" else load_gt
+        labels_pv.append(gt_fn(annotations, vid, r["n_frames"]))
 
     if bad_len:
         raise EvalInputError(
@@ -328,6 +339,8 @@ def evaluate_temporal_mil(
     t_score = time.time() - t0
     micro = fast_frame_level_auc(frame_scores_pv, labels_pv)
     lo, hi = fast_video_bootstrap_auc_ci(frame_scores_pv, labels_pv, n_bootstraps=n_bootstraps, seed=seed)
+    ap_micro = fast_frame_level_ap(frame_scores_pv, labels_pv)
+    ap_lo, ap_hi = fast_video_bootstrap_ap_ci(frame_scores_pv, labels_pv, n_bootstraps=n_bootstraps, seed=seed)
 
     def _nan_to_none(v: float) -> float | None:
         return None if v is None or math.isnan(v) else float(v)
@@ -349,10 +362,17 @@ def evaluate_temporal_mil(
     )
 
     return {
-        "protocol": "micro-pooled frame-level AUC (LAVAD), CI bootstrap over videos",
+        "protocol": "micro-pooled frame-level AUC & AP, CI bootstrap over videos",
+        "dataset": dataset,
         "auc_micro": _nan_to_none(micro),
+        "frame_level_auc": _nan_to_none(micro),
         "ci_lo": _nan_to_none(lo),
         "ci_hi": _nan_to_none(hi),
+        "ap_micro": _nan_to_none(ap_micro),
+        "frame_level_ap": _nan_to_none(ap_micro),
+        "ap_ci_lo": _nan_to_none(ap_lo),
+        "ap_ci_hi": _nan_to_none(ap_hi),
+        "ap_ci_95": [_nan_to_none(ap_lo), _nan_to_none(ap_hi)],
         "auc_macro_mean_per_video": _nan_to_none(float(np.mean(macro_vals))) if macro_vals else None,
         "n_videos": len(rows),
         "n_videos_anomalous": n_anom,
@@ -400,6 +420,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--checkpoint", default="checkpoints/temporal_mil_so400m.pt")
     p.add_argument("--manifest", default="manifests/ucf_test.csv")
     p.add_argument("--annotations", default=str(DEFAULT_ANNOTATIONS))
+    p.add_argument("--dataset", default="ucf_crime", choices=["ucf_crime", "xd_violence"])
     p.add_argument("--cache-dir", default=str(DEFAULT_CACHE_DIR))
     p.add_argument("--out", default=str(DEFAULT_OUT))
     p.add_argument("--model", default=None, help="Override model_id from checkpoint config")
@@ -423,10 +444,12 @@ def main(argv: list[str] | None = None) -> int:
     model, ckpt_cfg = load_mil_checkpoint(args.checkpoint, device=dev)
     model_id = args.model or str(ckpt_cfg.get("model_id", "google/siglip2-so400m-patch14-384"))
     sample_fps = args.fps if args.fps is not None else float(ckpt_cfg.get("fps", 2.0))
-    debias_beta = args.debias_beta if args.debias_beta is not None else float(ckpt_cfg.get("debias_beta", 0.5))
+    beta_by_ds = ckpt_cfg.get("debias_beta_by_dataset", {})
+    default_beta = float(beta_by_ds.get(args.dataset, ckpt_cfg.get("debias_beta", 0.5)))
+    debias_beta = args.debias_beta if args.debias_beta is not None else default_beta
 
     rows = read_eval_manifest(args.manifest)
-    annotations = load_annotations(args.annotations)
+    annotations = load_xd_annotations(args.annotations) if args.dataset == "xd_violence" else load_annotations(args.annotations)
 
     res = evaluate_temporal_mil(
         model=model,
@@ -448,6 +471,7 @@ def main(argv: list[str] | None = None) -> int:
         merge_gap_s=args.merge_gap_s,
         n_bootstraps=args.n_bootstraps,
         seed=args.seed,
+        dataset=args.dataset,
     )
     res["checkpoint"] = str(args.checkpoint)
     res["checkpoint_config"] = ckpt_cfg

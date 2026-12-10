@@ -42,8 +42,14 @@ from scripts.eval_temporal_mil import (  # noqa: E402
     write_json_atomic,
 )
 from vad.datasets.ucf_crime import Annotation, load_annotations, load_gt  # noqa: E402
+from vad.datasets.xd_violence import XDAnnotation, load_xd_annotations, load_xd_gt  # noqa: E402
 from vad.embed.cache import DEFAULT_CACHE_DIR, load_embeddings  # noqa: E402
-from vad.eval.metrics import fast_frame_level_auc, fast_video_bootstrap_auc_ci  # noqa: E402
+from vad.eval.metrics import (  # noqa: E402
+    fast_frame_level_ap,
+    fast_frame_level_auc,
+    fast_video_bootstrap_ap_ci,
+    fast_video_bootstrap_auc_ci,
+)
 from vad.graph.graphrag import SurveillanceGraphRAG  # noqa: E402
 from vad.rag.store import MultimodalRAGStore, fuse_temp_rag, l2_normalize  # noqa: E402
 from vad.temporal.ops import candidate_windows, expand_to_frames  # noqa: E402
@@ -122,7 +128,7 @@ def evaluate_c3_soft_vlm(
     verifier: Qwen3SoftVerifier,
     test_rows: list[dict[str, Any]],
     video_paths: dict[str, str],
-    annotations: dict[str, Annotation],
+    annotations: dict[str, Annotation | XDAnnotation],
     model_id: str,
     sample_fps: float,
     cache_dir: str | Path,
@@ -141,6 +147,8 @@ def evaluate_c3_soft_vlm(
     seed: int = 42,
     clip_loader: ClipFrameLoader | None = None,
     device: torch.device | str = "cpu",
+    dataset: str = "ucf_crime",
+    allowed_sources: list[str] | None = None,
 ) -> dict[str, Any]:
     """Run C3 continuous soft VLM verification + 3-way fusion evaluation."""
     t0 = time.time()
@@ -164,7 +172,7 @@ def evaluate_c3_soft_vlm(
         s_temp, aligned = score_embeddings_mil(
             model, embs, device=device, debias_beta=debias_beta, return_aligned=True
         )
-        s_rag = rag_store.score_contrastive(aligned, k=rag_k, alpha=rag_alpha)
+        s_rag = rag_store.score_contrastive(aligned, k=rag_k, alpha=rag_alpha, allowed_sources=allowed_sources)
         s_c2 = fuse_temp_rag(s_temp, s_rag, w1=w1, w2=w2) if (w1 + w2) > 0 else s_temp
 
         wins = candidate_windows(s_c2, sample_fps=sample_fps, threshold=trigger_threshold, video_id=vid)
@@ -184,7 +192,7 @@ def evaluate_c3_soft_vlm(
                     raise EvalInputError(f"Missing video path for {vid} needed to decode VLM frames")
                 frames = loader(vpath, plan.timestamps_s)
                 peak_idx = min(len(aligned) - 1, max(0, int(round(plan.peak_s * sample_fps))))
-                matches = rag_store.retrieve_precedents(aligned[peak_idx], top_k=5)
+                matches = rag_store.retrieve_precedents(aligned[peak_idx], top_k=5, allowed_sources=allowed_sources)
                 pkt = graphrag.build_context_packet(matches)
                 p_vlm = verifier.score_clip(frames, context_packet=pkt)
                 v = SoftClipVerdict(video_id=vid, start_s=plan.start_s, end_s=plan.end_s, p_vlm=p_vlm)
@@ -205,10 +213,13 @@ def evaluate_c3_soft_vlm(
             s_final = fuse_three_way(s_temp, s_rag, s_vlm, w1=w1, w2=w2, w3=w3)
         snippet_scores_pv.append(s_final)
         frame_scores_pv.append(expand_to_frames(s_final, sample_fps, r["fps"], r["n_frames"]))
-        labels_pv.append(load_gt(annotations, vid, r["n_frames"]))
+        gt_fn = load_xd_gt if dataset == "xd_violence" else load_gt
+        labels_pv.append(gt_fn(annotations, vid, r["n_frames"]))
 
     micro = fast_frame_level_auc(frame_scores_pv, labels_pv)
     lo, hi = fast_video_bootstrap_auc_ci(frame_scores_pv, labels_pv, n_bootstraps=n_bootstraps, seed=seed)
+    ap_micro = fast_frame_level_ap(frame_scores_pv, labels_pv)
+    ap_lo, ap_hi = fast_video_bootstrap_ap_ci(frame_scores_pv, labels_pv, n_bootstraps=n_bootstraps, seed=seed)
     op = compute_operating_point_metrics(
         test_rows, snippet_scores_pv, annotations, sample_fps=sample_fps, threshold=op_threshold
     )
@@ -217,10 +228,17 @@ def evaluate_c3_soft_vlm(
         return None if v is None or math.isnan(v) else float(v)
 
     return {
-        "protocol": "micro-pooled frame-level AUC (LAVAD), CI bootstrap over videos",
+        "protocol": "micro-pooled frame-level AUC & AP, CI bootstrap over videos",
+        "dataset": dataset,
         "auc_micro": _clean(micro),
+        "frame_level_auc": _clean(micro),
         "ci_lo": _clean(lo),
         "ci_hi": _clean(hi),
+        "ap_micro": _clean(ap_micro),
+        "frame_level_ap": _clean(ap_micro),
+        "ap_ci_lo": _clean(ap_lo),
+        "ap_ci_hi": _clean(ap_hi),
+        "ap_ci_95": [_clean(ap_lo), _clean(ap_hi)],
         "n_videos": len(test_rows),
         "n_frames": int(sum(len(s) for s in frame_scores_pv)),
         "clips_evaluated": total_clips_scored,
@@ -239,6 +257,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--rag-dir", default="index/rag_so400m")
     p.add_argument("--test-manifest", default="manifests/ucf_test.csv")
     p.add_argument("--annotations", default=str(DEFAULT_ANNOTATIONS))
+    p.add_argument("--dataset", default="ucf_crime", choices=["ucf_crime", "xd_violence"])
+    p.add_argument("--allowed-sources", default=None, help="Comma-separated RAG source filter")
+    p.add_argument("--prompt-domain", default="cctv", choices=["cctv", "general"])
     p.add_argument("--cache-dir", default=str(DEFAULT_CACHE_DIR))
     p.add_argument("--verdict-cache", default="results/c3_soft_verdicts.jsonl")
     p.add_argument("--out", default=str(DEFAULT_OUT))
@@ -264,12 +285,14 @@ def main(argv: list[str] | None = None) -> int:
     model, ckpt_cfg = load_mil_checkpoint(args.checkpoint, device=dev)
     mid = str(ckpt_cfg.get("model_id", "google/siglip2-so400m-patch14-384"))
     fps = float(ckpt_cfg.get("fps", 2.0))
-    beta = float(ckpt_cfg.get("debias_beta", 0.5))
+    beta_by_ds = ckpt_cfg.get("debias_beta_by_dataset", {})
+    beta = float(beta_by_ds.get(args.dataset, ckpt_cfg.get("debias_beta", 0.5)))
+    allowed = [s.strip() for s in args.allowed_sources.split(",") if s.strip()] if args.allowed_sources else None
 
     rag_store = MultimodalRAGStore.load(args.rag_dir)
     graphrag = SurveillanceGraphRAG()
     graphrag.add_past_events(rag_store.records)
-    verifier = Qwen3SoftVerifier()
+    verifier = Qwen3SoftVerifier(prompt_domain=args.prompt_domain)
 
     test_rows = read_eval_manifest(args.test_manifest)
     video_paths: dict[str, str] = {}
@@ -277,7 +300,7 @@ def main(argv: list[str] | None = None) -> int:
         for row in csv.DictReader(f):
             video_paths[row["video_id"]] = row["path"]
 
-    annotations = load_annotations(args.annotations)
+    annotations = load_xd_annotations(args.annotations) if args.dataset == "xd_violence" else load_annotations(args.annotations)
     res = evaluate_c3_soft_vlm(
         model=model,
         rag_store=rag_store,
@@ -302,6 +325,8 @@ def main(argv: list[str] | None = None) -> int:
         n_bootstraps=args.n_bootstraps,
         seed=args.seed,
         device=dev,
+        dataset=args.dataset,
+        allowed_sources=allowed,
     )
     res["commit"] = _git_commit()
     res["timestamp"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
