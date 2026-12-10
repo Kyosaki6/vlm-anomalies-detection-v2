@@ -25,6 +25,7 @@ class EventType(str, Enum):
     SHOPLIFTING = "Shoplifting"
     STEALING = "Stealing"
     VANDALISM = "Vandalism"
+    RIOT = "Riot"
     NORMAL = "Normal"
     UNKNOWN = "Unknown"  # VLM nói bất thường nhưng không map được lớp nào
 
@@ -38,6 +39,8 @@ class EventType(str, Enum):
         # UCF viết 'RoadAccidents', người viết hay gõ 'road accident'
         if key in ("roadaccident", "roadaccidents", "trafficaccident"):
             return cls.ROAD_ACCIDENT
+        if key in ("b4", "riot", "riots"):
+            return cls.RIOT
         return cls.UNKNOWN
 
 
