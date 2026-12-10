@@ -114,6 +114,7 @@ class MultimodalRAGStore:
         normal_vis: faiss.IndexFlatIP | None = None,
         abnormal_txt: faiss.IndexFlatIP | None = None,
         records: list[PastEventRecord] | None = None,
+        normal_sources: list[str] | None = None,
     ):
         if dim < 1:
             raise ValueError(f"dim must be >= 1, got {dim}")
@@ -122,9 +123,17 @@ class MultimodalRAGStore:
         self.normal_vis = normal_vis if normal_vis is not None else faiss.IndexFlatIP(self.dim)
         self.abnormal_txt = abnormal_txt
         self.records: list[PastEventRecord] = list(records) if records is not None else []
+        if normal_sources is None:
+            self.normal_sources: list[str] = ["ucf_train_kb"] * self.normal_vis.ntotal
+        else:
+            self.normal_sources = list(normal_sources)
         if self.abnormal_vis.ntotal != len(self.records):
             raise ValueError(
                 f"abnormal_vis.ntotal ({self.abnormal_vis.ntotal}) != len(records) ({len(self.records)})"
+            )
+        if self.normal_vis.ntotal != len(self.normal_sources):
+            raise ValueError(
+                f"normal_vis.ntotal ({self.normal_vis.ntotal}) != len(normal_sources) ({len(self.normal_sources)})"
             )
         if self.abnormal_txt is not None and self.abnormal_txt.ntotal != len(self.records):
             raise ValueError(
@@ -139,6 +148,7 @@ class MultimodalRAGStore:
         normal_vis_embs: np.ndarray,
         abnormal_txt_embs: np.ndarray | None = None,
         forbidden_video_ids: Iterable[str] = (),
+        normal_sources: Sequence[str] | None = None,
     ) -> "MultimodalRAGStore":
         """Build a new store from numpy arrays with optional anti-leakage check."""
         abn_v = l2_normalize(abnormal_vis_embs)
@@ -175,6 +185,7 @@ class MultimodalRAGStore:
             normal_vis=idx_norm_v,
             abnormal_txt=idx_abn_t,
             records=list(records),
+            normal_sources=list(normal_sources) if normal_sources is not None else None,
         )
 
     def assert_no_leakage(self, forbidden_video_ids: Iterable[str]) -> None:
@@ -183,12 +194,31 @@ class MultimodalRAGStore:
         if leaked:
             raise ValueError(f"Leakage detected: {len(leaked)} forbidden video_ids in store: {leaked[:10]}")
 
+    def _filtered_topk_mean(
+        self,
+        index: faiss.IndexFlatIP,
+        q: np.ndarray,
+        k: int,
+        keep_indices: list[int],
+    ) -> np.ndarray:
+        if not keep_indices:
+            raise ValueError("allowed_sources filtered out all vectors from RAG index")
+        all_vecs = index.reconstruct_n(0, index.ntotal)
+        sub_vecs = all_vecs[keep_indices]
+        sims = q @ sub_vecs.T  # (T, M)
+        kk = min(max(1, k), sub_vecs.shape[0])
+        if kk == sub_vecs.shape[0]:
+            return sims.mean(axis=1)
+        part = np.partition(sims, sims.shape[1] - kk, axis=1)[:, -kk:]
+        return part.mean(axis=1)
+
     def score_contrastive(
         self,
         queries: np.ndarray,
         k: int = 5,
         alpha: float = 1.0,
         txt_weight: float = 0.0,
+        allowed_sources: Sequence[str] | None = None,
     ) -> np.ndarray:
         """Compute S_rag(t) = TopKMean(sim(q_t, D_abn)) - alpha * TopKMean(sim(q_t, D_norm))."""
         if self.abnormal_vis.ntotal == 0 or self.normal_vis.ntotal == 0:
@@ -196,6 +226,17 @@ class MultimodalRAGStore:
         q = l2_normalize(queries)
         if q.shape[1] != self.dim:
             raise ValueError(f"Query dim {q.shape[1]} != index dim {self.dim}")
+
+        if allowed_sources is not None:
+            allowed = set(allowed_sources)
+            abn_keep = [i for i, r in enumerate(self.records) if r.source in allowed]
+            norm_keep = [i for i, s in enumerate(self.normal_sources) if s in allowed]
+            abn_score = self._filtered_topk_mean(self.abnormal_vis, q, k, abn_keep)
+            if txt_weight > 0.0 and self.abnormal_txt is not None and self.abnormal_txt.ntotal > 0:
+                txt_score = self._filtered_topk_mean(self.abnormal_txt, q, k, abn_keep)
+                abn_score = (1.0 - txt_weight) * abn_score + txt_weight * txt_score
+            norm_score = self._filtered_topk_mean(self.normal_vis, q, k, norm_keep)
+            return (abn_score - alpha * norm_score).astype(np.float64)
 
         k_abn = min(max(1, k), self.abnormal_vis.ntotal)
         k_norm = min(max(1, k), self.normal_vis.ntotal)
@@ -218,6 +259,7 @@ class MultimodalRAGStore:
         query: np.ndarray,
         top_k: int = 5,
         use_text: bool = False,
+        allowed_sources: Sequence[str] | None = None,
     ) -> list[PastEventMatch]:
         """Retrieve Top-K historical PastEvent precedents for a single query embedding (D,) or (1, D)."""
         if self.abnormal_vis.ntotal == 0:
@@ -230,6 +272,20 @@ class MultimodalRAGStore:
 
         index = self.abnormal_txt if (use_text and self.abnormal_txt is not None) else self.abnormal_vis
         modality = "text" if (use_text and self.abnormal_txt is not None) else "visual"
+
+        if allowed_sources is not None:
+            allowed = set(allowed_sources)
+            keep = [i for i, r in enumerate(self.records) if r.source in allowed]
+            if not keep:
+                return []
+            all_vecs = index.reconstruct_n(0, index.ntotal)
+            sims = (q @ all_vecs[keep].T)[0]
+            order = np.argsort(sims)[::-1][: min(max(1, top_k), len(keep))]
+            return [
+                PastEventMatch(record=self.records[keep[int(pos)]], similarity=float(sims[int(pos)]), modality=modality)
+                for pos in order
+            ]
+
         k = min(max(1, top_k), index.ntotal)
         sims, idxs = index.search(q, k)
 
@@ -296,6 +352,12 @@ class MultimodalRAGStore:
             for rec in self.records:
                 f.write(json.dumps(asdict(rec), ensure_ascii=False) + "\n")
         os.replace(tmp_meta, meta_path)
+
+        ns_path = d / "normal_sources.json"
+        tmp_ns = ns_path.with_name(ns_path.name + ".tmp")
+        with open(tmp_ns, "w", encoding="utf-8") as f:
+            json.dump(self.normal_sources, f, ensure_ascii=False)
+        os.replace(tmp_ns, ns_path)
         return d
 
     @classmethod
@@ -315,12 +377,20 @@ class MultimodalRAGStore:
                     continue
                 records.append(PastEventRecord(**json.loads(line)))
 
+        ns_path = d / "normal_sources.json"
+        if ns_path.is_file():
+            with open(ns_path, encoding="utf-8-sig") as f:
+                normal_sources = list(json.load(f))
+        else:
+            normal_sources = ["ucf_train_kb"] * norm_vis.ntotal
+
         return cls(
             dim=abn_vis.d,
             abnormal_vis=abn_vis,
             normal_vis=norm_vis,
             abnormal_txt=abn_txt,
             records=records,
+            normal_sources=normal_sources,
         )
 
 

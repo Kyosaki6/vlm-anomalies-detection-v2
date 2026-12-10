@@ -76,6 +76,8 @@ escalations:
   - {when: [Arson, Explosion],         add_responders: [fire_dept, ambulance], severity_shift: 1}
   - {when: [Burglary, Assault],        add_responders: [police, ambulance], severity_shift: 1}
   - {when: [Protest_Disturbance, Assault], add_responders: [police], severity_shift: 1}
+  - {when: [Riot, Arson],              add_responders: [police, fire_dept], severity_shift: 1}
+  - {when: [Riot, Assault],            add_responders: [police, ambulance], severity_shift: 1}
 
 stec_category_map:
   "Fire / Leak / Freeze / Damage": Fire_Leak_Damage
@@ -536,6 +538,29 @@ events:
     sop_vi:
       - "Liên hệ chốt trực qua bộ đàm/điện thoại để kiểm tra tỉnh táo."
       - "Báo ca trưởng kiểm tra và bố trí thay ca nếu nhân viên mệt mỏi."
+
+  Riot:
+    severity: high
+    responders: [security, police]
+    protocol: P-RIOT
+    visual_cues:
+      - violent_crowd_clashes_or_mass_brawl
+      - individuals_throwing_projectiles_or_breaking_barricades
+      - property_destruction_smoke_or_flares_in_crowd
+      - panicked_crowd_dispersal_around_confrontation
+    confused_with:
+      - normal_activity: Peaceful_Crowd_Gathering
+        differentiator: "Riot involves active physical clashes, projectile throwing, or property damage rather than orderly marching or standing."
+      - normal_activity: Sports_Celebration
+        differentiator: "Riot shows aggressive confrontation, vandalism, or fleeing bystanders rather than synchronized cheering."
+    sop_en:
+      - "Lock down building entrances, restrict perimeter access, and alert police immediately."
+      - "Track crowd movement via wide-angle cameras and guide bystanders to safe exits."
+      - "Preserve continuous video evidence of instigators and property damage."
+    sop_vi:
+      - "Khóa ngay các lối vào tòa nhà, phong tỏa chu vi và báo công an khẩn cấp."
+      - "Theo dõi hướng di chuyển đám đông qua camera góc rộng và hướng dẫn người dân thoát hiểm an toàn."
+      - "Lưu giữ toàn bộ bằng chứng video về đối tượng kích động và thiệt hại tài sản."
 
   Unknown:
     severity: medium
