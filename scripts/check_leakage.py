@@ -27,6 +27,12 @@ def _read_rows(path: Path) -> list[dict[str, str]]:
 
 
 def _class_from_row(row: dict[str, str]) -> str:
+    if row.get("dataset") == "xd_violence":
+        labels = row.get("labels", "").strip()
+        if labels:
+            return labels.split("|")[0]
+        from vad.datasets.xd_violence import parse_xd_filename_labels
+        return parse_xd_filename_labels(row["video_id"])[0]
     # Path format: datasets/ucf_crime/train/<ClassName>/<video_id>.mp4
     parts = Path(row["path"]).parts
     if len(parts) >= 2:
@@ -107,14 +113,48 @@ def check_leakage(
     )
 
 
+def check_all_leakage(manifest_dir: Path = MANIFESTS) -> None:
+    """Verify zero overlap across all available UCF-Crime and XD-Violence split manifests."""
+    groups = (
+        ("ucf", manifest_dir / "ucf_test.csv", manifest_dir / "ucf_train_kb.csv", manifest_dir / "ucf_val_tune.csv"),
+        ("xd", manifest_dir / "xd_test.csv", manifest_dir / "xd_train_kb.csv", manifest_dir / "xd_val_tune.csv"),
+    )
+    all_test: set[str] = set()
+    all_train: set[str] = set()
+    all_val: set[str] = set()
+    checked = 0
+    for name, te, kb, va in groups:
+        if te.is_file() and kb.is_file() and va.is_file():
+            check_leakage(te, kb, va)
+            all_test |= {r["video_id"] for r in _read_rows(te)}
+            all_train |= {r["video_id"] for r in _read_rows(kb)}
+            all_val |= {r["video_id"] for r in _read_rows(va)}
+            checked += 1
+    if checked == 0:
+        raise FileNotFoundError(f"No complete (test, train_kb, val_tune) manifest sets found in {manifest_dir}")
+    cross_tr = all_test & all_train
+    cross_va = all_test & all_val
+    cross_tv = all_train & all_val
+    if cross_tr or cross_va or cross_tv:
+        raise RuntimeError(
+            f"CROSS-DATASET LEAKAGE: test∩train_kb={len(cross_tr)}, "
+            f"test∩val_tune={len(cross_va)}, train_kb∩val_tune={len(cross_tv)}"
+        )
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--make-splits", action="store_true", help="Create train_kb and val_tune manifests")
+    p.add_argument("--check-all", action="store_true", help="Verify zero leakage across all UCF and XD manifests")
     p.add_argument("--train", default=str(MANIFESTS / "ucf_train.csv"))
     p.add_argument("--test", default=str(MANIFESTS / "ucf_test.csv"))
     p.add_argument("--train-kb", default=str(MANIFESTS / "ucf_train_kb.csv"))
     p.add_argument("--val-tune", default=str(MANIFESTS / "ucf_val_tune.csv"))
     args = p.parse_args(argv)
+
+    if args.check_all:
+        check_all_leakage(MANIFESTS)
+        return 0
 
     if args.make_splits:
         n_kb, n_val = make_splits(
