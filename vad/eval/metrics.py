@@ -163,6 +163,75 @@ def fast_video_bootstrap_auc_ci(scores_per_video: Sequence[np.ndarray], labels_p
     return _percentile(vals, tail), _percentile(vals, 1.0 - tail)
 
 
+def _ap_from_groups(group_pos: np.ndarray, group_neg: np.ndarray) -> float:
+    """Average Precision (step-function PR area, tie-aware) from score-sorted ascending groups."""
+    pos_desc = group_pos[::-1]
+    neg_desc = group_neg[::-1]
+    n_pos = float(pos_desc.sum())
+    if n_pos == 0.0:
+        return float("nan")
+    tp = np.cumsum(pos_desc)
+    fp = np.cumsum(neg_desc)
+    denom = tp + fp
+    precision = np.divide(tp, denom, out=np.zeros_like(tp, dtype=np.float64), where=denom > 0.0)
+    return float((pos_desc * precision).sum() / n_pos)
+
+
+def average_precision(scores: Sequence[float], labels: Sequence[bool]) -> float:
+    """Exact tie-aware Average Precision (matches sklearn average_precision_score). NaN if no positives."""
+    if len(scores) != len(labels):
+        raise ValueError("scores and labels length mismatch")
+    if not scores:
+        return float("nan")
+    s = np.asarray(scores, dtype=np.float64)
+    y = np.asarray(labels, dtype=bool)
+    if not np.isfinite(s).all():
+        raise ValueError("Điểm có NaN/Inf: AP sẽ sai lặng lẽ")
+    _, inv = np.unique(s, return_inverse=True)
+    n_groups = int(inv.max()) + 1
+    pos = np.bincount(inv, weights=y.astype(np.float64), minlength=n_groups)
+    neg = np.bincount(inv, weights=(~y).astype(np.float64), minlength=n_groups)
+    return _ap_from_groups(pos, neg)
+
+
+def fast_frame_level_ap(scores_per_video: Sequence[np.ndarray], labels_per_video: Sequence[np.ndarray]) -> float:
+    """Vectorized micro frame-level Average Precision (tie-aware). NaN if no positives."""
+    scores, labels, _ = _concat_checked(scores_per_video, labels_per_video)
+    _, inv = np.unique(scores, return_inverse=True)
+    n_groups = int(inv.max()) + 1
+    pos = np.bincount(inv, weights=labels.astype(np.float64), minlength=n_groups)
+    neg = np.bincount(inv, weights=(~labels).astype(np.float64), minlength=n_groups)
+    return _ap_from_groups(pos, neg)
+
+
+def fast_video_bootstrap_ap_ci(scores_per_video: Sequence[np.ndarray], labels_per_video: Sequence[np.ndarray],
+                               n_bootstraps: int = 1000, ci: float = 0.95, seed: int = 42) -> tuple[float, float]:
+    """Video-level bootstrap percentile CI for micro frame-level Average Precision."""
+    n = len(scores_per_video)
+    if n == 0:
+        raise ValueError("Không có video")
+    if not 0.0 < ci < 1.0:
+        raise ValueError("ci phải trong (0, 1)")
+    scores, labels, vid = _concat_checked(scores_per_video, labels_per_video)
+    _, inv = np.unique(scores, return_inverse=True)
+    n_groups = int(inv.max()) + 1
+    pos_f, neg_f = labels.astype(np.float64), (~labels).astype(np.float64)
+    rng = random.Random(seed)
+    vals: list[float] = []
+    for _ in range(n_bootstraps):
+        counts = np.bincount([rng.randrange(n) for _ in range(n)], minlength=n).astype(np.float64)
+        w = counts[vid]
+        v = _ap_from_groups(np.bincount(inv, weights=w * pos_f, minlength=n_groups),
+                            np.bincount(inv, weights=w * neg_f, minlength=n_groups))
+        if not math.isnan(v):
+            vals.append(v)
+    if not vals:
+        return float("nan"), float("nan")
+    vals.sort()
+    tail = (1.0 - ci) / 2.0
+    return _percentile(vals, tail), _percentile(vals, 1.0 - tail)
+
+
 def false_alarms_per_hour(n_false_alarms: int, normal_seconds: float) -> float:
     """Số cảnh báo sai trên giờ video bình thường."""
     if normal_seconds <= 0:
