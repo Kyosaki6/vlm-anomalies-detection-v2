@@ -34,6 +34,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from scripts.eval_temporal_mil import (  # noqa: E402
     DEFAULT_ANNOTATIONS,
     EvalInputError,
+    LENGTH_TOLERANCE,
     _git_commit,
     compute_operating_point_metrics,
     load_mil_checkpoint,
@@ -42,7 +43,7 @@ from scripts.eval_temporal_mil import (  # noqa: E402
     write_json_atomic,
 )
 from vad.datasets.ucf_crime import Annotation, load_annotations, load_gt  # noqa: E402
-from vad.datasets.xd_violence import XDAnnotation, load_xd_annotations, load_xd_gt  # noqa: E402
+from vad.datasets.xd_violence import XDAnnotation, is_xd_normal, load_xd_annotations, load_xd_gt  # noqa: E402
 from vad.embed.cache import DEFAULT_CACHE_DIR, load_embeddings  # noqa: E402
 from vad.eval.metrics import (  # noqa: E402
     fast_frame_level_ap,
@@ -156,6 +157,16 @@ def evaluate_c3_soft_vlm(
     rag_store.assert_no_leakage(test_ids)
     graphrag.assert_no_test_leakage(test_ids)
 
+    if dataset == "xd_violence":
+        unannotated = [
+            r["video_id"] for r in test_rows
+            if r["video_id"] not in annotations and not is_xd_normal(r["video_id"])
+        ]
+    else:
+        unannotated = [r["video_id"] for r in test_rows if r["video_id"] not in annotations]
+    if unannotated:
+        raise EvalInputError(f"{len(unannotated)} test videos missing from annotations: {unannotated[:10]}")
+
     cached = load_verdict_cache(verdict_cache_path)
     loader = clip_loader or _default_clip_loader
 
@@ -169,6 +180,9 @@ def evaluate_c3_soft_vlm(
     for r in test_rows:
         vid = r["video_id"]
         embs = load_embeddings(model_id, vid, sample_fps, cache_dir).astype(np.float32)
+        want = math.ceil(r["n_frames"] * sample_fps / r["fps"])
+        if abs(len(embs) - want) > LENGTH_TOLERANCE:
+            raise EvalInputError(f"Cache length mismatch for {vid}: {len(embs)} vs ~{want}")
         s_temp, aligned = score_embeddings_mil(
             model, embs, device=device, debias_beta=debias_beta, return_aligned=True
         )

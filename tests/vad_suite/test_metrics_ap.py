@@ -39,3 +39,11 @@ def test_fast_video_bootstrap_ap_ci_deterministic_and_bounded():
     lo2, hi2 = fast_video_bootstrap_ap_ci(s, y, n_bootstraps=200, seed=7)
     assert (lo1, hi1) == (lo2, hi2)
     assert 0.0 <= lo1 <= hi1 <= 1.0
+
+
+def test_average_precision_accepts_numpy_arrays_and_zero_frame_inputs():
+    assert average_precision(np.array([0.1, 0.9]), np.array([False, True])) == pytest.approx(1.0)
+    assert math.isnan(average_precision(np.array([]), np.array([], dtype=bool)))
+    assert math.isnan(fast_frame_level_ap([np.array([])], [np.array([], dtype=bool)]))
+    lo, hi = fast_video_bootstrap_ap_ci([np.array([])], [np.array([], dtype=bool)], n_bootstraps=10)
+    assert math.isnan(lo) and math.isnan(hi)

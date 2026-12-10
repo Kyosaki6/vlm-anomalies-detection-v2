@@ -24,3 +24,16 @@ def test_qwen3_soft_verifier_prompt_domain_cctv_vs_general():
 
     with pytest.raises(ValueError):
         Qwen3SoftVerifier(logit_runner=fake_logit_runner, prompt_domain="invalid")
+
+
+def test_caption_rag_kb_auto_domain_switches_between_xd_and_ucf():
+    from scripts.caption_rag_kb import CAPTION_SYSTEM, CAPTION_SYSTEM_GENERAL, resolve_caption_system_prompt
+
+    assert resolve_caption_system_prompt("general", default_domain="general") == CAPTION_SYSTEM_GENERAL
+    # Regression: even if runner was initialized on an XD ('general') record first,
+    # a subsequent UCF ('cctv') record MUST receive CAPTION_SYSTEM, not CAPTION_SYSTEM_GENERAL.
+    assert resolve_caption_system_prompt("cctv", default_domain="general") == CAPTION_SYSTEM
+    assert resolve_caption_system_prompt(None, default_domain="general") == CAPTION_SYSTEM_GENERAL
+    assert resolve_caption_system_prompt(None, default_domain="cctv") == CAPTION_SYSTEM
+    with pytest.raises(ValueError):
+        resolve_caption_system_prompt("bad_domain", default_domain="cctv")

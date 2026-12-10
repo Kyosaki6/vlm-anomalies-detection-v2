@@ -46,6 +46,14 @@ CAPTION_SYSTEM_GENERAL = (
 )
 
 
+def resolve_caption_system_prompt(domain: str | None, default_domain: str = "cctv") -> str:
+    """Resolve the system prompt for a single caption call ('cctv' vs 'general')."""
+    eff = default_domain if domain is None else domain
+    if eff not in ("cctv", "general"):
+        raise ValueError(f"Invalid caption prompt domain {eff!r}; expected 'cctv' or 'general'")
+    return CAPTION_SYSTEM_GENERAL if eff == "general" else CAPTION_SYSTEM
+
+
 def parse_english_caption(raw: str) -> str:
     """Parse {"caption_en": ...} from VLM output."""
     match = re.search(r"\{.*\}", raw, flags=re.DOTALL)
@@ -97,14 +105,8 @@ def _make_qwen3_caption_runner(model_id: str, quantization: str = "bf16", prompt
     model = AutoModelForImageTextToText.from_pretrained(model_id, **kwargs)
     model.eval()
 
-    sys_prompt = CAPTION_SYSTEM_GENERAL if prompt_domain == "general" else CAPTION_SYSTEM
-
     def _run(class_label: str, frames: Sequence[Any], domain: str | None = None) -> str:
-        eff_sys = (
-            CAPTION_SYSTEM_GENERAL
-            if (domain == "general" or (domain is None and prompt_domain == "general"))
-            else sys_prompt
-        )
+        eff_sys = resolve_caption_system_prompt(domain, default_domain=prompt_domain)
         content = [{"type": "image", "image": f} for f in frames]
         content.append({
             "type": "text",
@@ -140,6 +142,8 @@ def caption_and_index_rag_kb(
     prompt_domain: str = "auto",
 ) -> MultimodalRAGStore:
     """Caption mined anomaly key-snippets in EN+VI and build abnormal_txt.faiss."""
+    if prompt_domain not in ("cctv", "general", "auto"):
+        raise ValueError(f"Invalid prompt_domain {prompt_domain!r}; expected 'cctv', 'general', or 'auto'")
     t0 = time.time()
     store = MultimodalRAGStore.load(rag_dir)
 

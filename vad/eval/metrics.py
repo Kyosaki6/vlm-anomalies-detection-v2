@@ -181,7 +181,7 @@ def average_precision(scores: Sequence[float], labels: Sequence[bool]) -> float:
     """Exact tie-aware Average Precision (matches sklearn average_precision_score). NaN if no positives."""
     if len(scores) != len(labels):
         raise ValueError("scores and labels length mismatch")
-    if not scores:
+    if len(scores) == 0:
         return float("nan")
     s = np.asarray(scores, dtype=np.float64)
     y = np.asarray(labels, dtype=bool)
@@ -197,6 +197,8 @@ def average_precision(scores: Sequence[float], labels: Sequence[bool]) -> float:
 def fast_frame_level_ap(scores_per_video: Sequence[np.ndarray], labels_per_video: Sequence[np.ndarray]) -> float:
     """Vectorized micro frame-level Average Precision (tie-aware). NaN if no positives."""
     scores, labels, _ = _concat_checked(scores_per_video, labels_per_video)
+    if scores.size == 0:
+        return float("nan")
     _, inv = np.unique(scores, return_inverse=True)
     n_groups = int(inv.max()) + 1
     pos = np.bincount(inv, weights=labels.astype(np.float64), minlength=n_groups)
@@ -213,6 +215,8 @@ def fast_video_bootstrap_ap_ci(scores_per_video: Sequence[np.ndarray], labels_pe
     if not 0.0 < ci < 1.0:
         raise ValueError("ci phải trong (0, 1)")
     scores, labels, vid = _concat_checked(scores_per_video, labels_per_video)
+    if scores.size == 0:
+        return float("nan"), float("nan")
     _, inv = np.unique(scores, return_inverse=True)
     n_groups = int(inv.max()) + 1
     pos_f, neg_f = labels.astype(np.float64), (~labels).astype(np.float64)
