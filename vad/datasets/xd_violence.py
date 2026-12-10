@@ -78,7 +78,13 @@ def _strip_video_ext(name: str) -> str:
 
 
 def _validate_video_id(video_id: str) -> str:
-    if not video_id or "/" in video_id or "\\" in video_id or ".." in video_id:
+    if (
+        not video_id
+        or video_id in {".", ".."}
+        or "/" in video_id
+        or "\\" in video_id
+        or "\x00" in video_id
+    ):
         raise ValueError(f"Unsafe or empty video_id: {video_id!r}")
     return video_id
 

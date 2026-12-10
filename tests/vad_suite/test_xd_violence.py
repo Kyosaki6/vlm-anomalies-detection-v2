@@ -37,6 +37,7 @@ def test_parse_xd_filename_labels_valid_and_dedup():
     assert parse_xd_filename_labels("Clip_label_B2-B6-G") == ("Shooting", "RoadAccidents", "Explosion")
     assert parse_xd_filename_labels("Clip_label_B1-B1-0") == ("Fighting",)
     assert parse_xd_filename_labels("Clip_label_B4-B5-0") == ("Riot", "Abuse")
+    assert parse_xd_filename_labels("Thelma...Louise.1991__#00-23-40_00-24-40_label_A") == ("Normal",)
     assert is_xd_normal("Clip_label_B4-0-0") is False
 
 

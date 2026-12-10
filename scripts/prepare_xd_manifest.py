@@ -39,26 +39,36 @@ def build_xd_manifest(
     annotations_path: str | Path | None = None,
     allow_absolute: bool = False,
     dry_run: bool = False,
+    exclude_dirs: tuple[str, ...] = (),
 ) -> int:
-    """Scan `video_dir` for XD-Violence videos and write manifest CSV. Returns row count."""
-    vdir = Path(video_dir)
-    if not vdir.is_dir():
-        raise FileNotFoundError(f"Video directory not found: {vdir}")
+    """Scan `video_dir` (single or comma-separated dirs) for XD-Violence videos and write manifest CSV."""
+    vdirs = [Path(s.strip()) for s in str(video_dir).split(",") if s.strip()]
+    for vd in vdirs:
+        if not vd.is_dir():
+            raise FileNotFoundError(f"Video directory not found: {vd}")
     root = Path(repo_root).resolve()
+    excluded = set(exclude_dirs)
 
     files = sorted(
-        (p for p in vdir.rglob("*") if p.is_file() and p.suffix.lower() in VIDEO_EXTS),
+        (
+            p
+            for vd in vdirs
+            for p in vd.rglob("*")
+            if p.is_file()
+            and p.suffix.lower() in VIDEO_EXTS
+            and not (excluded & set(p.relative_to(vd).parts[:-1]))
+        ),
         key=lambda p: p.stem,
     )
     if not files:
-        raise ValueError(f"No video files found in {vdir}")
+        raise ValueError(f"No video files found in {vdirs}")
 
     rows: list[dict[str, object]] = []
     seen_ids: set[str] = set()
     for p in files:
         vid = p.stem
         if vid in seen_ids:
-            raise ValueError(f"Duplicate video_id in {vdir}: {vid!r}")
+            raise ValueError(f"Duplicate video_id in {vdirs}: {vid!r}")
         seen_ids.add(vid)
         labels = parse_xd_filename_labels(vid)
 
@@ -93,7 +103,7 @@ def build_xd_manifest(
         missing = sorted(set(anns.keys()) - seen_ids)
         if missing:
             raise ValueError(
-                f"Annotated XD-Violence test videos missing from {vdir} ({len(missing)}): {missing[:10]}"
+                f"Annotated XD-Violence test videos missing from {vdirs} ({len(missing)}): {missing[:10]}"
             )
 
     if not dry_run:
@@ -113,11 +123,13 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--split", choices=("train", "test"), required=True)
     p.add_argument("--out", required=True)
     p.add_argument("--annotations", default=None, help="Optional annotations.txt to cross-check test videos")
+    p.add_argument("--exclude-dir", default="", help="Comma-separated subdirectory names to exclude")
     p.add_argument("--no-probe", action="store_true", help="Skip OpenCV video probing (defaults to 24.0 fps)")
     p.add_argument("--allow-absolute", action="store_true", help="Emit absolute video paths")
     p.add_argument("--dry-run", action="store_true", help="Validate without writing CSV")
     args = p.parse_args(argv)
 
+    excl = tuple(s.strip() for s in args.exclude_dir.split(",") if s.strip())
     count = build_xd_manifest(
         video_dir=args.video_dir,
         split=args.split,
@@ -127,6 +139,7 @@ def main(argv: list[str] | None = None) -> int:
         annotations_path=args.annotations,
         allow_absolute=args.allow_absolute,
         dry_run=args.dry_run,
+        exclude_dirs=excl,
     )
     print(f"{'[dry-run] ' if args.dry_run else ''}Wrote {count} XD-Violence ({args.split}) rows -> {args.out}")
     return 0
