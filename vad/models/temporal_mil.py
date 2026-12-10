@@ -221,3 +221,52 @@ def mil_align_text_loss(
     targets = torch.stack(valid_cls, dim=0)     # (N,)
     sim = (vid_embs @ text_embs.T) / temperature
     return F.cross_entropy(sim, targets)
+
+
+def multilabel_mil_align_text_loss(
+    logits: torch.Tensor,
+    aligned: torch.Tensor,
+    class_multihot: torch.Tensor,
+    text_embs: torch.Tensor,
+    mask: torch.Tensor | None = None,
+    top_k_frac: float = 0.125,
+    temperature: float = 0.07,
+) -> torch.Tensor:
+    """Multi-positive A-Branch MIL-Align contrastive loss for single- and multi-label videos.
+
+    Reduces identically to `mil_align_text_loss` when each row of `class_multihot` has one 1.0,
+    and distributes target probability mass evenly across active classes for multi-label videos.
+    """
+    bsz = logits.shape[0]
+    pooled_list = []
+    target_list = []
+
+    for i in range(bsz):
+        row = class_multihot[i].to(dtype=logits.dtype)
+        row_sum = float(row.sum().item())
+        if row_sum <= 0.0:
+            continue
+        if mask is not None:
+            valid = mask[i]
+            li = logits[i, valid]
+            ai = aligned[i, valid]
+        else:
+            li = logits[i]
+            ai = aligned[i]
+        n = li.numel()
+        if n == 0:
+            continue
+        k = max(1, int(round(n * top_k_frac)))
+        _, top_idx = torch.topk(li, k=k)
+        pooled = F.normalize(ai[top_idx].mean(dim=0), p=2, dim=-1)
+        pooled_list.append(pooled)
+        target_list.append(row / row_sum)
+
+    if not pooled_list:
+        return logits.sum() * 0.0
+
+    vid_embs = torch.stack(pooled_list, dim=0)  # (N, D)
+    targets = torch.stack(target_list, dim=0)   # (N, C)
+    sim = (vid_embs @ text_embs.T) / temperature
+    log_probs = F.log_softmax(sim, dim=-1)
+    return -(targets * log_probs).sum(dim=-1).mean()

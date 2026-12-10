@@ -1,12 +1,14 @@
 # -*- coding: utf-8 -*-
-"""Train Lightweight Temporal MIL Head (Phase 2.1) on cached SigLIP 2 embeddings.
+"""Train Lightweight Temporal MIL Head (Phase 2.1 / Joint UCF+XD) on cached SigLIP 2 embeddings.
 
 Usage:
     python scripts/train_temporal_mil.py \
         --model google/siglip2-so400m-patch14-384 --fps 2 \
-        --train-manifest manifests/ucf_train_kb.csv \
+        --train-manifest manifests/ucf_train_kb.csv,manifests/xd_train_kb.csv \
         --val-manifest manifests/ucf_val_tune.csv \
-        --out checkpoints/temporal_mil_so400m.pt
+        --extra-val-manifest manifests/xd_val_tune.csv \
+        --balance-datasets --multiscale --text-align-weight 0.2 \
+        --out checkpoints/temporal_mil_joint_so400m.pt
 """
 from __future__ import annotations
 
@@ -15,53 +17,64 @@ import csv
 import re
 import sys
 import time
+from collections import Counter
 from pathlib import Path
+from typing import Sequence
 
 import numpy as np
 import torch
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from vad.datasets.xd_violence import (  # noqa: E402
+    UNIFIED_CLASS_TO_IDX,
+    UNIFIED_CLASSES,
+    is_xd_normal,
+    parse_xd_filename_labels,
+)
 from vad.embed.cache import DEFAULT_CACHE_DIR, has_cached, load_embeddings  # noqa: E402
-from vad.eval.metrics import roc_auc  # noqa: E402
+from vad.eval.metrics import average_precision, roc_auc  # noqa: E402
 from vad.models.temporal_mil import (  # noqa: E402
     TemporalMILModel,
-    mil_align_text_loss,
     mil_bce_loss,
+    multilabel_mil_align_text_loss,
     multiscale_mil_bce_loss,
 )
 
-UCF_CLASSES = (
-    "Normal",
-    "Abuse",
-    "Arrest",
-    "Arson",
-    "Assault",
-    "Burglary",
-    "Explosion",
-    "Fighting",
-    "RoadAccidents",
-    "Robbery",
-    "Shooting",
-    "Shoplifting",
-    "Stealing",
-    "Vandalism",
-)
+UCF_CLASSES = UNIFIED_CLASSES[:14]
 UCF_CLASS_TO_IDX = {c: i for i, c in enumerate(UCF_CLASSES)}
 
 
-def _infer_class_idx(video_id: str, path: str) -> int:
-    if _is_normal_video(video_id, path):
-        return 0
-    m = re.match(r"^([A-Za-z]+)", video_id)
-    if not m:
-        return -1
-    return UCF_CLASS_TO_IDX.get(m.group(1), -1)
-
-
-def _is_normal_video(video_id: str, path: str) -> bool:
+def _is_normal_video(video_id: str, path: str, dataset: str = "ucf_crime") -> bool:
+    if dataset == "xd_violence":
+        return is_xd_normal(video_id)
     return "Normal" in video_id or "Normal" in Path(path).parts
+
+
+def _infer_class_multihot(row: dict[str, str]) -> np.ndarray:
+    vec = np.zeros(len(UNIFIED_CLASSES), dtype=np.float32)
+    vid = row["video_id"]
+    path = row.get("path", "")
+    dataset = row.get("dataset", "ucf_crime") or "ucf_crime"
+    if dataset == "xd_violence":
+        raw_labels = (row.get("labels") or "").strip()
+        names = [x.strip() for x in raw_labels.split("|") if x.strip()] if raw_labels else list(parse_xd_filename_labels(vid))
+        for name in names:
+            idx = UNIFIED_CLASS_TO_IDX.get(name, -1)
+            if idx >= 0:
+                vec[idx] = 1.0
+        return vec
+
+    if _is_normal_video(vid, path, dataset):
+        vec[0] = 1.0
+        return vec
+    m = re.match(r"^([A-Za-z]+)", vid)
+    if m:
+        idx = UNIFIED_CLASS_TO_IDX.get(m.group(1), -1)
+        if idx >= 0:
+            vec[idx] = 1.0
+    return vec
 
 
 def _scene_debias(embs: np.ndarray, beta: float) -> np.ndarray:
@@ -73,17 +86,61 @@ def _scene_debias(embs: np.ndarray, beta: float) -> np.ndarray:
     return out / np.maximum(norms, 1e-8)
 
 
+def _parse_dataset_weights(spec: str | None) -> dict[str, float] | None:
+    if not spec:
+        return None
+    out: dict[str, float] = {}
+    for part in spec.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "=" not in part:
+            raise ValueError(f"Expected dataset=weight, got {part!r}")
+        k, v = part.split("=", 1)
+        w = float(v)
+        if w <= 0.0:
+            raise ValueError(f"Dataset weight must be > 0, got {part!r}")
+        out[k.strip()] = w
+    return out or None
+
+
+def build_dataset_sampler(
+    datasets: Sequence[str],
+    dataset_weights: dict[str, float] | None = None,
+    seed: int = 42,
+) -> WeightedRandomSampler:
+    """Create a deterministic WeightedRandomSampler balancing datasets (50/50 by default)."""
+    if not datasets:
+        raise ValueError("Cannot build sampler for empty dataset list")
+    counts = Counter(datasets)
+    unique_ds = sorted(counts.keys())
+    if dataset_weights:
+        target_share = {d: float(dataset_weights.get(d, 1.0)) for d in unique_ds}
+    else:
+        target_share = {d: 1.0 / len(unique_ds) for d in unique_ds}
+    sample_weights = [target_share[d] / counts[d] for d in datasets]
+    gen = torch.Generator()
+    gen.manual_seed(seed)
+    return WeightedRandomSampler(
+        weights=torch.tensor(sample_weights, dtype=torch.double),
+        num_samples=len(datasets),
+        replacement=True,
+        generator=gen,
+    )
+
+
 class CachedVideoDataset(Dataset):
-    """Loads cached fp16 embeddings for a manifest, sampling up to max_len snippets."""
+    """Loads cached fp16 embeddings for one or more manifests, sampling up to max_len snippets."""
 
     def __init__(
         self,
-        manifest_path: Path,
+        manifest_paths: Path | Sequence[Path],
         model_id: str,
         fps: float,
         cache_dir: Path,
         max_len: int = 256,
         debias_beta: float = 0.0,
+        xd_debias_beta: float | None = None,
         training: bool = True,
     ):
         self.model_id = model_id
@@ -91,35 +148,43 @@ class CachedVideoDataset(Dataset):
         self.cache_dir = cache_dir
         self.max_len = max_len
         self.debias_beta = debias_beta
+        self.xd_debias_beta = debias_beta if xd_debias_beta is None else xd_debias_beta
         self.training = training
-        self.items: list[tuple[str, float, int]] = []
+        self.items: list[tuple[str, float, np.ndarray, str]] = []
 
-        with open(manifest_path, newline="", encoding="utf-8-sig") as f:
-            for row in csv.DictReader(f):
-                vid = row["video_id"]
-                if has_cached(model_id, vid, fps, cache_dir):
-                    label = 0.0 if _is_normal_video(vid, row["path"]) else 1.0
-                    cls_idx = _infer_class_idx(vid, row["path"])
-                    self.items.append((vid, label, cls_idx))
+        paths = [manifest_paths] if isinstance(manifest_paths, (str, Path)) else list(manifest_paths)
+        for mpath in paths:
+            with open(mpath, newline="", encoding="utf-8-sig") as f:
+                for row in csv.DictReader(f):
+                    vid = row["video_id"]
+                    dataset = (row.get("dataset") or "ucf_crime").strip()
+                    if has_cached(model_id, vid, fps, cache_dir):
+                        label = 0.0 if _is_normal_video(vid, row.get("path", ""), dataset) else 1.0
+                        multihot = _infer_class_multihot(row)
+                        self.items.append((vid, label, multihot, dataset))
 
         if not self.items:
             raise RuntimeError(
-                f"No cached embeddings found for manifest={manifest_path}, model={model_id}, fps={fps}"
+                f"No cached embeddings found for manifests={paths}, model={model_id}, fps={fps}"
             )
+
+    @property
+    def datasets(self) -> list[str]:
+        return [it[3] for it in self.items]
 
     def __len__(self) -> int:
         return len(self.items)
 
-    def __getitem__(self, idx: int) -> tuple[torch.Tensor, float, int, str]:
-        vid, label, cls_idx = self.items[idx]
+    def __getitem__(self, idx: int) -> tuple[torch.Tensor, float, torch.Tensor, str, str]:
+        vid, label, multihot, dataset = self.items[idx]
         embs = load_embeddings(self.model_id, vid, self.fps, self.cache_dir).astype(np.float32)
-        if self.debias_beta > 0.0:
-            embs = _scene_debias(embs, self.debias_beta)
+        beta = self.xd_debias_beta if dataset == "xd_violence" else self.debias_beta
+        if beta > 0.0:
+            embs = _scene_debias(embs, beta)
 
         n = len(embs)
         if n > self.max_len:
             if self.training:
-                # Uniformly stratified random crop across segments (standard MIL sampling)
                 bins = np.linspace(0, n, self.max_len + 1, dtype=int)
                 sel = [
                     np.random.randint(bins[i], max(bins[i] + 1, bins[i + 1]))
@@ -130,11 +195,11 @@ class CachedVideoDataset(Dataset):
                 sel = np.linspace(0, n - 1, self.max_len, dtype=int)
                 embs = embs[sel]
 
-        return torch.from_numpy(embs), label, cls_idx, vid
+        return torch.from_numpy(embs), label, torch.from_numpy(multihot), vid, dataset
 
 
 def collate_padded(batch):
-    seqs, labels, cls_idxs, vids = zip(*batch)
+    seqs, labels, multihots, vids, datasets = zip(*batch)
     max_t = max(s.shape[0] for s in seqs)
     dim = seqs[0].shape[1]
     x = torch.zeros(len(seqs), max_t, dim, dtype=torch.float32)
@@ -147,16 +212,23 @@ def collate_padded(batch):
         x,
         mask,
         torch.tensor(labels, dtype=torch.float32),
-        torch.tensor(cls_idxs, dtype=torch.long),
+        torch.stack(multihots, dim=0),
         list(vids),
+        list(datasets),
     )
 
 
 @torch.no_grad()
-def eval_video_auc(model: TemporalMILModel, loader: DataLoader, device: torch.device, top_k_frac: float) -> float:
+def eval_video_metric(
+    model: TemporalMILModel,
+    loader: DataLoader,
+    device: torch.device,
+    top_k_frac: float,
+    metric: str = "auc",
+) -> float:
     model.eval()
     scores, labels = [], []
-    for x, mask, y, _, _ in loader:
+    for x, mask, y, _, _, _ in loader:
         x, mask = x.to(device), mask.to(device)
         logits, _ = model(x, mask=mask)
         probs = torch.sigmoid(logits)
@@ -166,7 +238,14 @@ def eval_video_auc(model: TemporalMILModel, loader: DataLoader, device: torch.de
             topk_mean = torch.topk(pi, k=k).values.mean().item()
             scores.append(topk_mean)
             labels.append(float(y[i].item()))
-    return float(roc_auc(scores, [y > 0.5 for y in labels]))
+    bool_labels = [y > 0.5 for y in labels]
+    if metric == "ap":
+        return float(average_precision(scores, bool_labels))
+    return float(roc_auc(scores, bool_labels))
+
+
+def eval_video_auc(model: TemporalMILModel, loader: DataLoader, device: torch.device, top_k_frac: float) -> float:
+    return eval_video_metric(model, loader, device, top_k_frac, metric="auc")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -174,9 +253,15 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--model", default="google/siglip2-so400m-patch14-384")
     p.add_argument("--fps", type=float, default=2.0)
     p.add_argument("--cache-dir", default=str(DEFAULT_CACHE_DIR))
-    p.add_argument("--train-manifest", default="manifests/ucf_train_kb.csv")
+    p.add_argument(
+        "--train-manifest",
+        default="manifests/ucf_train_kb.csv",
+        help="Single manifest or comma-separated list of manifests",
+    )
     p.add_argument("--val-manifest", default="manifests/ucf_val_tune.csv")
+    p.add_argument("--extra-val-manifest", default=None, help="Optional secondary val manifest (e.g. xd_val_tune.csv)")
     p.add_argument("--out", default="checkpoints/temporal_mil_so400m.pt")
+    p.add_argument("--init-checkpoint", default=None, help="Optional checkpoint to warm-start from (Stage-2 replay)")
     p.add_argument("--epochs", type=int, default=30)
     p.add_argument("--batch-size", type=int, default=32)
     p.add_argument("--lr", type=float, default=1e-4)
@@ -186,6 +271,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--max-len", type=int, default=256)
     p.add_argument("--top-k-frac", type=float, default=0.125)
     p.add_argument("--debias-beta", type=float, default=0.0)
+    p.add_argument("--xd-debias-beta", type=float, default=0.0, help="Scene-debias beta for xd_violence videos")
+    p.add_argument("--balance-datasets", action="store_true", help="50/50 dataset-balanced sampling across manifests")
+    p.add_argument("--dataset-weights", default=None, help="Custom sampling weights e.g. ucf_crime=0.8,xd_violence=0.2")
     p.add_argument("--multiscale", action="store_true", help="Use multi-scale Top-K MIL BCE (0.0625, 0.125, 0.25)")
     p.add_argument("--text-align-weight", type=float, default=0.0, help="A-Branch MIL-Align contrastive weight")
     p.add_argument("--seed", type=int, default=42)
@@ -195,28 +283,75 @@ def main(argv: list[str] | None = None) -> int:
     np.random.seed(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
+    train_manifests = [Path(s.strip()) for s in args.train_manifest.split(",") if s.strip()]
     train_ds = CachedVideoDataset(
-        Path(args.train_manifest), args.model, args.fps, Path(args.cache_dir),
-        max_len=args.max_len, debias_beta=args.debias_beta, training=True,
+        train_manifests,
+        args.model,
+        args.fps,
+        Path(args.cache_dir),
+        max_len=args.max_len,
+        debias_beta=args.debias_beta,
+        xd_debias_beta=args.xd_debias_beta,
+        training=True,
     )
     val_ds = CachedVideoDataset(
-        Path(args.val_manifest), args.model, args.fps, Path(args.cache_dir),
-        max_len=args.max_len, debias_beta=args.debias_beta, training=False,
+        Path(args.val_manifest),
+        args.model,
+        args.fps,
+        Path(args.cache_dir),
+        max_len=args.max_len,
+        debias_beta=args.debias_beta,
+        xd_debias_beta=args.xd_debias_beta,
+        training=False,
     )
-    in_dim = train_ds[0][0].shape[1]
-    print(f"Loaded train_kb={len(train_ds)}, val_tune={len(val_ds)}, dim={in_dim}, device={device}")
+    extra_val_loader: DataLoader | None = None
+    extra_val_metric = "auc"
+    if args.extra_val_manifest:
+        extra_val_ds = CachedVideoDataset(
+            Path(args.extra_val_manifest),
+            args.model,
+            args.fps,
+            Path(args.cache_dir),
+            max_len=args.max_len,
+            debias_beta=args.debias_beta,
+            xd_debias_beta=args.xd_debias_beta,
+            training=False,
+        )
+        if all(d == "xd_violence" for d in extra_val_ds.datasets):
+            extra_val_metric = "ap"
+        extra_val_loader = DataLoader(extra_val_ds, batch_size=args.batch_size, shuffle=False, collate_fn=collate_padded)
 
-    train_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, collate_fn=collate_padded)
+    in_dim = train_ds[0][0].shape[1]
+    ds_weights = _parse_dataset_weights(args.dataset_weights)
+    use_sampler = args.balance_datasets or (ds_weights is not None)
+    sampler = build_dataset_sampler(train_ds.datasets, dataset_weights=ds_weights, seed=args.seed) if use_sampler else None
+    print(
+        f"Loaded train={len(train_ds)} ({dict(Counter(train_ds.datasets))}), "
+        f"val={len(val_ds)}, dim={in_dim}, device={device}"
+    )
+
+    train_loader = DataLoader(
+        train_ds,
+        batch_size=args.batch_size,
+        shuffle=(sampler is None),
+        sampler=sampler,
+        collate_fn=collate_padded,
+    )
     val_loader = DataLoader(val_ds, batch_size=args.batch_size, shuffle=False, collate_fn=collate_padded)
 
     model = TemporalMILModel(in_dim=in_dim, hidden_dim=args.hidden_dim, dropout=args.dropout).to(device)
+    if args.init_checkpoint:
+        ckpt = torch.load(args.init_checkpoint, map_location=device, weights_only=False)
+        model.load_state_dict(ckpt["state_dict"])
+        print(f"Warm-started weights from {args.init_checkpoint}")
+
     n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     print(f"TemporalMILModel params: {n_params:,}")
 
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.epochs)
 
-    best_auc = -1.0
+    best_score = -1.0
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
@@ -226,9 +361,10 @@ def main(argv: list[str] | None = None) -> int:
         from vad.embed.siglip import SigLIPEmbedder
 
         prompts = [
-            "a normal everyday CCTV surveillance scene with no incident" if c == "Normal"
-            else f"a CCTV surveillance video showing {c.lower()} anomaly incident"
-            for c in UCF_CLASSES
+            "a normal everyday scene with no violent or anomalous incident"
+            if c == "Normal"
+            else f"a video showing {c.lower()} incident"
+            for c in UNIFIED_CLASSES
         ]
         emb_model = SigLIPEmbedder(model_id=args.model, device=str(device))
         t_arr = np.asarray(emb_model.embed_texts(prompts), dtype=np.float32)
@@ -238,12 +374,14 @@ def main(argv: list[str] | None = None) -> int:
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
+    debias_by_ds = {"ucf_crime": args.debias_beta, "xd_violence": args.xd_debias_beta}
+
     for epoch in range(1, args.epochs + 1):
         model.train()
         total_loss = 0.0
         steps = 0
-        for x, mask, y, cls_idx, _ in train_loader:
-            x, mask, y, cls_idx = x.to(device), mask.to(device), y.to(device), cls_idx.to(device)
+        for x, mask, y, multihot, _, _ in train_loader:
+            x, mask, y, multihot = x.to(device), mask.to(device), y.to(device), multihot.to(device)
             opt.zero_grad(set_to_none=True)
             logits, aligned = model(x, mask=mask)
             if args.multiscale:
@@ -251,8 +389,8 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 loss = mil_bce_loss(logits, y, mask=mask, top_k_frac=args.top_k_frac)
             if text_embs is not None and args.text_align_weight > 0.0:
-                loss = loss + args.text_align_weight * mil_align_text_loss(
-                    logits, aligned, cls_idx, text_embs, mask=mask, top_k_frac=args.top_k_frac
+                loss = loss + args.text_align_weight * multilabel_mil_align_text_loss(
+                    logits, aligned, multihot, text_embs, mask=mask, top_k_frac=args.top_k_frac
                 )
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -261,10 +399,18 @@ def main(argv: list[str] | None = None) -> int:
             steps += 1
         sched.step()
 
-        val_auc = eval_video_auc(model, val_loader, device, args.top_k_frac)
+        val_auc = eval_video_metric(model, val_loader, device, args.top_k_frac, metric="auc")
+        extra_str = ""
+        if extra_val_loader is not None:
+            extra_val = eval_video_metric(model, extra_val_loader, device, args.top_k_frac, metric=extra_val_metric)
+            sel_score = 0.5 * val_auc + 0.5 * extra_val
+            extra_str = f" | extra_val_{extra_val_metric}={extra_val:.4f}"
+        else:
+            sel_score = val_auc
+
         marker = ""
-        if val_auc > best_auc:
-            best_auc = val_auc
+        if sel_score > best_score:
+            best_score = sel_score
             torch.save(
                 {
                     "state_dict": model.state_dict(),
@@ -275,9 +421,12 @@ def main(argv: list[str] | None = None) -> int:
                         "model_id": args.model,
                         "fps": args.fps,
                         "debias_beta": args.debias_beta,
+                        "debias_beta_by_dataset": debias_by_ds,
                         "top_k_frac": args.top_k_frac,
+                        "classes": list(UNIFIED_CLASSES),
                     },
-                    "best_val_video_auc": best_auc,
+                    "best_val_video_auc": val_auc,
+                    "best_selection_score": best_score,
                     "epoch": epoch,
                 },
                 out_path,
@@ -285,11 +434,11 @@ def main(argv: list[str] | None = None) -> int:
             marker = " *best*"
         print(
             f"epoch {epoch:02d}/{args.epochs} | loss={total_loss / max(steps, 1):.4f} | "
-            f"val_video_auc={val_auc:.4f} | elapsed={time.time() - t0:.1f}s{marker}",
+            f"val_video_auc={val_auc:.4f}{extra_str} | elapsed={time.time() - t0:.1f}s{marker}",
             flush=True,
         )
 
-    print(f"Done. Best val_tune video AUC = {best_auc:.4f} -> {out_path}")
+    print(f"Done. Best selection score = {best_score:.4f} -> {out_path}")
     return 0
 
 
