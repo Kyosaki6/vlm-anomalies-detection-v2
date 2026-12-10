@@ -27,6 +27,7 @@ from vad.graph.graphrag import GraphRAGContextPacket
 from vad.types import EventType, Window
 
 DEFAULT_QWEN3_MODEL_ID = "Qwen/Qwen3-VL-8B-Instruct"
+PROMPT_DOMAINS = ("cctv", "general")
 
 # Injectable runners for CPU unit tests (real model is lazy-loaded only when runners are None)
 LogitRunner = Callable[[str, str, Sequence[Any]], tuple[float, float]]
@@ -357,6 +358,12 @@ class Qwen3SoftVerifier:
         "Check the CONFUSED_WITH false-alarm differentiators before deciding. "
         "Answer with a single word: Yes if a real security/safety anomaly is occurring, or No if normal."
     )
+    SYSTEM_SOFT_GENERAL = (
+        "You are a precision video violence and anomaly verifier. "
+        "Carefully inspect the sequence of video frames and the GraphRAG historical context. "
+        "Check the CONFUSED_WITH false-alarm differentiators before deciding. "
+        "Answer with a single word: Yes if a real violent or anomalous incident is occurring, or No if normal."
+    )
     SYSTEM_EXPLAIN = (
         "You are a surveillance incident analyst. Return ONLY a valid JSON object with keys: "
         "event_type (string), caption (1-2 factual sentences), matched_past_events (list of IDs), "
@@ -372,13 +379,17 @@ class Qwen3SoftVerifier:
         logit_runner: LogitRunner | None = None,
         json_runner: JsonRunner | None = None,
         max_attempts: int = 2,
+        prompt_domain: str = "cctv",
     ):
+        if prompt_domain not in PROMPT_DOMAINS:
+            raise ValueError(f"prompt_domain must be in {PROMPT_DOMAINS}, got {prompt_domain!r}")
         self.model_id = model_id
         self.device = device
         self.quantization = quantization
         self._logit_runner = logit_runner
         self._json_runner = json_runner
         self.max_attempts = max(1, int(max_attempts))
+        self.prompt_domain = prompt_domain
         self._model = None
         self._processor = None
 
@@ -447,9 +458,14 @@ class Qwen3SoftVerifier:
         if not frames:
             raise ValueError("frames must be non-empty")
         ctx = context_packet.to_prompt_text() if context_packet is not None else "No prior context."
-        user = f"{ctx}\n\nQuestion: Is a real security or safety anomaly occurring in these CCTV frames? Reply Yes or No."
+        if self.prompt_domain == "general":
+            sys_prompt = self.SYSTEM_SOFT_GENERAL
+            user = f"{ctx}\n\nQuestion: Is a real violent or anomalous incident occurring in these video frames? Reply Yes or No."
+        else:
+            sys_prompt = self.SYSTEM_SOFT
+            user = f"{ctx}\n\nQuestion: Is a real security or safety anomaly occurring in these CCTV frames? Reply Yes or No."
         runner = self._logit_runner or self._run_logits_real
-        logit_yes, logit_no = runner(self.SYSTEM_SOFT, user, frames)
+        logit_yes, logit_no = runner(sys_prompt, user, frames)
         return yes_no_probability(logit_yes, logit_no)
 
     def explain_alert(

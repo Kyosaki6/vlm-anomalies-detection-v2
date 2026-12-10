@@ -39,6 +39,11 @@ CAPTION_SYSTEM = (
     "in these frames in 1-2 concise factual English sentences. "
     "Return ONLY valid JSON: {\"caption_en\": \"...\"}."
 )
+CAPTION_SYSTEM_GENERAL = (
+    "You are a factual video incident captioner. Describe the violent or anomalous event "
+    "in these video frames in 1-2 concise factual English sentences. "
+    "Return ONLY valid JSON: {\"caption_en\": \"...\"}."
+)
 
 
 def parse_english_caption(raw: str) -> str:
@@ -77,7 +82,7 @@ def _default_frame_loader(video_path: str, t_start: float, t_end: float, n_frame
     return frames
 
 
-def _make_qwen3_caption_runner(model_id: str, quantization: str = "bf16") -> CaptionRunner:
+def _make_qwen3_caption_runner(model_id: str, quantization: str = "bf16", prompt_domain: str = "cctv") -> CaptionRunner:
     import torch
     from transformers import AutoModelForImageTextToText, AutoProcessor
 
@@ -92,14 +97,21 @@ def _make_qwen3_caption_runner(model_id: str, quantization: str = "bf16") -> Cap
     model = AutoModelForImageTextToText.from_pretrained(model_id, **kwargs)
     model.eval()
 
-    def _run(class_label: str, frames: Sequence[Any]) -> str:
+    sys_prompt = CAPTION_SYSTEM_GENERAL if prompt_domain == "general" else CAPTION_SYSTEM
+
+    def _run(class_label: str, frames: Sequence[Any], domain: str | None = None) -> str:
+        eff_sys = (
+            CAPTION_SYSTEM_GENERAL
+            if (domain == "general" or (domain is None and prompt_domain == "general"))
+            else sys_prompt
+        )
         content = [{"type": "image", "image": f} for f in frames]
         content.append({
             "type": "text",
             "text": f"Event category hint: {class_label}. Describe what happens in 1-2 factual English sentences (JSON).",
         })
         messages = [
-            {"role": "system", "content": CAPTION_SYSTEM},
+            {"role": "system", "content": eff_sys},
             {"role": "user", "content": content},
         ]
         prompt = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
@@ -125,18 +137,20 @@ def caption_and_index_rag_kb(
     text_embedder: TextEmbedder | None = None,
     device: str | None = None,
     save_every: int = 50,
+    prompt_domain: str = "auto",
 ) -> MultimodalRAGStore:
     """Caption mined anomaly key-snippets in EN+VI and build abnormal_txt.faiss."""
     t0 = time.time()
     store = MultimodalRAGStore.load(rag_dir)
 
     video_paths: dict[str, str] = {}
-    with open(train_kb_manifest, newline="", encoding="utf-8-sig") as f:
-        for row in csv.DictReader(f):
-            video_paths[row["video_id"]] = row["path"]
+    for mp in (Path(s.strip()) for s in str(train_kb_manifest).split(",") if s.strip()):
+        with open(mp, newline="", encoding="utf-8-sig") as f:
+            for row in csv.DictReader(f):
+                video_paths[row["video_id"]] = row["path"]
 
     loader = frame_loader or _default_frame_loader
-    runner = caption_runner
+    runner: Any = caption_runner
     n_captioned = 0
     n_reused = 0
     updated_records: list[PastEventRecord] = list(store.records)
@@ -148,10 +162,14 @@ def caption_and_index_rag_kb(
         vpath = video_paths.get(rec.video_id)
         if not vpath:
             raise FileNotFoundError(f"Video path for {rec.video_id!r} not found in {train_kb_manifest}")
+        dom = ("general" if rec.source == "xd_train_kb" else "cctv") if prompt_domain == "auto" else prompt_domain
         if runner is None:
-            runner = _make_qwen3_caption_runner(vlm_model_id, quantization=quantization)
+            runner = _make_qwen3_caption_runner(vlm_model_id, quantization=quantization, prompt_domain=dom)
         frames = loader(vpath, rec.t_start, rec.t_end, n_frames)
-        cap_en = runner(rec.class_label, frames)
+        if caption_runner is not None:
+            cap_en = runner(rec.class_label, frames)
+        else:
+            cap_en = runner(rec.class_label, frames, domain=dom)
         updated_records[i] = replace(rec, caption_en=cap_en, caption_vi="")
         n_captioned += 1
         if save_every > 0 and n_captioned % save_every == 0:
@@ -194,6 +212,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--n-frames", type=int, default=6)
     p.add_argument("--device", default=None)
     p.add_argument("--save-every", type=int, default=50)
+    p.add_argument("--prompt-domain", default="auto", choices=["cctv", "general", "auto"])
     args = p.parse_args(argv)
 
     caption_and_index_rag_kb(
@@ -205,6 +224,7 @@ def main(argv: list[str] | None = None) -> int:
         n_frames=args.n_frames,
         device=args.device,
         save_every=args.save_every,
+        prompt_domain=args.prompt_domain,
     )
     return 0
 
