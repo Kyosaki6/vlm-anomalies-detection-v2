@@ -96,9 +96,13 @@ def test_joint_train_end_to_end_cpu_with_dual_val_and_init_ckpt(tmp_path):
 def test_build_class_balanced_sampler_boosts_rare_classes_and_preserves_dataset_share():
     from scripts.train_temporal_mil import build_class_balanced_sampler
 
-    # ucf_crime: 90 Fighting + 10 Shoplifting; xd_violence: 20 Fighting
-    datasets = ["ucf_crime"] * 100 + ["xd_violence"] * 20
+    # ucf_crime: 50 Normal + 90 Fighting + 10 Shoplifting; xd_violence: 10 Normal + 20 Fighting
+    datasets = ["ucf_crime"] * 150 + ["xd_violence"] * 30
     mh = []
+    for _ in range(50):
+        v = np.zeros(15, dtype=np.float32)
+        v[0] = 1.0  # Normal
+        mh.append(v)
     for _ in range(90):
         v = np.zeros(15, dtype=np.float32)
         v[7] = 1.0  # Fighting
@@ -107,6 +111,10 @@ def test_build_class_balanced_sampler_boosts_rare_classes_and_preserves_dataset_
         v = np.zeros(15, dtype=np.float32)
         v[11] = 1.0  # Shoplifting
         mh.append(v)
+    for _ in range(10):
+        v = np.zeros(15, dtype=np.float32)
+        v[0] = 1.0  # Normal
+        mh.append(v)
     for _ in range(20):
         v = np.zeros(15, dtype=np.float32)
         v[7] = 1.0
@@ -114,12 +122,16 @@ def test_build_class_balanced_sampler_boosts_rare_classes_and_preserves_dataset_
 
     sampler = build_class_balanced_sampler(datasets, mh, class_power=0.5, seed=42)
     w = sampler.weights.numpy()
-    # Inside ucf_crime, inverse-sqrt ratio: sqrt(90/10) == 3.0
-    assert w[90] / w[0] == pytest.approx(3.0, rel=1e-4)
-    # Total probability mass per dataset is still 50/50
-    ucf_mass = float(w[:100].sum())
-    xd_mass = float(w[100:].sum())
-    assert ucf_mass == pytest.approx(xd_mass, rel=1e-4)
+    # Inside ucf_crime abnormal classes, inverse-sqrt ratio: sqrt(90/10) == 3.0
+    assert w[140] / w[50] == pytest.approx(3.0, rel=1e-4)
+    # Normal keeps 50% of ucf_crime mass (0.25 of total) and 50% of xd_violence mass (0.25 of total)
+    ucf_norm_mass = float(w[:50].sum())
+    ucf_abn_mass = float(w[50:150].sum())
+    xd_norm_mass = float(w[150:160].sum())
+    xd_abn_mass = float(w[160:].sum())
+    assert ucf_norm_mass == pytest.approx(ucf_abn_mass, rel=1e-4)
+    assert xd_norm_mass == pytest.approx(xd_abn_mass, rel=1e-4)
+    assert (ucf_norm_mass + ucf_abn_mass) == pytest.approx(xd_norm_mass + xd_abn_mass, rel=1e-4)
 
 
 def test_joint_train_cli_with_motion_delta_film_and_class_balance(tmp_path):

@@ -134,15 +134,23 @@ def build_class_balanced_sampler(
     multihots: Sequence[np.ndarray],
     dataset_weights: dict[str, float] | None = None,
     class_power: float = 0.5,
+    normal_share: float = 0.5,
     seed: int = 42,
 ) -> WeightedRandomSampler:
-    """Inverse-power per-class sampler inside each dataset, preserving dataset probability shares."""
+    """Inverse-power per-class sampler inside each dataset, preserving dataset & Normal shares.
+
+    Within each dataset, Normal videos (only class index 0 active) keep `normal_share` (default 50%)
+    of that dataset's probability mass, and abnormal videos share the remaining `1 - normal_share`
+    weighted by inverse-power class frequency. Prevents Normal starvation and FA/hr inflation.
+    """
     if not datasets:
         raise ValueError("Cannot build sampler for empty dataset list")
     if len(datasets) != len(multihots):
         raise ValueError(f"Length mismatch: datasets={len(datasets)} vs multihots={len(multihots)}")
-    if class_power < 0.0:
-        raise ValueError(f"class_power must be >= 0, got {class_power}")
+    if not np.isfinite(class_power) or class_power < 0.0:
+        raise ValueError(f"class_power must be finite and >= 0, got {class_power}")
+    if not (0.0 < normal_share < 1.0):
+        raise ValueError(f"normal_share must be in (0, 1), got {normal_share}")
 
     unique_ds = sorted(set(datasets))
     if dataset_weights:
@@ -153,29 +161,50 @@ def build_class_balanced_sampler(
         target_share = {d: 1.0 / len(unique_ds) for d in unique_ds}
 
     ds_cls_counts: dict[tuple[str, int], int] = Counter()
-    for d, mh in zip(datasets, multihots):
+    is_normal_item = np.zeros(len(datasets), dtype=bool)
+    for i, (d, mh) in enumerate(zip(datasets, multihots)):
         active = np.flatnonzero(np.asarray(mh) > 0.0)
-        for c in active:
-            ds_cls_counts[(d, int(c))] += 1
+        abn_active = [int(c) for c in active if int(c) != 0]
+        if not abn_active and (len(active) == 1 and int(active[0]) == 0):
+            is_normal_item[i] = True
+        else:
+            for c in abn_active:
+                ds_cls_counts[(d, c)] += 1
 
     raw_weights = np.zeros(len(datasets), dtype=np.float64)
     for i, (d, mh) in enumerate(zip(datasets, multihots)):
-        active = np.flatnonzero(np.asarray(mh) > 0.0)
-        if len(active) == 0 or class_power == 0.0:
+        if is_normal_item[i]:
+            raw_weights[i] = 1.0
+            continue
+        abn_active = [int(c) for c in np.flatnonzero(np.asarray(mh) > 0.0) if int(c) != 0]
+        if not abn_active or class_power == 0.0:
             raw_weights[i] = 1.0
         else:
-            # Multi-label videos take the rarest active class's weight
-            raw_weights[i] = max(float(ds_cls_counts[(d, int(c))]) ** (-class_power) for c in active)
+            # Multi-label abnormal videos take the rarest active abnormal class's weight
+            raw_weights[i] = max(float(ds_cls_counts[(d, c)]) ** (-class_power) for c in abn_active)
 
-    # Normalize within each dataset so dataset total mass == target_share[d]
-    ds_mass: dict[str, float] = {d: 0.0 for d in unique_ds}
-    for d, w in zip(datasets, raw_weights):
-        ds_mass[d] += float(w)
+    # Normalize Normal and Abnormal pools separately inside each dataset
+    norm_mass: dict[str, float] = {d: 0.0 for d in unique_ds}
+    abn_mass: dict[str, float] = {d: 0.0 for d in unique_ds}
+    for i, (d, w) in enumerate(zip(datasets, raw_weights)):
+        if is_normal_item[i]:
+            norm_mass[d] += float(w)
+        else:
+            abn_mass[d] += float(w)
 
-    sample_weights = [
-        target_share[d] * (float(w) / max(ds_mass[d], 1e-12))
-        for d, w in zip(datasets, raw_weights)
-    ]
+    sample_weights: list[float] = []
+    for i, (d, w) in enumerate(zip(datasets, raw_weights)):
+        has_norm = norm_mass[d] > 0.0
+        has_abn = abn_mass[d] > 0.0
+        if has_norm and has_abn:
+            if is_normal_item[i]:
+                sample_weights.append(target_share[d] * normal_share * (float(w) / norm_mass[d]))
+            else:
+                sample_weights.append(target_share[d] * (1.0 - normal_share) * (float(w) / abn_mass[d]))
+        else:
+            total_m = norm_mass[d] + abn_mass[d]
+            sample_weights.append(target_share[d] * (float(w) / max(total_m, 1e-12)))
+
     gen = torch.Generator()
     gen.manual_seed(seed)
     return WeightedRandomSampler(
