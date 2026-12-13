@@ -164,3 +164,46 @@ def test_joint_train_cli_with_motion_delta_film_and_class_balance(tmp_path):
     assert cfg["domain_to_idx"] == {"ucf_crime": 0, "xd_violence": 1}
     probs = score_embeddings_mil(model, rng.standard_normal((12, 16)).astype(np.float32), debias_beta=0.0, domain_id=1)
     assert probs.shape == (12,) and np.isfinite(probs).all()
+
+
+def test_init_checkpoint_warm_start_allows_new_optional_modules_and_rejects_dropping():
+    from scripts.train_temporal_mil import load_init_checkpoint_weights
+    from vad.models.temporal_mil import TemporalMILModel
+
+    legacy = TemporalMILModel(in_dim=16, hidden_dim=8, num_layers=1, num_heads=2, dropout=0.0)
+    v3 = TemporalMILModel(
+        in_dim=16, hidden_dim=8, num_layers=1, num_heads=2, dropout=0.0, use_motion_delta=True, num_domains=2
+    )
+    # Warm-starting v3 from legacy checkpoint succeeds (missing keys are strictly new optional modules)
+    load_init_checkpoint_weights(v3, {"state_dict": legacy.state_dict()})
+    assert torch.allclose(v3.c_head[1].weight, legacy.c_head[1].weight)
+
+    # Reverse direction (loading v3 weights into legacy model) must fail loudly rather than dropping FiLM/delta
+    with pytest.raises(RuntimeError):
+        load_init_checkpoint_weights(legacy, {"state_dict": v3.state_dict()})
+
+
+def test_eval_video_metric_applies_default_domain_when_map_missing():
+    from torch.utils.data import DataLoader
+    from scripts.train_temporal_mil import collate_padded, eval_video_metric
+    from vad.models.temporal_mil import TemporalMILModel
+
+    torch.manual_seed(0)
+    model = TemporalMILModel(in_dim=16, hidden_dim=8, num_layers=1, num_heads=2, dropout=0.0, num_domains=2).eval()
+    with torch.no_grad():
+        # Make domain 0 strongly separate from unconditioned (gamma=0, beta=0)
+        model.domain_gamma.weight[0].fill_(2.0)
+        model.domain_beta.weight[0].fill_(1.5)
+
+    x_norm = torch.zeros(6, 16)
+    x_anom = torch.ones(6, 16)
+    mh = torch.zeros(15)
+    batch = [
+        (x_norm, 0.0, mh, "Normal_0", "ucf_crime"),
+        (x_anom, 1.0, mh, "Fighting_0", "ucf_crime"),
+    ]
+    loader = DataLoader(batch, batch_size=2, shuffle=False, collate_fn=collate_padded)
+    # Without domain_to_idx, eval_video_metric must still apply default domain 0 (same as explicit {"ucf_crime": 0})
+    auc_explicit = eval_video_metric(model, loader, torch.device("cpu"), 0.25, domain_to_idx={"ucf_crime": 0})
+    auc_default = eval_video_metric(model, loader, torch.device("cpu"), 0.25, domain_to_idx=None)
+    assert auc_default == pytest.approx(auc_explicit)

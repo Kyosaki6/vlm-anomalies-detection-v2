@@ -279,6 +279,28 @@ def collate_padded(batch):
     )
 
 
+_OPTIONAL_WARMSTART_PREFIXES = ("delta_proj.", "delta_gate", "domain_gamma.", "domain_beta.")
+
+
+def load_init_checkpoint_weights(model: TemporalMILModel, ckpt: dict) -> None:
+    """Warm-start weights from a checkpoint, allowing newly enabled optional modules only.
+
+    Raises RuntimeError if unexpected keys exist (which would silently drop trained modules)
+    or if any core trunk/head parameter is missing.
+    """
+    res = model.load_state_dict(ckpt["state_dict"], strict=False)
+    if res.unexpected_keys:
+        raise RuntimeError(
+            f"Refusing warm-start: checkpoint has unexpected keys that would be dropped: {res.unexpected_keys}"
+        )
+    disallowed_missing = [
+        k for k in res.missing_keys
+        if not any(k == p or k.startswith(p) for p in _OPTIONAL_WARMSTART_PREFIXES)
+    ]
+    if disallowed_missing:
+        raise RuntimeError(f"Refusing warm-start: missing required keys: {disallowed_missing}")
+
+
 @torch.no_grad()
 def eval_video_metric(
     model: TemporalMILModel,
@@ -293,9 +315,10 @@ def eval_video_metric(
     for x, mask, y, _, _, ds_batch in loader:
         x, mask = x.to(device), mask.to(device)
         dom_ids = None
-        if getattr(model, "num_domains", 0) > 0 and domain_to_idx:
+        if getattr(model, "num_domains", 0) > 0:
+            dom_map = domain_to_idx or {}
             dom_ids = torch.tensor(
-                [int(domain_to_idx.get(d, 0)) for d in ds_batch],
+                [int(dom_map.get(d, 0)) for d in ds_batch],
                 dtype=torch.long,
                 device=device,
             )
@@ -439,7 +462,7 @@ def main(argv: list[str] | None = None) -> int:
     ).to(device)
     if args.init_checkpoint:
         ckpt = torch.load(args.init_checkpoint, map_location=device, weights_only=False)
-        model.load_state_dict(ckpt["state_dict"])
+        load_init_checkpoint_weights(model, ckpt)
         print(f"Warm-started weights from {args.init_checkpoint}")
 
     n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)

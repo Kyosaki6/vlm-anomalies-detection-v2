@@ -82,6 +82,7 @@ def tune_c2_on_val_tune(
     use_aligned: bool = True,
     dataset: str = "ucf_crime",
     allowed_sources: list[str] | None = None,
+    domain_id: int | None = None,
 ) -> dict[str, Any]:
     """Grid-search (alpha, w1, w2) strictly on val_tune video-level ROC-AUC (or AP for xd_violence)."""
     with open(val_manifest, newline="", encoding="utf-8-sig") as f:
@@ -96,7 +97,7 @@ def tune_c2_on_val_tune(
             continue
         embs = load_embeddings(model_id, vid, sample_fps, cache_dir).astype(np.float32)
         probs, aligned = score_embeddings_mil(
-            model, embs, device=device, debias_beta=debias_beta, return_aligned=True
+            model, embs, device=device, debias_beta=debias_beta, return_aligned=True, domain_id=domain_id
         )
         s_temp_list.append(probs)
         feat_list.append(aligned if use_aligned else l2_normalize(embs))
@@ -161,6 +162,7 @@ def evaluate_c2_test(
     device: torch.device | str = "cpu",
     dataset: str = "ucf_crime",
     allowed_sources: list[str] | None = None,
+    domain_id: int | None = None,
 ) -> dict[str, Any]:
     """Locked frame-level micro-AUC & AP evaluation of C2."""
     t0 = time.time()
@@ -189,7 +191,7 @@ def evaluate_c2_test(
         if abs(len(embs) - want) > LENGTH_TOLERANCE:
             raise EvalInputError(f"Cache length mismatch for {vid}: {len(embs)} vs ~{want}")
         s_temp, aligned = score_embeddings_mil(
-            model, embs, device=device, debias_beta=debias_beta, return_aligned=True
+            model, embs, device=device, debias_beta=debias_beta, return_aligned=True, domain_id=domain_id
         )
         feat = aligned if use_aligned else l2_normalize(embs)
         s_rag = rag_store.score_contrastive(
@@ -263,6 +265,8 @@ def main(argv: list[str] | None = None) -> int:
     fps = float(ckpt_cfg.get("fps", 2.0))
     beta_by_ds = ckpt_cfg.get("debias_beta_by_dataset", {})
     beta = float(beta_by_ds.get(args.dataset, ckpt_cfg.get("debias_beta", 0.5)))
+    dom_map = ckpt_cfg.get("domain_to_idx", {})
+    domain_id = int(dom_map.get(args.dataset, 0)) if dom_map else None
     allowed = [s.strip() for s in args.allowed_sources.split(",") if s.strip()] if args.allowed_sources else None
 
     rag_store = MultimodalRAGStore.load(args.rag_dir)
@@ -270,6 +274,7 @@ def main(argv: list[str] | None = None) -> int:
         model, rag_store, args.val_manifest, mid, fps, args.cache_dir,
         device=dev, debias_beta=beta, rag_k=args.rag_k, txt_weight=args.txt_weight,
         use_aligned=not args.raw_embeddings, dataset=args.dataset, allowed_sources=allowed,
+        domain_id=domain_id,
     )
 
     test_rows = read_eval_manifest(args.test_manifest)
@@ -281,7 +286,7 @@ def main(argv: list[str] | None = None) -> int:
         ema_alpha=args.ema_alpha, median_kernel=args.median_kernel,
         threshold=args.threshold, n_bootstraps=args.n_bootstraps, seed=args.seed,
         use_aligned=not args.raw_embeddings, device=dev,
-        dataset=args.dataset, allowed_sources=allowed,
+        dataset=args.dataset, allowed_sources=allowed, domain_id=domain_id,
     )
     res["val_tune"] = tuned
     res["commit"] = _git_commit()

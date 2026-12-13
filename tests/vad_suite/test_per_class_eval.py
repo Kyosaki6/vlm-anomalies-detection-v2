@@ -54,6 +54,17 @@ def test_compute_per_class_metrics_degenerate_class_returns_none_not_nan():
     json.dumps(res, allow_nan=False)
 
 
+def test_compute_per_class_metrics_all_positive_no_normals_returns_none_ap():
+    vids = ["Arson001_x264"]
+    scores = [np.array([0.8, 0.9], dtype=np.float32)]
+    labels = [np.array([1, 1], dtype=np.int8)]
+    res = compute_per_class_metrics(vids, scores, labels, dataset="ucf_crime")
+    assert res["Arson"]["mean_video_auc"] is None
+    assert res["Arson"]["pooled_auc_with_normals"] is None
+    assert res["Arson"]["pooled_ap_with_normals"] is None
+    json.dumps(res, allow_nan=False)
+
+
 def test_format_per_class_table_contains_class_names():
     per_class = {
         "Shoplifting": {

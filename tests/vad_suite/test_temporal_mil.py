@@ -104,3 +104,22 @@ def test_load_mil_checkpoint_legacy_and_domain_fallback(tmp_path):
     dom_probs_default = score_embeddings_mil(dom_model, np.ones((5, 16), dtype=np.float32), debias_beta=0.0, domain_id=0)
     dom_probs_fallback = score_embeddings_mil(dom_model, np.ones((5, 16), dtype=np.float32), debias_beta=0.0, domain_id=99)
     assert np.allclose(dom_probs_default, dom_probs_fallback)
+
+
+def test_stream_engine_applies_domain_zero_on_film_model():
+    from vad.io.stream import LiveStreamEngine
+
+    torch.manual_seed(0)
+    model = TemporalMILModel(in_dim=16, hidden_dim=8, num_layers=1, num_heads=2, dropout=0.0, num_domains=2).eval()
+    with torch.no_grad():
+        model.domain_gamma.weight[0].fill_(1.5)
+        model.domain_beta.weight[0].fill_(2.0)
+
+    emb = np.ones(16, dtype=np.float32) / 4.0  # L2-normalized to match buffer.debiased_embeddings
+    engine = LiveStreamEngine(mil_model=model, debias_beta=0.0, device="cpu")
+    tick = engine.process_frame(timestamp_s=0.0, embedding=emb)
+    with torch.no_grad():
+        x = torch.from_numpy(emb).view(1, 1, 16)
+        logits_dom0, _ = model(x, domain_ids=torch.tensor([0]))
+        expected = float(torch.sigmoid(logits_dom0[0, -1]).item())
+    assert tick.s_temp == pytest.approx(expected, abs=1e-5)

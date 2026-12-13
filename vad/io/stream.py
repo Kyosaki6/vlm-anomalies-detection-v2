@@ -141,7 +141,12 @@ class LiveStreamEngine:
         seq = self.buffer.debiased_embeddings(beta=self.debias_beta)
 
         x = torch.from_numpy(seq).unsqueeze(0).to(self.device)
-        logits, aligned = self.mil_model(x)
+        dom_ids = (
+            torch.zeros(1, dtype=torch.long, device=self.device)
+            if getattr(self.mil_model, "num_domains", 0) > 0
+            else None
+        )
+        logits, aligned = self.mil_model(x, domain_ids=dom_ids) if dom_ids is not None else self.mil_model(x)
         s_temp = float(torch.sigmoid(logits[0, -1]).item())
         q_t = aligned[0, -1].cpu().numpy().astype(np.float32)
 

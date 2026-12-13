@@ -81,8 +81,9 @@ def compute_per_class_metrics(
 
         pooled_scores = cls_scores + normal_scores
         pooled_labels = cls_labels + normal_labels
+        has_neg = any((y == 0).any() for y in pooled_labels)
         pooled_auc = _nan_to_none(fast_frame_level_auc(pooled_scores, pooled_labels))
-        pooled_ap = _nan_to_none(fast_frame_level_ap(pooled_scores, pooled_labels))
+        pooled_ap = _nan_to_none(fast_frame_level_ap(pooled_scores, pooled_labels)) if has_neg else None
 
         raw_out[cls] = {
             "n_videos": len(indices),
