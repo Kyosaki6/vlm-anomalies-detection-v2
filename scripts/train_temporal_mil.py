@@ -129,6 +129,63 @@ def build_dataset_sampler(
     )
 
 
+def build_class_balanced_sampler(
+    datasets: Sequence[str],
+    multihots: Sequence[np.ndarray],
+    dataset_weights: dict[str, float] | None = None,
+    class_power: float = 0.5,
+    seed: int = 42,
+) -> WeightedRandomSampler:
+    """Inverse-power per-class sampler inside each dataset, preserving dataset probability shares."""
+    if not datasets:
+        raise ValueError("Cannot build sampler for empty dataset list")
+    if len(datasets) != len(multihots):
+        raise ValueError(f"Length mismatch: datasets={len(datasets)} vs multihots={len(multihots)}")
+    if class_power < 0.0:
+        raise ValueError(f"class_power must be >= 0, got {class_power}")
+
+    unique_ds = sorted(set(datasets))
+    if dataset_weights:
+        raw_share = {d: float(dataset_weights.get(d, 1.0)) for d in unique_ds}
+        share_sum = sum(raw_share.values())
+        target_share = {d: v / share_sum for d, v in raw_share.items()}
+    else:
+        target_share = {d: 1.0 / len(unique_ds) for d in unique_ds}
+
+    ds_cls_counts: dict[tuple[str, int], int] = Counter()
+    for d, mh in zip(datasets, multihots):
+        active = np.flatnonzero(np.asarray(mh) > 0.0)
+        for c in active:
+            ds_cls_counts[(d, int(c))] += 1
+
+    raw_weights = np.zeros(len(datasets), dtype=np.float64)
+    for i, (d, mh) in enumerate(zip(datasets, multihots)):
+        active = np.flatnonzero(np.asarray(mh) > 0.0)
+        if len(active) == 0 or class_power == 0.0:
+            raw_weights[i] = 1.0
+        else:
+            # Multi-label videos take the rarest active class's weight
+            raw_weights[i] = max(float(ds_cls_counts[(d, int(c))]) ** (-class_power) for c in active)
+
+    # Normalize within each dataset so dataset total mass == target_share[d]
+    ds_mass: dict[str, float] = {d: 0.0 for d in unique_ds}
+    for d, w in zip(datasets, raw_weights):
+        ds_mass[d] += float(w)
+
+    sample_weights = [
+        target_share[d] * (float(w) / max(ds_mass[d], 1e-12))
+        for d, w in zip(datasets, raw_weights)
+    ]
+    gen = torch.Generator()
+    gen.manual_seed(seed)
+    return WeightedRandomSampler(
+        weights=torch.tensor(sample_weights, dtype=torch.double),
+        num_samples=len(datasets),
+        replacement=True,
+        generator=gen,
+    )
+
+
 class CachedVideoDataset(Dataset):
     """Loads cached fp16 embeddings for one or more manifests, sampling up to max_len snippets."""
 
@@ -171,6 +228,10 @@ class CachedVideoDataset(Dataset):
     @property
     def datasets(self) -> list[str]:
         return [it[3] for it in self.items]
+
+    @property
+    def multihots(self) -> list[np.ndarray]:
+        return [it[2] for it in self.items]
 
     def __len__(self) -> int:
         return len(self.items)
@@ -225,12 +286,20 @@ def eval_video_metric(
     device: torch.device,
     top_k_frac: float,
     metric: str = "auc",
+    domain_to_idx: dict[str, int] | None = None,
 ) -> float:
     model.eval()
     scores, labels = [], []
-    for x, mask, y, _, _, _ in loader:
+    for x, mask, y, _, _, ds_batch in loader:
         x, mask = x.to(device), mask.to(device)
-        logits, _ = model(x, mask=mask)
+        dom_ids = None
+        if getattr(model, "num_domains", 0) > 0 and domain_to_idx:
+            dom_ids = torch.tensor(
+                [int(domain_to_idx.get(d, 0)) for d in ds_batch],
+                dtype=torch.long,
+                device=device,
+            )
+        logits, _ = model(x, mask=mask, domain_ids=dom_ids)
         probs = torch.sigmoid(logits)
         for i in range(x.shape[0]):
             pi = probs[i, mask[i]]
@@ -274,7 +343,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--xd-debias-beta", type=float, default=0.0, help="Scene-debias beta for xd_violence videos")
     p.add_argument("--balance-datasets", action="store_true", help="50/50 dataset-balanced sampling across manifests")
     p.add_argument("--dataset-weights", default=None, help="Custom sampling weights e.g. ucf_crime=0.8,xd_violence=0.2")
-    p.add_argument("--multiscale", action="store_true", help="Use multi-scale Top-K MIL BCE (0.0625, 0.125, 0.25)")
+    p.add_argument("--balance-classes", action="store_true", help="Inverse-power per-class balanced sampling within each dataset")
+    p.add_argument("--class-balance-power", type=float, default=0.5, help="Exponent for inverse-frequency class weights (0.5 = sqrt)")
+    p.add_argument("--use-motion-delta", action="store_true", help="Fuse first-order temporal feature deltas (e_t - e_{t-1})")
+    p.add_argument("--domain-film", action="store_true", help="Enable dataset-conditional FiLM modulation before C-head")
+    p.add_argument("--multiscale", action="store_true", help="Use multi-scale Top-K MIL BCE")
+    p.add_argument("--top-k-fracs", default="0.03,0.0625,0.125,0.25", help="Comma-separated top-k fractions when --multiscale is set")
     p.add_argument("--text-align-weight", type=float, default=0.0, help="A-Branch MIL-Align contrastive weight")
     p.add_argument("--seed", type=int, default=42)
     args = p.parse_args(argv)
@@ -323,8 +397,19 @@ def main(argv: list[str] | None = None) -> int:
 
     in_dim = train_ds[0][0].shape[1]
     ds_weights = _parse_dataset_weights(args.dataset_weights)
-    use_sampler = args.balance_datasets or (ds_weights is not None)
-    sampler = build_dataset_sampler(train_ds.datasets, dataset_weights=ds_weights, seed=args.seed) if use_sampler else None
+    use_sampler = args.balance_datasets or args.balance_classes or (ds_weights is not None)
+    if args.balance_classes:
+        sampler = build_class_balanced_sampler(
+            train_ds.datasets,
+            train_ds.multihots,
+            dataset_weights=ds_weights,
+            class_power=args.class_balance_power,
+            seed=args.seed,
+        )
+    elif use_sampler:
+        sampler = build_dataset_sampler(train_ds.datasets, dataset_weights=ds_weights, seed=args.seed)
+    else:
+        sampler = None
     print(
         f"Loaded train={len(train_ds)} ({dict(Counter(train_ds.datasets))}), "
         f"val={len(val_ds)}, dim={in_dim}, device={device}"
@@ -339,7 +424,19 @@ def main(argv: list[str] | None = None) -> int:
     )
     val_loader = DataLoader(val_ds, batch_size=args.batch_size, shuffle=False, collate_fn=collate_padded)
 
-    model = TemporalMILModel(in_dim=in_dim, hidden_dim=args.hidden_dim, dropout=args.dropout).to(device)
+    domain_to_idx: dict[str, int] = {"ucf_crime": 0, "xd_violence": 1} if args.domain_film else {}
+    num_domains = len(domain_to_idx)
+    top_k_fracs = tuple(float(s.strip()) for s in args.top_k_fracs.split(",") if s.strip())
+    if not top_k_fracs:
+        raise ValueError("--top-k-fracs must specify at least one fraction")
+
+    model = TemporalMILModel(
+        in_dim=in_dim,
+        hidden_dim=args.hidden_dim,
+        dropout=args.dropout,
+        use_motion_delta=args.use_motion_delta,
+        num_domains=num_domains,
+    ).to(device)
     if args.init_checkpoint:
         ckpt = torch.load(args.init_checkpoint, map_location=device, weights_only=False)
         model.load_state_dict(ckpt["state_dict"])
@@ -380,12 +477,17 @@ def main(argv: list[str] | None = None) -> int:
         model.train()
         total_loss = 0.0
         steps = 0
-        for x, mask, y, multihot, _, _ in train_loader:
+        for x, mask, y, multihot, _, ds_batch in train_loader:
             x, mask, y, multihot = x.to(device), mask.to(device), y.to(device), multihot.to(device)
+            dom_ids = (
+                torch.tensor([int(domain_to_idx.get(d, 0)) for d in ds_batch], dtype=torch.long, device=device)
+                if num_domains > 0
+                else None
+            )
             opt.zero_grad(set_to_none=True)
-            logits, aligned = model(x, mask=mask)
+            logits, aligned = model(x, mask=mask, domain_ids=dom_ids)
             if args.multiscale:
-                loss = multiscale_mil_bce_loss(logits, y, mask=mask)
+                loss = multiscale_mil_bce_loss(logits, y, mask=mask, top_k_fracs=top_k_fracs)
             else:
                 loss = mil_bce_loss(logits, y, mask=mask, top_k_frac=args.top_k_frac)
             if text_embs is not None and args.text_align_weight > 0.0:
@@ -399,10 +501,14 @@ def main(argv: list[str] | None = None) -> int:
             steps += 1
         sched.step()
 
-        val_auc = eval_video_metric(model, val_loader, device, args.top_k_frac, metric="auc")
+        val_auc = eval_video_metric(
+            model, val_loader, device, args.top_k_frac, metric="auc", domain_to_idx=domain_to_idx
+        )
         extra_str = ""
         if extra_val_loader is not None:
-            extra_val = eval_video_metric(model, extra_val_loader, device, args.top_k_frac, metric=extra_val_metric)
+            extra_val = eval_video_metric(
+                model, extra_val_loader, device, args.top_k_frac, metric=extra_val_metric, domain_to_idx=domain_to_idx
+            )
             sel_score = 0.5 * val_auc + 0.5 * extra_val
             extra_str = f" | extra_val_{extra_val_metric}={extra_val:.4f}"
         else:
@@ -418,11 +524,15 @@ def main(argv: list[str] | None = None) -> int:
                         "in_dim": in_dim,
                         "hidden_dim": args.hidden_dim,
                         "dropout": args.dropout,
+                        "use_motion_delta": bool(args.use_motion_delta),
+                        "num_domains": int(num_domains),
+                        "domain_to_idx": dict(domain_to_idx),
                         "model_id": args.model,
                         "fps": args.fps,
                         "debias_beta": args.debias_beta,
                         "debias_beta_by_dataset": debias_by_ds,
                         "top_k_frac": args.top_k_frac,
+                        "top_k_fracs": list(top_k_fracs),
                         "classes": list(UNIFIED_CLASSES),
                     },
                     "best_val_video_auc": val_auc,

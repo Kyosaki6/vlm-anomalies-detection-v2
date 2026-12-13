@@ -151,6 +151,7 @@ def evaluate_c3_soft_vlm(
     device: torch.device | str = "cpu",
     dataset: str = "ucf_crime",
     allowed_sources: list[str] | None = None,
+    domain_id: int | None = None,
 ) -> dict[str, Any]:
     """Run C3 continuous soft VLM verification + 3-way fusion evaluation."""
     t0 = time.time()
@@ -185,7 +186,7 @@ def evaluate_c3_soft_vlm(
         if abs(len(embs) - want) > LENGTH_TOLERANCE:
             raise EvalInputError(f"Cache length mismatch for {vid}: {len(embs)} vs ~{want}")
         s_temp, aligned = score_embeddings_mil(
-            model, embs, device=device, debias_beta=debias_beta, return_aligned=True
+            model, embs, device=device, debias_beta=debias_beta, return_aligned=True, domain_id=domain_id
         )
         s_rag = rag_store.score_contrastive(aligned, k=rag_k, alpha=rag_alpha, allowed_sources=allowed_sources)
         s_c2 = fuse_temp_rag(s_temp, s_rag, w1=w1, w2=w2) if (w1 + w2) > 0 else s_temp
@@ -319,6 +320,8 @@ def main(argv: list[str] | None = None) -> int:
     fps = float(ckpt_cfg.get("fps", 2.0))
     beta_by_ds = ckpt_cfg.get("debias_beta_by_dataset", {})
     beta = float(beta_by_ds.get(args.dataset, ckpt_cfg.get("debias_beta", 0.5)))
+    dom_map = ckpt_cfg.get("domain_to_idx", {})
+    domain_id = int(dom_map.get(args.dataset, 0)) if dom_map else None
     allowed = [s.strip() for s in args.allowed_sources.split(",") if s.strip()] if args.allowed_sources else None
 
     rag_store = MultimodalRAGStore.load(args.rag_dir)
@@ -359,6 +362,7 @@ def main(argv: list[str] | None = None) -> int:
         device=dev,
         dataset=args.dataset,
         allowed_sources=allowed,
+        domain_id=domain_id,
     )
     res["commit"] = _git_commit()
     res["timestamp"] = datetime.now(timezone.utc).isoformat(timespec="seconds")

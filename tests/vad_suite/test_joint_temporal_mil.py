@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import csv
 import numpy as np
+import pytest
 import torch
 
 from scripts.train_temporal_mil import build_dataset_sampler, main as train_main
@@ -90,3 +91,76 @@ def test_joint_train_end_to_end_cpu_with_dual_val_and_init_ckpt(tmp_path):
         "--out", str(out_ft),
     ])
     assert rc2 == 0 and out_ft.is_file()
+
+
+def test_build_class_balanced_sampler_boosts_rare_classes_and_preserves_dataset_share():
+    from scripts.train_temporal_mil import build_class_balanced_sampler
+
+    # ucf_crime: 90 Fighting + 10 Shoplifting; xd_violence: 20 Fighting
+    datasets = ["ucf_crime"] * 100 + ["xd_violence"] * 20
+    mh = []
+    for _ in range(90):
+        v = np.zeros(15, dtype=np.float32)
+        v[7] = 1.0  # Fighting
+        mh.append(v)
+    for _ in range(10):
+        v = np.zeros(15, dtype=np.float32)
+        v[11] = 1.0  # Shoplifting
+        mh.append(v)
+    for _ in range(20):
+        v = np.zeros(15, dtype=np.float32)
+        v[7] = 1.0
+        mh.append(v)
+
+    sampler = build_class_balanced_sampler(datasets, mh, class_power=0.5, seed=42)
+    w = sampler.weights.numpy()
+    # Inside ucf_crime, inverse-sqrt ratio: sqrt(90/10) == 3.0
+    assert w[90] / w[0] == pytest.approx(3.0, rel=1e-4)
+    # Total probability mass per dataset is still 50/50
+    ucf_mass = float(w[:100].sum())
+    xd_mass = float(w[100:].sum())
+    assert ucf_mass == pytest.approx(xd_mass, rel=1e-4)
+
+
+def test_joint_train_cli_with_motion_delta_film_and_class_balance(tmp_path):
+    from scripts.eval_temporal_mil import load_mil_checkpoint, score_embeddings_mil
+
+    cache_dir = tmp_path / "cache"
+    rng = np.random.default_rng(7)
+    ucf_rows, xd_rows = [], []
+    for i in range(4):
+        for vid, cls in ((f"Normal_Videos_{i}", "Normal"), (f"Shoplifting00{i}_x264", "Shoplifting")):
+            save_embeddings(rng.standard_normal((12, 16)).astype(np.float16), "fake/model", vid, 2.0, cache_dir)
+            ucf_rows.append({"video_id": vid, "path": f"datasets/ucf/{cls}/{vid}.mp4", "dataset": "ucf_crime", "split": "train_kb"})
+        for vid, lbl in ((f"xd_{i}_label_A", "Normal"), (f"xd_{i}_label_B6-0-0", "RoadAccidents")):
+            save_embeddings(rng.standard_normal((12, 16)).astype(np.float16), "fake/model", vid, 2.0, cache_dir)
+            xd_rows.append({"video_id": vid, "path": f"datasets/xd/{vid}.mp4", "dataset": "xd_violence", "split": "train_kb", "labels": lbl})
+
+    def _write(path, rows, cols):
+        with open(path, "w", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=cols)
+            w.writeheader()
+            w.writerows(rows)
+
+    ucf_m, xd_m = tmp_path / "ucf.csv", tmp_path / "xd.csv"
+    _write(ucf_m, ucf_rows, ["video_id", "path", "dataset", "split"])
+    _write(xd_m, xd_rows, ["video_id", "path", "dataset", "split", "labels"])
+
+    out_pt = tmp_path / "v3.pt"
+    rc = train_main([
+        "--model", "fake/model", "--fps", "2", "--cache-dir", str(cache_dir),
+        "--train-manifest", f"{ucf_m},{xd_m}",
+        "--val-manifest", str(ucf_m), "--extra-val-manifest", str(xd_m),
+        "--balance-datasets", "--balance-classes", "--class-balance-power", "0.5",
+        "--use-motion-delta", "--domain-film",
+        "--multiscale", "--top-k-fracs", "0.03,0.125",
+        "--epochs", "2", "--batch-size", "4", "--hidden-dim", "32",
+        "--out", str(out_pt),
+    ])
+    assert rc == 0 and out_pt.is_file()
+    model, cfg = load_mil_checkpoint(out_pt, device="cpu")
+    assert cfg["use_motion_delta"] is True
+    assert cfg["num_domains"] == 2
+    assert cfg["domain_to_idx"] == {"ucf_crime": 0, "xd_violence": 1}
+    probs = score_embeddings_mil(model, rng.standard_normal((12, 16)).astype(np.float32), debias_beta=0.0, domain_id=1)
+    assert probs.shape == (12,) and np.isfinite(probs).all()
