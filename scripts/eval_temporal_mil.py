@@ -84,6 +84,8 @@ def load_mil_checkpoint(
         num_layers=int(cfg.get("num_layers", 2)),
         num_heads=int(cfg.get("num_heads", 4)),
         dropout=float(cfg.get("dropout", 0.5)),
+        use_motion_delta=bool(cfg.get("use_motion_delta", False)),
+        num_domains=int(cfg.get("num_domains", 0)),
     ).to(device)
     model.load_state_dict(ckpt["state_dict"])
     model.eval()
@@ -99,6 +101,7 @@ def score_embeddings_mil(
     window_len: int = 256,
     stride: int = 128,
     return_aligned: bool = False,
+    domain_id: int | None = None,
 ) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
     """Run TemporalMILModel over a (T, D) embedding array -> (T,) probabilities in [0, 1].
 
@@ -116,10 +119,14 @@ def score_embeddings_mil(
 
     t_len, dim = arr.shape
     dev = torch.device(device)
+    dom_tensor: torch.Tensor | None = None
+    if getattr(model, "num_domains", 0) > 0:
+        resolved = 0 if domain_id is None or domain_id < 0 or domain_id >= model.num_domains else int(domain_id)
+        dom_tensor = torch.tensor([resolved], dtype=torch.long, device=dev)
 
     if window_len <= 0 or t_len <= window_len:
         x = torch.from_numpy(arr).unsqueeze(0).to(dev)
-        logits, aligned = model(x)
+        logits, aligned = model(x, domain_ids=dom_tensor)
         probs = torch.sigmoid(logits).squeeze(0).cpu().numpy().astype(np.float64)
         if return_aligned:
             return probs, aligned.squeeze(0).cpu().numpy().astype(np.float32)
@@ -139,7 +146,7 @@ def score_embeddings_mil(
     for s in starts:
         e = min(s + window_len, t_len)
         chunk = torch.from_numpy(arr[s:e]).unsqueeze(0).to(dev)
-        logits, aligned = model(chunk)
+        logits, aligned = model(chunk, domain_ids=dom_tensor)
         logit_sum[s:e] += logits.squeeze(0).cpu().numpy().astype(np.float64)
         counts[s:e] += 1.0
         if aligned_sum is not None:
@@ -284,6 +291,7 @@ def evaluate_temporal_mil(
     n_bootstraps: int = 1000,
     seed: int = 42,
     dataset: str = "ucf_crime",
+    domain_id: int | None = None,
 ) -> dict[str, Any]:
     """Run full frame-level micro-AUC + micro-AP + bootstrap CI + operating-point evaluation."""
     t0 = time.time()
@@ -319,6 +327,7 @@ def evaluate_temporal_mil(
         raw_probs = score_embeddings_mil(
             model, embs, device=device, debias_beta=debias_beta,
             window_len=window_len, stride=stride, return_aligned=False,
+            domain_id=domain_id,
         )
         assert isinstance(raw_probs, np.ndarray)
         sm = smooth_scores(
@@ -452,6 +461,8 @@ def main(argv: list[str] | None = None) -> int:
     beta_by_ds = ckpt_cfg.get("debias_beta_by_dataset", {})
     default_beta = float(beta_by_ds.get(args.dataset, ckpt_cfg.get("debias_beta", 0.5)))
     debias_beta = args.debias_beta if args.debias_beta is not None else default_beta
+    dom_map = ckpt_cfg.get("domain_to_idx", {})
+    domain_id = int(dom_map.get(args.dataset, 0)) if dom_map else None
 
     rows = read_eval_manifest(args.manifest)
     annotations = load_xd_annotations(args.annotations) if args.dataset == "xd_violence" else load_annotations(args.annotations)
@@ -477,6 +488,7 @@ def main(argv: list[str] | None = None) -> int:
         n_bootstraps=args.n_bootstraps,
         seed=args.seed,
         dataset=args.dataset,
+        domain_id=domain_id,
     )
     res["checkpoint"] = str(args.checkpoint)
     res["checkpoint_config"] = ckpt_cfg
