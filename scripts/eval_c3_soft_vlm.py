@@ -327,7 +327,10 @@ def main(argv: list[str] | None = None) -> int:
     rag_store = MultimodalRAGStore.load(args.rag_dir)
     graphrag = SurveillanceGraphRAG()
     graphrag.add_past_events(rag_store.records)
-    verifier = Qwen3SoftVerifier(prompt_domain=args.prompt_domain)
+    verifier = Qwen3SoftVerifier(
+        device="cuda:0" if dev.type == "cuda" else str(dev),
+        prompt_domain=args.prompt_domain,
+    )
 
     test_rows = read_eval_manifest(args.test_manifest)
     video_paths: dict[str, str] = {}
