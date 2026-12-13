@@ -1,0 +1,41 @@
+{
+  "protocol": "micro-pooled frame-level AUC & AP, CI bootstrap over videos",
+  "dataset": "ucf_crime",
+  "auc_micro": 0.8867768764492536,
+  "frame_level_auc": 0.8867768764492536,
+  "ci_lo": 0.8418549797994239,
+  "ci_hi": 0.9225905249275872,
+  "ap_micro": 0.3968688003307408,
+  "frame_level_ap": 0.3968688003307408,
+  "ap_ci_lo": 0.2992731859420362,
+  "ap_ci_hi": 0.5053104182201216,
+  "ap_ci_95": [
+    0.2992731859420362,
+    0.5053104182201216
+  ],
+  "n_videos": 290,
+  "n_frames": 1111808,
+  "clips_evaluated": 1853,
+  "clips_newly_scored": 1853,
+  "weights": {
+    "w1_temp": 0.85,
+    "w2_rag": 0.0,
+    "w3_vlm": 0.15
+  },
+  "operating_point": {
+    "threshold": 0.5,
+    "total_windows": 197,
+    "videos_with_windows": 148,
+    "n_false_alarms": 44,
+    "normal_seconds": 21630.17,
+    "fa_per_hour": 7.3231,
+    "total_incidents": 156,
+    "recalled_incidents": 143,
+    "incident_recall": 0.9167,
+    "tp_windows": 130,
+    "window_precision": 0.6599
+  },
+  "elapsed_s": 2644.75,
+  "commit": "unknown",
+  "timestamp": "2026-12-11T06:12:53+00:00"
+}

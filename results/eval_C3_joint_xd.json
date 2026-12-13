@@ -1,0 +1,41 @@
+{
+  "protocol": "micro-pooled frame-level AUC & AP, CI bootstrap over videos",
+  "dataset": "xd_violence",
+  "auc_micro": 0.9302296589953796,
+  "frame_level_auc": 0.9302296589953796,
+  "ci_lo": 0.9164959453600281,
+  "ci_hi": 0.9418782660743394,
+  "ap_micro": 0.7611289011378685,
+  "frame_level_ap": 0.7611289011378685,
+  "ap_ci_lo": 0.7260299707687827,
+  "ap_ci_hi": 0.7937156723625927,
+  "ap_ci_95": [
+    0.7260299707687827,
+    0.7937156723625927
+  ],
+  "n_videos": 799,
+  "n_frames": 2332416,
+  "clips_evaluated": 5484,
+  "clips_newly_scored": 5484,
+  "weights": {
+    "w1_temp": 0.85,
+    "w2_rag": 0.0,
+    "w3_vlm": 0.15
+  },
+  "operating_point": {
+    "threshold": 0.5,
+    "total_windows": 588,
+    "videos_with_windows": 514,
+    "n_false_alarms": 46,
+    "normal_seconds": 52120.25,
+    "fa_per_hour": 3.1773,
+    "total_incidents": 1238,
+    "recalled_incidents": 1223,
+    "incident_recall": 0.9879,
+    "tp_windows": 501,
+    "window_precision": 0.852
+  },
+  "elapsed_s": 12396.37,
+  "commit": "unknown",
+  "timestamp": "2026-12-11T09:39:43+00:00"
+}
