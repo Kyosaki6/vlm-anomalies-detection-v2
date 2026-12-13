@@ -40,6 +40,7 @@ from vad.eval.metrics import (  # noqa: E402
     fast_video_bootstrap_ap_ci,
     fast_video_bootstrap_auc_ci,
 )
+from vad.eval.per_class import compute_per_class_metrics, format_per_class_table  # noqa: E402
 from vad.models.temporal_mil import TemporalMILModel  # noqa: E402
 from vad.temporal.ops import (  # noqa: E402
     candidate_windows,
@@ -354,6 +355,9 @@ def evaluate_temporal_mil(
             "auc": _nan_to_none(fast_frame_level_auc([s], [y])),
         })
     macro_vals = [v["auc"] for v in per_video if v["auc"] is not None]
+    per_class = compute_per_class_metrics(
+        [r["video_id"] for r in rows], frame_scores_pv, labels_pv, dataset=dataset
+    )
     n_anom = sum(1 for y in labels_pv if y.any())
 
     op = compute_operating_point_metrics(
@@ -394,6 +398,7 @@ def evaluate_temporal_mil(
             "seed": seed,
         },
         "elapsed_s": {"score": round(t_score, 2), "total": round(time.time() - t0, 2)},
+        "per_class": per_class,
         "per_video": per_video,
     }
 
@@ -489,6 +494,7 @@ def main(argv: list[str] | None = None) -> int:
         f"FA/hr={op['fa_per_hour']} inc_recall={op['incident_recall']} win_prec={op['window_precision']} "
         f"({res['n_videos']} videos, {res['n_frames']} frames) -> {out_path}"
     )
+    print(format_per_class_table(res["per_class"]))
     return 0
 
 

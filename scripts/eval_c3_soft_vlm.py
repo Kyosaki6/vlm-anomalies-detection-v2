@@ -51,6 +51,7 @@ from vad.eval.metrics import (  # noqa: E402
     fast_video_bootstrap_ap_ci,
     fast_video_bootstrap_auc_ci,
 )
+from vad.eval.per_class import compute_per_class_metrics, format_per_class_table  # noqa: E402
 from vad.graph.graphrag import SurveillanceGraphRAG  # noqa: E402
 from vad.rag.store import MultimodalRAGStore, fuse_temp_rag, l2_normalize  # noqa: E402
 from vad.temporal.ops import candidate_windows, expand_to_frames  # noqa: E402
@@ -241,6 +242,20 @@ def evaluate_c3_soft_vlm(
     def _clean(v: float) -> float | None:
         return None if v is None or math.isnan(v) else float(v)
 
+    per_video = [
+        {
+            "video_id": r["video_id"],
+            "n_frames": int(len(s)),
+            "n_anomalous_frames": int(y.sum()),
+            "auc": _clean(fast_frame_level_auc([s], [y])),
+        }
+        for r, s, y in zip(test_rows, frame_scores_pv, labels_pv)
+    ]
+    macro_vals = [v["auc"] for v in per_video if v["auc"] is not None]
+    per_class = compute_per_class_metrics(
+        [r["video_id"] for r in test_rows], frame_scores_pv, labels_pv, dataset=dataset
+    )
+
     return {
         "protocol": "micro-pooled frame-level AUC & AP, CI bootstrap over videos",
         "dataset": dataset,
@@ -253,6 +268,7 @@ def evaluate_c3_soft_vlm(
         "ap_ci_lo": _clean(ap_lo),
         "ap_ci_hi": _clean(ap_hi),
         "ap_ci_95": [_clean(ap_lo), _clean(ap_hi)],
+        "auc_macro_mean_per_video": _clean(float(np.mean(macro_vals))) if macro_vals else None,
         "n_videos": len(test_rows),
         "n_frames": int(sum(len(s) for s in frame_scores_pv)),
         "clips_evaluated": total_clips_scored,
@@ -260,6 +276,8 @@ def evaluate_c3_soft_vlm(
         "weights": {"w1_temp": w1, "w2_rag": w2, "w3_vlm": w3},
         "operating_point": op,
         "elapsed_s": round(time.time() - t0, 2),
+        "per_class": per_class,
+        "per_video": per_video,
     }
 
 
@@ -351,6 +369,7 @@ def main(argv: list[str] | None = None) -> int:
         f"CI95 [{fmt(res['ci_lo'])}, {fmt(res['ci_hi'])}] "
         f"clips={res['clips_evaluated']} -> {out_path}"
     )
+    print(format_per_class_table(res["per_class"]))
     return 0
 
 
