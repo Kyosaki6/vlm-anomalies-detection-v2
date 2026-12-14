@@ -198,3 +198,98 @@ def test_cross_validate_datastec_head_handles_tiny_classes():
     res_1 = cross_validate_datastec_head(feats_1, labels_1, n_splits=5, epochs=10, seed=42, device="cpu")
     assert res_1["n_evaluated"] == 38
     assert res_1["oof_per_class"]["Fire_Leak_Damage"]["support"] == 1
+
+
+def test_map_datastec_avoids_substring_collisions_and_matches_falling():
+    assert map_datastec_folder_to_event("Abnormal") == ("Unknown", True)
+    assert map_datastec_folder_to_event("Person_falling") == ("Fallen_Person", True)
+    assert map_datastec_folder_to_event("Firefighter_smoke") == ("Fire_Leak_Damage", True)
+    assert map_datastec_folder_to_event("Stealing/person_walking_01.mp4") == ("Stealing", True)
+
+
+def test_cross_validate_datastec_head_staggers_singleton_classes():
+    from scripts.eval_datastec import cross_validate_datastec_head
+
+    rng = np.random.default_rng(7)
+    feats = rng.normal(size=(5, 12)).astype(np.float32)
+    labels = ["Stealing", "Fighting", "Normal", "Fallen_Person", "Unauthorized_Access"]
+    res = cross_validate_datastec_head(feats, labels, n_splits=5, epochs=5, seed=42, device="cpu")
+    assert res["n_evaluated"] == 5
+
+
+def test_evaluate_datastec_prototype_fusion_build_and_cv_flags(tmp_path: Path, monkeypatch):
+    from scripts.eval_datastec import STEC_CLASS_PROMPTS, build_stec_text_prototypes
+
+    # 1. Test build_stec_text_prototypes with mocked SigLIPEmbedder (no model download)
+    dim = 16
+    calls: list[list[str]] = []
+
+    class _FakeSigLIP:
+        def __init__(self, model_id: str, device: str | None = None, dtype: str = "float32"):
+            self.model_id = model_id
+            self.device = device
+            self.dtype = dtype
+
+        def embed_texts(self, texts: list[str]) -> np.ndarray:
+            calls.append(list(texts))
+            vec = np.zeros((len(texts), dim), dtype=np.float32)
+            vec[:, len(calls) % dim] = 1.0
+            return vec
+
+    import vad.embed.siglip as siglip_mod
+    monkeypatch.setattr(siglip_mod, "SigLIPEmbedder", _FakeSigLIP)
+
+    protos = build_stec_text_prototypes("fake/siglip2", device="cpu")
+    assert protos.shape == (len(STEC_CLASS_PROMPTS), dim)
+    assert protos.dtype == np.float32
+    norms = np.linalg.norm(protos, axis=-1)
+    assert np.allclose(norms, 1.0, atol=1e-5)
+
+    # 2. Test evaluate_datastec with synthetic proto_embs + cv_folds=5 and --cv-folds 0
+    model = TemporalMILModel(in_dim=dim, hidden_dim=8, num_layers=1, num_heads=2, dropout=0.0)
+    ckpt = tmp_path / "mil.pt"
+    torch.save(
+        {
+            "state_dict": model.state_dict(),
+            "config": {
+                "in_dim": dim, "hidden_dim": 8, "num_layers": 1, "num_heads": 2, "dropout": 0.0,
+                "model_id": "fake/siglip2", "fps": 2.0, "debias_beta": 0.5,
+            },
+        },
+        ckpt,
+    )
+    cache_dir = tmp_path / "cache"
+    rng = np.random.default_rng(99)
+    rows = []
+    for i in range(4):
+        save_embeddings(rng.normal(loc=2.0, scale=0.2, size=(8, dim)).astype(np.float32), "fake/siglip2", f"f_{i}", 2.0, cache_dir)
+        save_embeddings(rng.normal(loc=-2.0, scale=0.2, size=(8, dim)).astype(np.float32), "fake/siglip2", f"n_{i}", 2.0, cache_dir)
+        rows.append({"video_id": f"f_{i}", "path": "Đánh nhau/v.mp4", "dataset": "data_stec", "split": "Đánh nhau", "n_frames": "", "fps": ""})
+        rows.append({"video_id": f"n_{i}", "path": "Security_guard_standing/v.mp4", "dataset": "data_stec", "split": "Security_guard_standing", "n_frames": "", "fps": ""})
+
+    manifest = tmp_path / "stec_proto.csv"
+    with open(manifest, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=["video_id", "path", "dataset", "split", "n_frames", "fps"])
+        w.writeheader()
+        w.writerows(rows)
+
+    head_ckpt = tmp_path / "head_proto.pt"
+    res = evaluate_datastec(
+        manifest, ckpt, cache_dir=cache_dir, train_head=True, head_out=head_ckpt,
+        proto_embs=protos, cv_folds=5, device="cpu",
+    )
+    assert res["use_text_prototypes"] is True
+    assert "cv_5fold" in res["multiclass_head"]
+    assert res["multiclass_head"]["cv_5fold"]["n_evaluated"] == 8
+    saved = torch.load(head_ckpt, map_location="cpu", weights_only=True)
+    assert saved["feat_dim"] == 3 * dim + 2 * len(STEC_CLASS_PROMPTS)
+
+    # Verify --cv-folds 0 disables CV
+    out_nocv = tmp_path / "d1_nocv.json"
+    rc = main([
+        "--manifest", str(manifest), "--checkpoint", str(ckpt), "--cache-dir", str(cache_dir),
+        "--out", str(out_nocv), "--train-head", "--cv-folds", "0", "--device", "cpu",
+    ])
+    assert rc == 0
+    payload_nocv = json.loads(out_nocv.read_text(encoding="utf-8"))
+    assert not any(k.startswith("cv_") for k in payload_nocv["multiclass_head"])

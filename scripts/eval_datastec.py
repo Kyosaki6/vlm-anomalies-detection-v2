@@ -53,13 +53,13 @@ def map_datastec_folder_to_event(split_or_path: str) -> tuple[str, bool]:
     Returns ("Normal", False) for benign baseline folders, or (EventType, True) for incident folders.
     """
     k = _norm_key(split_or_path)
-    if any(tok in k for tok in ("normal", "benign", "patrol normal", "standing", "walking")):
-        return "Normal", False
     if any(tok in k for tok in ("an trom", "trom cap", "steal", "theft", "shoplift")):
         return "Stealing", True
-    if any(tok in k for tok in ("danh nhau", "gay roi", "fight", "assault", "violence")):
+    if any(tok in k for tok in ("danh nhau", "gay roi", "assault", "violence")) or re.search(
+        r"\bfight(?:ing|s)?\b", k
+    ):
         return "Fighting", True
-    if any(tok in k for tok in ("te nga", "bat tinh", "fallen")) or re.search(r"\b(nga|fall)\b", k):
+    if any(tok in k for tok in ("te nga", "bat tinh")) or re.search(r"\b(nga|fall|falls|falling|fallen)\b", k):
         return "Fallen_Person", True
     if any(tok in k for tok in ("ngu gat", "sleep")) or re.search(r"\bngu\b", k):
         return "Sleeping_On_Duty", True
@@ -84,6 +84,8 @@ def map_datastec_folder_to_event(split_or_path: str) -> tuple[str, bool]:
         return "Unattended_Luggage", True
     if any(tok in k for tok in ("fire", "smoke", "arson", "leak")):
         return "Fire_Leak_Damage", True
+    if "patrol normal" in k or re.search(r"\b(normal|benign|standing|walking)\b", k):
+        return "Normal", False
     if "security guard" in k:
         # Non-sleeping guard activity folders without explicit anomaly cue default to Normal
         if any(tok in k for tok in ("phone", "absent", "leaving")):
@@ -402,11 +404,13 @@ def cross_validate_datastec_head(
 
     rng = np.random.default_rng(seed)
     folds: list[list[int]] = [[] for _ in range(n_splits)]
+    cursor = 0
     for c_idx in range(len(classes)):
         idxs = np.where(y_all == c_idx)[0]
         rng.shuffle(idxs)
         for pos, sample_idx in enumerate(idxs):
-            folds[pos % n_splits].append(int(sample_idx))
+            folds[(cursor + pos) % n_splits].append(int(sample_idx))
+        cursor = (cursor + len(idxs)) % n_splits
 
     dev = torch.device(device)
     oof_preds = np.full(n_samples, -1, dtype=np.int64)
