@@ -1,17 +1,18 @@
 # Xây dựng hệ thống Vision-RAG và đồ thị tri thức ontology cho bài toán dự đoán, phân tích hành vi bất thường trên camera CCTV
 
 Hệ thống **Vision-RAG** kết hợp **đồ thị tri thức / ontology điều phối cảnh báo** (Alert Policy Graph)
-cho bài toán dự đoán và phân tích hành vi bất thường trên camera CCTV: bắt đầu từ mốc **không cần huấn
-luyện** (zero-shot / training-free: SigLIP 2 → prompt tổng quát → lọc thời gian → **Qwen2.5-VL-3B** kiểm
-chứng tầng 2 → Alert Policy Graph → dashboard Streamlit), và mở rộng sang nhánh **Weakly-Supervised
-Temporal MIL v3b** (`motion-delta` + `domain-FiLM` + đa thang `top-k`), **Vision-RAG với FAISS** (`C2`),
-**hợp nhất mềm VLM** (`C3` với `Qwen3SoftVerifier`), huấn luyện liên miền trên **XD-Violence** và chuyển
-giao miền thương mại **Data\_stec** (`D1`, phân loại 6 lớp S-TEC).
+cho bài toán dự đoán và phân tích hành vi bất thường trên camera CCTV: **SigLIP 2** trích xuất đặc trưng
+khung hình → **Weakly-Supervised Temporal MIL v3b** (`motion-delta` + `domain-FiLM` + đa thang `top-k`,
+`C1`) → **Vision-RAG với FAISS** (`C2`, sinh chú thích KB bằng **Qwen3-VL-8B**) → **hợp nhất mềm tầng 2
+với `Qwen3SoftVerifier` (Qwen3-VL-8B-Instruct + 2-hop GraphRAG)** (`C3`) → **Alert Policy Graph** →
+dashboard Streamlit, cùng nhánh huấn luyện liên miền **XD-Violence** và chuyển giao miền thương mại
+**Data\_stec** (`D1`, phân loại 6 lớp S-TEC). Mốc zero-shot ban đầu (`A4c` / `A6`) được giữ làm baseline
+đối chứng.
 
 > **Đọc đúng thuật ngữ:** SigLIP 2 là **dual-encoder**, không phải VLM sinh ngôn ngữ — nó chỉ xuất vector
 > nhúng cho từng khung hình. Phần suy luận/mô tả sự việc và kiểm chứng ngôn ngữ thị giác ở tầng 2 do
-> **Qwen2.5-VL-3B** (mốc `A6`) và **Qwen3-VL / `Qwen3SoftVerifier`** (mốc `C3`) đảm nhiệm, và chỉ chạy
-> trên các cửa sổ ứng viên đã lọc ở tầng 1.
+> **Qwen3-VL-8B-Instruct** (`Qwen3SoftVerifier`, mốc `C3` và sinh caption Vision-RAG KB) đảm nhiệm, và chỉ
+> chạy trên các cửa sổ ứng viên đã lọc ở tầng 1.
 
 ## TL;DR kết quả
 
@@ -24,7 +25,7 @@ lấy mẫu theo **video** (`n_bootstraps=1000`, `seed=42`), và đã kiểm tra
 | Cấu hình | Mô tả ngắn | Micro AUC (%) `[95% CI]` | Micro AP (%) | Macro VidAUC (%) | FA/hour | Incident Recall (%) | Window Precision (%) |
 |---|---|---:|---:|---:|---:|---:|---:|
 | `A4c` | Zero-shot Tier-1 (SigLIP 2 + `calib_normal`, τ = 1.1686) | 73.00 `[64.45, 81.15]` | — | 63.35 | 20.64 | 51.90 | 28.00 |
-| `A6` | Zero-shot Tier-2 (Qwen2.5-VL-3B lọc cứng) | 67.90 `[58.39, 77.49]` | — | — | **0.17** | 39.70 | 49.60 |
+| `A6` | Zero-shot Tier-2 (lọc cứng, baseline cũ) | 67.90 `[58.39, 77.49]` | — | — | **0.17** | 39.70 | 49.60 |
 | `C1_joint_replay` | Temporal MIL liên miền (trước v3b) | 85.68 `[80.91, 89.96]` | 26.53 | 68.81 | 7.32 | 91.67 | 65.99 |
 | `C1_v3b_replay` | Temporal MIL v3b (`motion-delta` + `FiLM` + 80/20 replay) | 87.34 `[81.98, 91.37]` | 31.27 | 68.76 | 7.49 | **93.59** | **68.21** |
 | **`C3_v3b_replay`** | **MIL v3b + `Qwen3SoftVerifier` hợp nhất mềm (`cctv`)** | **89.19** `[84.93, 92.52]` | **39.45** | **73.60** | 7.49 | **93.59** | 67.86 |
@@ -52,17 +53,18 @@ thật kiểm chứng (`results/verify/`, 129 xác nhận), **101 cảnh báo tr
 Video ──> lấy mẫu 1 fps ──> SigLIP 2 (cache .npy)
                               │
         ┌─────────────────────┴────────────────────────────────────────┐
-        │ NHÁNH ZERO-SHOT (A4c → A6)                                   │
-        │  Tầng 1: prompt tổng quát → robust_normalize (calib_normal)  │
-        │          → top-k pooling + EMA/median → candidate windows    │
-        │  Tầng 2: Qwen2.5-VL-3B 4-bit (lọc cứng OR theo chunk)        │
-        ├──────────────────────────────────────────────────────────────┤
-        │ NHÁNH WEAKLY-SUPERVISED & LIÊN MIỀN (C1 → C2 / C3 / D1)      │
+        │ NHÁNH CHÍNH — VISION-RAG + MIL v3b + QWEN3-VL (C1 → C2/C3/D1)│
         │  C1: TemporalMILModel v3b (motion-delta + domain-FiLM +      │
         │      multi-scale top-k, 80/20 replay)                        │
-        │  C2: FAISS RAG retrieval (vad/rag/)                          │
-        │  C3: Qwen3SoftVerifier hợp nhất mềm tầng 2                   │
+        │  C2: Vision-RAG FAISS retrieval (KB caption bởi Qwen3-VL-8B) │
+        │  C3: Qwen3SoftVerifier (Qwen3-VL-8B + 2-hop GraphRAG fusion) │
         │  D1: MIL-attention + SigLIP 2 prototypes (đầu 6 lớp S-TEC)   │
+        ├──────────────────────────────────────────────────────────────┤
+        │ BASELINE ĐỐI CHỨNG ZERO-SHOT (A4c → A6)                      │
+        │  Tầng 1: prompt tổng quát → robust_normalize (calib_normal)  │
+        │          → top-k pooling + EMA/median → candidate windows    │
+        │  Tầng 2: lọc cứng theo chunk (baseline cũ, giữ nguyên kết quả│
+        │          để so sánh trong Chương 4)                          │
         └─────────────────────┬────────────────────────────────────────┘
                               │
         Typer / S-TEC head ──> Alert Policy Graph (YAML → NetworkX)
@@ -140,7 +142,26 @@ này **không tham gia bất kỳ số liệu benchmark nào**.
 
 ## Tái lập
 
-### Nhánh Zero-Shot (`A4c` → `A6`)
+### Nhánh chính: Vision-RAG, Temporal MIL v3b (`C1`–`C3`) & `Data_stec` (`D1`)
+
+```bash
+# Kiểm tra chống rò rỉ dữ liệu trên toàn bộ manifest/split
+python scripts/check_leakage.py --check-all
+
+# Huấn luyện & đánh giá Temporal MIL v3b (C1), Vision-RAG (C2, KB caption bằng Qwen3-VL-8B),
+# hợp nhất mềm Qwen3-VL-8B + 2-hop GraphRAG (C3) và chuyển giao Data_stec (D1)
+python scripts/train_temporal_mil.py --help
+python scripts/eval_temporal_mil.py --help
+python scripts/caption_rag_kb.py --help
+python scripts/eval_c2_rag.py --help
+python scripts/eval_c3_soft_vlm.py --help
+python scripts/eval_datastec.py --help
+
+# Sinh 4 hình báo cáo cho Chương 4c (06..09 trong results/figures/)
+python scripts/make_v3b_figures.py
+```
+
+### Baseline đối chứng Zero-Shot (`A4c` → `A6`, lưu trữ Chương 4)
 
 ```bash
 # 0) Tải embedding cache đã tính sẵn (~101 MB, có kiểm SHA-256)
@@ -153,9 +174,9 @@ python scripts/run_benchmark.py --manifest manifests/ucf_test.csv --ablation A4c
 # 2) Hiệu chỉnh ngưỡng trên calib_normal (KHÔNG dùng tập test)
 python scripts/calibrate_threshold.py --ablation A4c --calib-manifest manifests/ucf_calib_normal.csv
 
-# 3) Tầng 2 trên các cửa sổ ứng viên
+# 3) Tầng 2 baseline lọc cứng (mốc A6 lịch sử) trên các cửa sổ ứng viên
 python scripts/run_verify.py --manifest manifests/ucf_test.csv --windows-dir results/windows \
-    --out-dir results/verify --k 4 --verifier-model Qwen/Qwen2.5-VL-3B-Instruct
+    --out-dir results/verify --k 4
 
 # 4) Dựng RunResult + cảnh báo cho dashboard
 python scripts/build_results.py --manifest manifests/ucf_test.csv \
@@ -166,23 +187,6 @@ python scripts/build_results.py --manifest manifests/ucf_test.csv \
 python scripts/eval_tier2.py --manifest manifests/ucf_test.csv --verify-dir results/verify
 python scripts/eval_vlm_typing.py
 python scripts/make_figures.py
-```
-
-### Nhánh Weakly-Supervised MIL v3b, RAG (`C2`), Soft VLM (`C3`) & `Data_stec` (`D1`)
-
-```bash
-# Kiểm tra chống rò rỉ dữ liệu trên toàn bộ manifest/split
-python scripts/check_leakage.py --check-all
-
-# Huấn luyện & đánh giá Temporal MIL v3b (C1), RAG (C2), Soft VLM (C3), Data_stec (D1)
-python scripts/train_temporal_mil.py --help
-python scripts/eval_temporal_mil.py --help
-python scripts/eval_c2_rag.py --help
-python scripts/eval_c3_soft_vlm.py --help
-python scripts/eval_datastec.py --help
-
-# Sinh 4 hình báo cáo cho Chương 4c (06..09 trong results/figures/)
-python scripts/make_v3b_figures.py
 ```
 
 ## Báo cáo và tài liệu
