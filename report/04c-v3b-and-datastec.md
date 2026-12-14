@@ -57,3 +57,20 @@ Sau khi nâng cấp `scripts/eval_datastec.py` với: (1) chuẩn hóa tên thư
 Zero-shot video AUC trên `Data_stec` tăng từ **76.79%** lên **92.95%** (`+16.16%`), và F1 5-fold OOF của `Stealing` tăng từ **31.58%** lên **83.02%** (`+51.44%`). Lớp `Unauthorized_Access` chỉ có `n = 3` video nên chưa đủ mẫu cho đầu phân loại có giám sát.
 
 ![So sánh F1 theo lớp trên Data_stec D1 trước và sau khi nâng cấp](../results/figures/09_datastec_d1_overhaul.png){width=95%}
+
+---
+
+## 4c.4. Phân tích Hợp nhất VLM Bất đối xứng và Co cụm Prototype cho Lớp ít mẫu
+
+Để xử lý trực tiếp các lớp yếu còn lại mà không vi phạm quy tắc không tinh chỉnh siêu tham số trên tập kiểm thử (zero test-set tuning), chúng tôi bổ sung hai cơ chế: (1) hợp nhất phần dư VLM bất đối xứng có ngưỡng bảo vệ độ tin cậy cao (`vlm_weight_down`, `high_conf_floor` trong `vad/verify/qwen3_soft.py`) và (2) co cụm xác suất về prototype văn bản SigLIP 2 cho các lớp có số mẫu huấn luyện `< 5` trong từng fold (`--low-shot-proto-alpha` trong `scripts/eval_datastec.py`).
+
+| Tập dữ liệu & Cấu hình | Micro AUC (%) `[95% CI]` | Micro AP (%) | Mean Class VidAUC (%) | Lớp mục tiêu (so với C1 / Sym C3) | Nguồn |
+|---|---|---:|---:|---|---|
+| XD-Violence `C3_v3b_asym` (`w_down=0.0`, boost-only) | **93.62** `[92.49, 94.65]` | **75.68** | **81.44** | `RoadAccidents`: `65.78%` → **71.58%** (`0.00%` vs C1; PoolAP `47.25%` → **51.69%**) | `results/eval_C3_v3b_asym_xd.json` |
+| UCF-Crime `C3_v3b_floor75` (`w_down=0.15, floor=0.75`) | 87.87 `[82.66, 91.84]` | 33.80 | 72.15 | `Burglary`: `62.71%` → **78.31%** (`-1.00%` vs C1); `Robbery`: `75.45%` → **88.05%**; `Abuse`: `62.00%` → **68.84%** | `results/eval_C3_v3b_floor75_ucf.json` |
+| UCF-Crime `C3_v3b_asym` (`w_down=0.0`, boost-only) | 87.37 `[82.04, 91.38]` | 31.28 | 70.35 | Xác nhận đóng góp chính của VLM trên UCF đến từ việc triệt giảm báo động giả (`p_cal < s_base`) | `results/eval_C3_v3b_asym_ucf.json` |
+| `Data_stec` `D1_v2_lowshot` (`alpha=0.7, T=0.07`) | 92.95 (video AUC) | — | 63.20 (6-cl OOF F1) | `Stealing` OOF F1: `0.8302` → **0.8333**; `Unauthorized_Access` (`n=3`) giữ `0.00` do độ phân tán cosine SigLIP 2 hẹp ở `T=0.07` | `results/eval_D1_v2_lowshot_datastec.json` |
+
+Kết quả chỉ ra hai phát hiện thực nghiệm quan trọng:
+1. **Trên XD-Violence**, hợp nhất bất đối xứng chỉ tăng cường (`w_down=0.0`) vượt trội toàn diện cấu hình đối xứng (`93.62%` vs `92.97%` micro AUC, `75.68%` vs `75.12%` micro AP, `81.44%` vs `79.50%` mean class VidAUC) và loại bỏ hoàn toàn suy giảm trên `RoadAccidents`, `Fighting` (`87.51%`) và `Shooting` (`80.12%`).
+2. **Trên UCF-Crime**, việc bảo vệ đỉnh tin cậy cao (`high_conf_floor=0.75`) khôi phục thành công cả ba lớp `Burglary`, `Robbery`, `Abuse` về sát `C1` (sai lệch trong khoảng `-0.48%` đến `-2.41%`), nhưng đồng thời bộc lộ đánh đổi cấu trúc với AUC tổng (`89.19%` → `87.87%`) vì cũng bảo vệ một phần báo động giả có điểm Tier-1 cao. Do đó, cải thiện đồng thời cả AUC tổng lẫn nhóm lớp kín đáo/ban đêm trên UCF cần chạy lại suy luận VLM với biến thể prompt `--prompt-domain cctv_subtle` đã cài đặt sẵn khi nút GPU GB10 rảnh (hiện ghi nhận trạng thái `no-go` trong `notes/gb10-gate.md` do tiến trình `VLLM::EngineCore` thường trú).
