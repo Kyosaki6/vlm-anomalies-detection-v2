@@ -56,6 +56,7 @@ from vad.graph.graphrag import SurveillanceGraphRAG  # noqa: E402
 from vad.rag.store import MultimodalRAGStore, fuse_temp_rag, l2_normalize  # noqa: E402
 from vad.temporal.ops import candidate_windows, expand_to_frames  # noqa: E402
 from vad.verify.qwen3_soft import (  # noqa: E402
+    PROMPT_DOMAINS,
     Qwen3SoftVerifier,
     SoftClipVerdict,
     fuse_three_way,
@@ -154,6 +155,7 @@ def evaluate_c3_soft_vlm(
     dataset: str = "ucf_crime",
     allowed_sources: list[str] | None = None,
     domain_id: int | None = None,
+    max_peaks: int = 1,
 ) -> dict[str, Any]:
     """Run C3 continuous soft VLM verification + 3-way fusion evaluation."""
     t0 = time.time()
@@ -198,7 +200,9 @@ def evaluate_c3_soft_vlm(
         verdicts: list[SoftClipVerdict] = []
 
         for w in wins:
-            plans = plan_peak_centered_clips(w, s_c2, sample_fps=sample_fps, video_duration_s=dur_s)
+            plans = plan_peak_centered_clips(
+                w, s_c2, sample_fps=sample_fps, video_duration_s=dur_s, max_peaks=max_peaks
+            )
             for plan in plans:
                 total_clips_scored += 1
                 key = f"{vid}:{plan.start_s:.3f}:{plan.end_s:.3f}"
@@ -301,7 +305,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--annotations", default=str(DEFAULT_ANNOTATIONS))
     p.add_argument("--dataset", default="ucf_crime", choices=["ucf_crime", "xd_violence"])
     p.add_argument("--allowed-sources", default=None, help="Comma-separated RAG source filter")
-    p.add_argument("--prompt-domain", default="cctv", choices=["cctv", "general"])
+    p.add_argument("--prompt-domain", default="cctv", choices=list(PROMPT_DOMAINS))
+    p.add_argument("--max-peaks", type=int, default=1, help="Max peak-centered clips per short candidate window")
     p.add_argument("--cache-dir", default=str(DEFAULT_CACHE_DIR))
     p.add_argument("--verdict-cache", default="results/c3_soft_verdicts.jsonl")
     p.add_argument("--out", default=str(DEFAULT_OUT))
@@ -379,6 +384,7 @@ def main(argv: list[str] | None = None) -> int:
         dataset=args.dataset,
         allowed_sources=allowed,
         domain_id=domain_id,
+        max_peaks=args.max_peaks,
     )
     res["commit"] = _git_commit()
     res["timestamp"] = datetime.now(timezone.utc).isoformat(timespec="seconds")

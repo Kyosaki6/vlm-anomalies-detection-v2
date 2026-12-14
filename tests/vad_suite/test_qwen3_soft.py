@@ -128,6 +128,26 @@ def test_plan_peak_centered_clips_short_and_long_windows():
     assert all(8 <= len(p.timestamps_s) <= 16 for p in long_plans)
 
 
+def test_plan_peak_centered_clips_multi_peak():
+    # 30s video at 2 fps -> 60 samples, two distinct peaks inside an 18s window
+    scores = np.full(60, 0.1, dtype=np.float64)
+    scores[8] = 0.92   # peak 1 at 4.25s
+    scores[32] = 0.88  # peak 2 at 16.25s
+    win = Window(video_id="V1", start_s=1.0, end_s=19.0, score=0.92)
+
+    single = plan_peak_centered_clips(win, scores, sample_fps=2.0, video_duration_s=30.0, clip_s=6.0, max_peaks=1)
+    assert len(single) == 1
+
+    multi = plan_peak_centered_clips(win, scores, sample_fps=2.0, video_duration_s=30.0, clip_s=6.0, max_peaks=2)
+    assert len(multi) == 2
+    assert multi[0].peak_s < multi[1].peak_s
+    assert abs(multi[0].peak_s - 4.25) < 0.6
+    assert abs(multi[1].peak_s - 16.25) < 0.6
+
+    with pytest.raises(ValueError, match="max_peaks"):
+        plan_peak_centered_clips(win, scores, sample_fps=2.0, video_duration_s=30.0, max_peaks=0)
+
+
 def test_yes_no_probability_monotonic_and_stable():
     assert abs(yes_no_probability(0.0, 0.0) - 0.5) < 1e-9
     assert yes_no_probability(5.0, 0.0) > 0.99

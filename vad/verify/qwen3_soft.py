@@ -27,7 +27,7 @@ from vad.graph.graphrag import GraphRAGContextPacket
 from vad.types import EventType, Window
 
 DEFAULT_QWEN3_MODEL_ID = "Qwen/Qwen3-VL-8B-Instruct"
-PROMPT_DOMAINS = ("cctv", "general")
+PROMPT_DOMAINS = ("cctv", "cctv_subtle", "general")
 
 # Injectable runners for CPU unit tests (real model is lazy-loaded only when runners are None)
 LogitRunner = Callable[[str, str, Sequence[Any]], tuple[float, float]]
@@ -101,10 +101,13 @@ def plan_peak_centered_clips(
     clip_fps: float = 1.5,
     min_frames: int = 8,
     max_frames: int = 16,
+    max_peaks: int = 1,
 ) -> list[ClipPlan]:
     """Plan dense 8-12s peak-centered clips (or sliding 12s sub-windows if window > 20s)."""
     if sample_fps <= 0 or video_duration_s <= 0:
         raise ValueError("sample_fps and video_duration_s must be > 0")
+    if max_peaks < 1:
+        raise ValueError(f"max_peaks must be >= 1, got {max_peaks}")
     scores = np.asarray(snippet_scores, dtype=np.float64)
     if scores.ndim != 1 or scores.size == 0:
         raise ValueError("snippet_scores must be non-empty 1-D array")
@@ -115,6 +118,24 @@ def plan_peak_centered_clips(
         rel = int(np.argmax(scores[i0:i1]))
         return min(video_duration_s, (i0 + rel + 0.5) / sample_fps)
 
+    def _multi_peaks_in(s_s: float, e_s: float, k: int) -> list[float]:
+        i0 = max(0, int(math.floor(s_s * sample_fps)))
+        i1 = min(scores.size, max(i0 + 1, int(math.ceil(e_s * sample_fps))))
+        work = scores[i0:i1].copy()
+        sep = max(1, int(round((clip_s / 2.0) * sample_fps)))
+        peaks: list[float] = []
+        for _ in range(k):
+            if not np.isfinite(work).any():
+                break
+            rel = int(np.nanargmax(work))
+            if not math.isfinite(float(work[rel])):
+                break
+            peaks.append(min(video_duration_s, (i0 + rel + 0.5) / sample_fps))
+            lo = max(0, rel - sep)
+            hi = min(work.size, rel + sep + 1)
+            work[lo:hi] = -np.inf
+        return sorted(peaks)
+
     w_start = max(0.0, float(window.start_s))
     w_end = min(float(video_duration_s), float(window.end_s))
     if w_end <= w_start:
@@ -122,20 +143,26 @@ def plan_peak_centered_clips(
 
     plans: list[ClipPlan] = []
     if (w_end - w_start) <= long_window_s:
-        peak_s = _peak_in(w_start, w_end)
+        peak_times = [_peak_in(w_start, w_end)] if max_peaks == 1 else _multi_peaks_in(w_start, w_end, max_peaks)
         half = clip_s / 2.0
-        c_start = max(0.0, peak_s - half)
-        c_end = min(video_duration_s, c_start + clip_s)
-        c_start = max(0.0, c_end - clip_s)
-        plans.append(
-            ClipPlan(
-                video_id=window.video_id,
-                start_s=round(c_start, 3),
-                end_s=round(c_end, 3),
-                peak_s=round(peak_s, 3),
-                timestamps_s=sample_clip_timestamps(c_start, c_end, clip_fps, min_frames, max_frames),
+        seen_spans: set[tuple[float, float]] = set()
+        for peak_s in peak_times:
+            c_start = max(0.0, peak_s - half)
+            c_end = min(video_duration_s, c_start + clip_s)
+            c_start = max(0.0, c_end - clip_s)
+            span = (round(c_start, 3), round(c_end, 3))
+            if span in seen_spans:
+                continue
+            seen_spans.add(span)
+            plans.append(
+                ClipPlan(
+                    video_id=window.video_id,
+                    start_s=span[0],
+                    end_s=span[1],
+                    peak_s=round(peak_s, 3),
+                    timestamps_s=sample_clip_timestamps(c_start, c_end, clip_fps, min_frames, max_frames),
+                )
             )
-        )
         return plans
 
     # Long window (> 20s): slide sub_clip_s sub-windows across [w_start, w_end]
@@ -382,6 +409,14 @@ class Qwen3SoftVerifier:
         "Check the CONFUSED_WITH false-alarm differentiators before deciding. "
         "Answer with a single word: Yes if a real security/safety anomaly is occurring, or No if normal."
     )
+    SYSTEM_SOFT_SUBTLE = (
+        "You are a precision CCTV surveillance anomaly verifier specializing in subtle and low-light incidents. "
+        "Carefully inspect the sequence of frames and the GraphRAG historical context, paying close attention to "
+        "subtle retail merchandise concealment into bags or clothing, low-light forced entry or door/lock tampering, "
+        "coercive counter confrontation, and sudden vehicle collisions, swerves, or pedestrian impacts. "
+        "Check the CONFUSED_WITH false-alarm differentiators before deciding. "
+        "Answer with a single word: Yes if a real security/safety anomaly is occurring, or No if normal."
+    )
     SYSTEM_SOFT_GENERAL = (
         "You are a precision video violence and anomaly verifier. "
         "Carefully inspect the sequence of video frames and the GraphRAG historical context. "
@@ -485,6 +520,13 @@ class Qwen3SoftVerifier:
         if self.prompt_domain == "general":
             sys_prompt = self.SYSTEM_SOFT_GENERAL
             user = f"{ctx}\n\nQuestion: Is a real violent or anomalous incident occurring in these video frames? Reply Yes or No."
+        elif self.prompt_domain == "cctv_subtle":
+            sys_prompt = self.SYSTEM_SOFT_SUBTLE
+            user = (
+                f"{ctx}\n\nQuestion: Is a real security or safety anomaly occurring in these CCTV frames "
+                "(including subtle item concealment, low-light forced entry, or sudden vehicle collision/impact)? "
+                "Reply Yes or No."
+            )
         else:
             sys_prompt = self.SYSTEM_SOFT
             user = f"{ctx}\n\nQuestion: Is a real security or safety anomaly occurring in these CCTV frames? Reply Yes or No."

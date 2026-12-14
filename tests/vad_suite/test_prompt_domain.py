@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import pytest
 
-from vad.verify.qwen3_soft import Qwen3SoftVerifier
+from vad.verify.qwen3_soft import PROMPT_DOMAINS, Qwen3SoftVerifier
 
 
 def test_qwen3_soft_verifier_prompt_domain_cctv_vs_general():
@@ -24,6 +24,26 @@ def test_qwen3_soft_verifier_prompt_domain_cctv_vs_general():
 
     with pytest.raises(ValueError):
         Qwen3SoftVerifier(logit_runner=fake_logit_runner, prompt_domain="invalid")
+
+
+def test_qwen3_soft_verifier_prompt_domain_cctv_subtle():
+    assert "cctv_subtle" in PROMPT_DOMAINS
+    seen = {}
+
+    def make_runner(key):
+        def _runner(sys_prompt, user_prompt, frames):
+            seen[key] = (sys_prompt, user_prompt)
+            return 1.5, 0.5
+        return _runner
+
+    Qwen3SoftVerifier(logit_runner=make_runner("cctv"), prompt_domain="cctv").score_clip(frames=["f1"])
+    Qwen3SoftVerifier(logit_runner=make_runner("cctv_subtle"), prompt_domain="cctv_subtle").score_clip(frames=["f1"])
+
+    subtle_text = (seen["cctv_subtle"][0] + "\n" + seen["cctv_subtle"][1]).lower()
+    assert seen["cctv_subtle"] != seen["cctv"]
+    assert "conceal" in subtle_text
+    assert "low-light" in subtle_text or "forced entry" in subtle_text
+    assert "vehicle" in subtle_text or "collision" in subtle_text
 
 
 def test_caption_rag_kb_auto_domain_switches_between_xd_and_ucf():
