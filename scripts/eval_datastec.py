@@ -501,6 +501,7 @@ def evaluate_datastec(
     use_text_prototypes: bool = False,
     proto_embs: np.ndarray | None = None,
     cv_folds: int = 5,
+    exclude_unknown: bool = False,
     device: str | None = None,
     seed: int = 42,
 ) -> dict[str, Any]:
@@ -575,14 +576,22 @@ def evaluate_datastec(
     head_res = None
     if train_head:
         feat_mat = np.stack(pooled_feats, axis=0)
-        head_res = train_datastec_multiclass_head(
-            feat_mat, mapped_labels, seed=seed, device=dev, save_path=head_out
-        )
-        if cv_folds >= 2:
-            cv_res = cross_validate_datastec_head(
-                feat_mat, mapped_labels, n_splits=cv_folds, seed=seed, device=dev
+        head_labels = mapped_labels
+        if exclude_unknown:
+            keep_idx = [i for i, lbl in enumerate(mapped_labels) if lbl != "Unknown"]
+            feat_mat = feat_mat[keep_idx]
+            head_labels = [mapped_labels[i] for i in keep_idx]
+        if len(head_labels) == 0:
+            head_res = {"trained": False, "reason": "No labelled samples remaining after excluding Unknown"}
+        else:
+            head_res = train_datastec_multiclass_head(
+                feat_mat, head_labels, seed=seed, device=dev, save_path=head_out
             )
-            head_res[f"cv_{cv_folds}fold"] = cv_res
+            if cv_folds >= 2:
+                cv_res = cross_validate_datastec_head(
+                    feat_mat, head_labels, n_splits=cv_folds, seed=seed, device=dev
+                )
+                head_res[f"cv_{cv_folds}fold"] = cv_res
 
     return {
         "dataset": "Data_stec",
@@ -595,6 +604,7 @@ def evaluate_datastec(
         "zero_shot_video_auc": vid_auc,
         "threshold": threshold,
         "use_text_prototypes": bool(active_protos is not None),
+        "exclude_unknown": bool(exclude_unknown),
         "flagged_above_threshold": flagged_count,
         "category_counts": dict(Counter(mapped_labels)),
         "unknown_folder_breakdown": dict(unknown_folders.most_common(50)),
@@ -618,6 +628,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--train-head", action="store_true")
     p.add_argument("--use-text-prototypes", action="store_true")
     p.add_argument("--cv-folds", type=int, default=5, help="Stratified k-fold CV (0 disables CV)")
+    p.add_argument(
+        "--exclude-unknown",
+        action="store_true",
+        help="Exclude unlabelled Unknown videos when training/cross-validating the multi-class head",
+    )
     p.add_argument("--head-out", default="checkpoints/datastec_multiclass_head.pt")
     p.add_argument("--device", default=None)
     p.add_argument("--seed", type=int, default=42)
@@ -635,6 +650,7 @@ def main(argv: list[str] | None = None) -> int:
         head_out=Path(args.head_out) if args.train_head else None,
         use_text_prototypes=args.use_text_prototypes,
         cv_folds=args.cv_folds,
+        exclude_unknown=args.exclude_unknown,
         device=args.device,
         seed=args.seed,
     )

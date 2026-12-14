@@ -293,3 +293,48 @@ def test_evaluate_datastec_prototype_fusion_build_and_cv_flags(tmp_path: Path, m
     assert rc == 0
     payload_nocv = json.loads(out_nocv.read_text(encoding="utf-8"))
     assert not any(k.startswith("cv_") for k in payload_nocv["multiclass_head"])
+
+
+def test_evaluate_datastec_exclude_unknown_filters_multiclass_head(tmp_path: Path):
+    dim = 16
+    model = TemporalMILModel(in_dim=dim, hidden_dim=8, num_layers=1, num_heads=2, dropout=0.0)
+    ckpt = tmp_path / "mil.pt"
+    torch.save(
+        {
+            "state_dict": model.state_dict(),
+            "config": {
+                "in_dim": dim, "hidden_dim": 8, "num_layers": 1, "num_heads": 2, "dropout": 0.0,
+                "model_id": "fake/siglip2", "fps": 2.0, "debias_beta": 0.5,
+            },
+        },
+        ckpt,
+    )
+    cache_dir = tmp_path / "cache"
+    rng = np.random.default_rng(11)
+    rows = []
+    for i in range(4):
+        save_embeddings(rng.normal(loc=2.0, scale=0.2, size=(8, dim)).astype(np.float32), "fake/siglip2", f"s_{i}", 2.0, cache_dir)
+        save_embeddings(rng.normal(loc=-2.0, scale=0.2, size=(8, dim)).astype(np.float32), "fake/siglip2", f"n_{i}", 2.0, cache_dir)
+        save_embeddings(rng.normal(loc=2.0, scale=0.2, size=(8, dim)).astype(np.float32), "fake/siglip2", f"u_{i}", 2.0, cache_dir)
+        rows.append({"video_id": f"s_{i}", "path": "Ăn trộm/v.mp4", "dataset": "data_stec", "split": "Ăn trộm", "n_frames": "", "fps": ""})
+        rows.append({"video_id": f"n_{i}", "path": "Security_guard_standing/v.mp4", "dataset": "data_stec", "split": "Security_guard_standing", "n_frames": "", "fps": ""})
+        rows.append({"video_id": f"u_{i}", "path": "SmartHome Bench LLM/v.mp4", "dataset": "data_stec", "split": "SmartHome Bench LLM", "n_frames": "", "fps": ""})
+
+    manifest = tmp_path / "stec_ex.csv"
+    with open(manifest, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=["video_id", "path", "dataset", "split", "n_frames", "fps"])
+        w.writeheader()
+        w.writerows(rows)
+
+    out_json = tmp_path / "d1_ex.json"
+    rc = main([
+        "--manifest", str(manifest), "--checkpoint", str(ckpt), "--cache-dir", str(cache_dir),
+        "--out", str(out_json), "--train-head", "--exclude-unknown", "--cv-folds", "4", "--device", "cpu",
+    ])
+    assert rc == 0
+    payload = json.loads(out_json.read_text(encoding="utf-8"))
+    assert payload["exclude_unknown"] is True
+    assert payload["unknown_folder_breakdown"] == {"SmartHome Bench LLM": 4}
+    assert "Unknown" not in payload["multiclass_head"]["classes"]
+    assert payload["multiclass_head"]["cv_4fold"]["n_evaluated"] == 8
+    assert set(payload["multiclass_head"]["cv_4fold"]["oof_per_class"].keys()) == {"Stealing", "Normal"}

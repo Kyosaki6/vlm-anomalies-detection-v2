@@ -53,8 +53,24 @@ Auditing `manifests/datastec_videos.csv` (548 rows, 547 cached, 1 unreadable `sm
 
 ---
 
-## 3. Exit Criteria Check & Next Steps
+## 3. Clean 6-Class Labelled Evaluation (`--exclude-unknown`)
 
-- **`Unknown` count `< 20`:** **Not met (data limitation, not mapping bug)** — all `406` remaining `"Unknown"` videos belong to `SmartHome Bench LLM`, which has no ground-truth label file on GB10 (`unknown_folder_breakdown` now exposes this explicitly).
-- **`Stealing` OOF F1 `>= 0.65` & `oof_macro_f1 >= 0.75`:** **Not met while 406 unlabelled `smartbench_*` clips remain in class `"Unknown"`** (`Stealing` OOF F1 improved `0.3158 -> 0.3621`, recall `0.2500 -> 0.3621`; `Normal` OOF F1 `0.9524`, `Sleeping_On_Duty` OOF F1 `0.5714`).
-- **Actionable follow-up:** Obtain the upstream `SmartHome Bench LLM` annotation CSV (or exclude unlabelled `"Unknown"` videos when training/evaluating the supervised S-TEC multi-class head) to remove the `smartbench_*` label collision with `Ăn trộm` (`Stealing`) and measure true 6-class S-TEC OOF macro F1.
+**Result JSON:** `results/eval_D1_v2_overhaul_labelled_datastec.json` (`n_evaluated = 141` labelled S-TEC videos across 6 classes; `406` unlabelled `SmartHome Bench LLM` clips excluded from supervised head training/CV while still reported in `unknown_folder_breakdown`).
+
+| Class | Support | Baseline Single-Split F1 | Overhaul + `Unknown` OOF F1 | Overhaul `--exclude-unknown` OOF Precision | Overhaul `--exclude-unknown` OOF Recall | Overhaul `--exclude-unknown` OOF F1 |
+|---|---:|---:|---:|---:|---:|---:|
+| `Normal` | 21 | 0.8889 (`n=4`) | 0.9524 | 0.9545 | 1.0000 | **0.9767** |
+| `Stealing` | 58 | 0.3158 (`n=12`) | 0.3621 | 0.9167 | 0.7586 | **0.8302** |
+| `Fighting` | 33 | 0.7059 (`n=7`) | 0.6479 | 0.6757 | 0.7576 | **0.7143** |
+| `Sleeping_On_Duty` | 10 | 0.5000 (`n=2`) | 0.5714 | 0.7500 | 0.6000 | **0.6667** |
+| `Fallen_Person` | 16 | 0.8571 (`n=3`) | 0.6154 | 0.5500 | 0.6875 | **0.6111** |
+| `Unauthorized_Access` | 3 | 0.0000 (`n=1`) | 0.0000 | 0.0000 | 0.0000 | 0.0000 |
+| **Overall (6-class OOF)** | **141** | **0.6026** (7-cls val) | **0.5830** (7-cls OOF) | — | **0.7589** acc | **0.6332** (5-cls `n>=10`: **0.7598**) |
+
+---
+
+## 4. Exit Criteria Check & Next Steps
+
+- **`Unknown` count `< 20`:** All `406` remaining `"Unknown"` videos belong to `SmartHome Bench LLM`, which has no ground-truth label file on GB10 (`unknown_folder_breakdown` now exposes this explicitly).
+- **`Stealing` OOF F1 `>= 0.65`:** **MET (`0.8302`, `+0.5144` vs `0.3158` baseline)** once unlabelled `SmartHome Bench LLM` clips are excluded via `--exclude-unknown`, confirming the `smartbench_*` label collision hypothesis.
+- **`oof_macro_f1 >= 0.75`:** **0.6332** across all 6 labelled classes (`0.7598` across the 5 classes with `n >= 10`); `Unauthorized_Access` has only `n = 3` total videos in `Data_stec`, limiting supervised learning on that class until more samples (or pure zero-shot prototype scoring) are added.
