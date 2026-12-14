@@ -92,13 +92,59 @@ def map_datastec_folder_to_event(split_or_path: str) -> tuple[str, bool]:
     return "Unknown", True
 
 
-class DataStecMultiClassHead(nn.Module):
-    """Lightweight 2-layer MLP head over mean+max pooled SigLIP 2 embeddings."""
+STEC_CLASS_PROMPTS: dict[str, list[str]] = {
+    "Normal": [
+        "CCTV security camera footage of normal everyday activity with people walking calmly",
+        "surveillance video of a security guard standing on duty in a quiet corridor or lobby",
+        "routine peaceful indoor or outdoor scene captured by a fixed security camera",
+    ],
+    "Stealing": [
+        "CCTV footage of a person stealing an item, shoplifting, or taking property without permission",
+        "surveillance video of a thief sneaking around and grabbing a package, bag, or object",
+        "security camera capturing burglary or theft inside a home, store, or entrance",
+    ],
+    "Fighting": [
+        "CCTV footage of two or more people fighting, punching, kicking, or physically assaulting each other",
+        "surveillance video of a violent altercation or physical brawl between people",
+        "security camera showing aggressive pushing, grappling, and street fighting",
+    ],
+    "Fallen_Person": [
+        "CCTV footage of a person slipping, tripping, and falling down onto the floor",
+        "surveillance video of an unconscious or injured person lying motionless on the ground",
+        "security camera showing someone collapsing suddenly on the floor or sidewalk",
+    ],
+    "Sleeping_On_Duty": [
+        "CCTV footage of a security guard sleeping or dozing off at a desk or chair while on duty",
+        "surveillance video of a worker nodding off with head down or distracted on a phone while seated",
+        "security camera showing a guard resting eyes closed instead of monitoring the post",
+    ],
+    "Unauthorized_Access": [
+        "CCTV footage of a person climbing over a wall, fence, or barrier to enter a restricted area",
+        "surveillance video of an intruder jumping a gate or trespassing into a hazardous or secured zone",
+        "security camera capturing unauthorized entry into a closed or access-controlled facility",
+    ],
+    "Crowd_Surge": [
+        "CCTV footage of a dense crowd surging, rushing, or gathering chaotically in a public area",
+        "surveillance video of many people running or pushing together in a crowded space",
+    ],
+    "Unattended_Luggage": [
+        "CCTV footage of an unattended suitcase, backpack, or suspicious bag left alone in a public area",
+        "surveillance video of an abandoned piece of luggage sitting near an entrance or hallway",
+    ],
+    "Fire_Leak_Damage": [
+        "CCTV footage of fire flames, heavy smoke, or arson burning inside or outside a building",
+        "surveillance video of a smoke cloud, water leak, or visible property damage hazard",
+    ],
+}
 
-    def __init__(self, in_dim: int, num_classes: int, hidden_dim: int = 256, dropout: float = 0.3):
+
+class DataStecMultiClassHead(nn.Module):
+    """Lightweight 2-layer MLP head over pooled SigLIP 2 video descriptors (+ optional prototype features)."""
+
+    def __init__(self, feat_dim: int, num_classes: int, hidden_dim: int = 256, dropout: float = 0.3):
         super().__init__()
         self.net = nn.Sequential(
-            nn.Linear(in_dim * 2, hidden_dim),
+            nn.Linear(feat_dim, hidden_dim),
             nn.LayerNorm(hidden_dim),
             nn.GELU(),
             nn.Dropout(dropout),
@@ -109,6 +155,21 @@ class DataStecMultiClassHead(nn.Module):
         return self.net(x)
 
 
+def _mil_attention_weights(mil_probs: np.ndarray, temperature: float = 0.25) -> np.ndarray:
+    """Numerically stable softmax attention weights over per-frame MIL anomaly probabilities."""
+    if temperature <= 0:
+        raise ValueError(f"temperature must be > 0, got {temperature}")
+    p = np.asarray(mil_probs, dtype=np.float32).reshape(-1)
+    if p.size == 0:
+        raise ValueError("mil_probs must be non-empty")
+    if not np.isfinite(p).all():
+        raise ValueError("mil_probs contains NaN or Inf")
+    shifted = (p - float(p.max())) / float(temperature)
+    exp_w = np.exp(shifted)
+    w = exp_w / float(exp_w.sum())
+    return w.astype(np.float32)
+
+
 def pool_video_embedding(embs: np.ndarray) -> np.ndarray:
     """Mean + max pooling over (T, D) -> (2*D,) float32 video descriptor."""
     arr = np.asarray(embs, dtype=np.float32)
@@ -117,6 +178,72 @@ def pool_video_embedding(embs: np.ndarray) -> np.ndarray:
     mean_v = arr.mean(axis=0)
     max_v = arr.max(axis=0)
     return np.concatenate([mean_v, max_v], axis=0).astype(np.float32)
+
+
+def attention_pool_video_embedding(
+    embs: np.ndarray,
+    mil_probs: np.ndarray,
+    temperature: float = 0.25,
+) -> np.ndarray:
+    """Mean + max + MIL-attention-weighted pooling over (T, D) -> (3*D,) float32 descriptor."""
+    arr = np.asarray(embs, dtype=np.float32)
+    if arr.ndim != 2 or arr.shape[0] == 0:
+        raise ValueError(f"Expected non-empty 2-D embeddings, got {arr.shape}")
+    if not np.isfinite(arr).all():
+        raise ValueError("embeddings contain NaN or Inf")
+    w = _mil_attention_weights(mil_probs, temperature=temperature)
+    if w.shape[0] != arr.shape[0]:
+        raise ValueError(f"mil_probs length {w.shape[0]} != embeddings length {arr.shape[0]}")
+    mean_v = arr.mean(axis=0)
+    max_v = arr.max(axis=0)
+    attn_v = (w[:, None] * arr).sum(axis=0)
+    return np.concatenate([mean_v, max_v, attn_v], axis=0).astype(np.float32)
+
+
+def compute_prototype_features(
+    embs: np.ndarray,
+    mil_probs: np.ndarray,
+    proto_embs: np.ndarray,
+    temperature: float = 0.25,
+) -> np.ndarray:
+    """Compute (2*C,) float32 [max_frame_cos_sim, mil_weighted_cos_sim] against class text prototypes."""
+    arr = np.asarray(embs, dtype=np.float32)
+    protos = np.asarray(proto_embs, dtype=np.float32)
+    if arr.ndim != 2 or arr.shape[0] == 0:
+        raise ValueError(f"Expected non-empty 2-D embeddings, got {arr.shape}")
+    if protos.ndim != 2 or protos.shape[0] == 0:
+        raise ValueError(f"Expected non-empty 2-D proto_embs, got {protos.shape}")
+    if arr.shape[1] != protos.shape[1]:
+        raise ValueError(f"Embedding dim {arr.shape[1]} != proto_embs dim {protos.shape[1]}")
+    w = _mil_attention_weights(mil_probs, temperature=temperature)
+    if w.shape[0] != arr.shape[0]:
+        raise ValueError(f"mil_probs length {w.shape[0]} != embeddings length {arr.shape[0]}")
+
+    arr_norm = arr / np.maximum(np.linalg.norm(arr, axis=-1, keepdims=True), 1e-8)
+    proto_norm = protos / np.maximum(np.linalg.norm(protos, axis=-1, keepdims=True), 1e-8)
+    sim = arr_norm @ proto_norm.T  # (T, C)
+    max_sim = sim.max(axis=0)
+    attn_sim = (w[:, None] * sim).sum(axis=0)
+    return np.concatenate([max_sim, attn_sim], axis=0).astype(np.float32)
+
+
+def build_stec_text_prototypes(
+    model_id: str,
+    device: torch.device | str = "cpu",
+    prompts_by_class: dict[str, list[str]] | None = None,
+) -> np.ndarray:
+    """Encode STEC_CLASS_PROMPTS once via SigLIPEmbedder -> (C, D) L2-normalized class prototypes."""
+    from vad.embed.siglip import SigLIPEmbedder
+
+    prompt_map = prompts_by_class or STEC_CLASS_PROMPTS
+    embedder = SigLIPEmbedder(model_id=model_id, device=str(device), dtype="float32")
+    proto_rows: list[np.ndarray] = []
+    for cls_name in sorted(prompt_map.keys()):
+        vecs = embedder.embed_texts(prompt_map[cls_name])  # (K, D)
+        mean_vec = vecs.mean(axis=0).astype(np.float32)
+        norm = float(np.linalg.norm(mean_vec))
+        proto_rows.append(mean_vec / max(norm, 1e-8))
+    return np.stack(proto_rows, axis=0).astype(np.float32)
 
 
 def train_datastec_multiclass_head(
@@ -157,8 +284,8 @@ def train_datastec_multiclass_head(
     x_va = torch.from_numpy(features[val_idx]).to(dev)
     y_va = torch.from_numpy(y_all[val_idx]).to(dev)
 
-    in_dim = features.shape[1] // 2
-    head = DataStecMultiClassHead(in_dim=in_dim, num_classes=len(classes)).to(dev)
+    feat_dim = int(features.shape[1])
+    head = DataStecMultiClassHead(feat_dim=feat_dim, num_classes=len(classes)).to(dev)
     opt = torch.optim.AdamW(head.parameters(), lr=lr, weight_decay=1e-2)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs))
 
@@ -222,7 +349,7 @@ def train_datastec_multiclass_head(
 
     if save_path is not None and best_state is not None:
         save_path.parent.mkdir(parents=True, exist_ok=True)
-        torch.save({"state_dict": best_state, "classes": classes, "in_dim": in_dim}, save_path)
+        torch.save({"state_dict": best_state, "classes": classes, "feat_dim": feat_dim}, save_path)
 
     return {
         "trained": True,
@@ -247,6 +374,8 @@ def evaluate_datastec(
     threshold: float = 0.5,
     train_head: bool = False,
     head_out: Path | None = None,
+    use_text_prototypes: bool = False,
+    proto_embs: np.ndarray | None = None,
     device: str | None = None,
     seed: int = 42,
 ) -> dict[str, Any]:
@@ -257,6 +386,10 @@ def evaluate_datastec(
     mid = model_id or str(ckpt_cfg.get("model_id", "google/siglip2-so400m-patch14-384"))
     fps = sample_fps if sample_fps is not None else float(ckpt_cfg.get("fps", 2.0))
     beta = debias_beta if debias_beta is not None else float(ckpt_cfg.get("debias_beta", 0.5))
+
+    active_protos: np.ndarray | None = proto_embs
+    if active_protos is None and use_text_prototypes:
+        active_protos = build_stec_text_prototypes(model_id=mid, device=dev)
 
     grag = SurveillanceGraphRAG()
     with open(manifest_path, newline="", encoding="utf-8-sig") as f:
@@ -289,7 +422,11 @@ def evaluate_datastec(
         video_scores.append(vid_score)
         video_is_anom.append(is_anom)
         per_category_scores[ev_label].append(vid_score)
-        pooled_feats.append(pool_video_embedding(embs))
+        feat = attention_pool_video_embedding(embs, probs)
+        if active_protos is not None:
+            pfeat = compute_prototype_features(embs, probs, active_protos)
+            feat = np.concatenate([feat, pfeat], axis=0).astype(np.float32)
+        pooled_feats.append(feat)
         mapped_labels.append(ev_label)
         if vid_score >= threshold:
             flagged_count += 1
@@ -327,6 +464,7 @@ def evaluate_datastec(
         "n_normal": int(len(video_is_anom) - sum(video_is_anom)),
         "zero_shot_video_auc": vid_auc,
         "threshold": threshold,
+        "use_text_prototypes": bool(active_protos is not None),
         "flagged_above_threshold": flagged_count,
         "category_counts": dict(Counter(mapped_labels)),
         "unknown_folder_breakdown": dict(unknown_folders.most_common(50)),
@@ -348,6 +486,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--debias-beta", type=float, default=None)
     p.add_argument("--threshold", type=float, default=0.5)
     p.add_argument("--train-head", action="store_true")
+    p.add_argument("--use-text-prototypes", action="store_true")
     p.add_argument("--head-out", default="checkpoints/datastec_multiclass_head.pt")
     p.add_argument("--device", default=None)
     p.add_argument("--seed", type=int, default=42)
@@ -363,6 +502,7 @@ def main(argv: list[str] | None = None) -> int:
         threshold=args.threshold,
         train_head=args.train_head,
         head_out=Path(args.head_out) if args.train_head else None,
+        use_text_prototypes=args.use_text_prototypes,
         device=args.device,
         seed=args.seed,
     )

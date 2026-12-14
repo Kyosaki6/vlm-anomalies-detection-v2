@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 
 import numpy as np
+import pytest
 import torch
 
 from scripts.eval_datastec import (
@@ -133,3 +134,41 @@ def test_evaluate_datastec_zeroshot_and_multiclass_head(tmp_path: Path):
     assert payload["multiclass_head"]["trained"] is True
     assert payload["multiclass_head"]["val_accuracy"] >= 0.9
     assert head_ckpt.is_file()
+
+
+def test_attention_pool_and_prototype_features_focus_on_anomaly_peak():
+    from scripts.eval_datastec import (
+        STEC_CLASS_PROMPTS,
+        attention_pool_video_embedding,
+        compute_prototype_features,
+    )
+
+    assert len(STEC_CLASS_PROMPTS) >= 9
+    for cls_name, prompts in STEC_CLASS_PROMPTS.items():
+        assert len(prompts) >= 2, f"{cls_name} needs >= 2 prompts"
+
+    # 9 normal frames (unit vector on axis 0) + 1 stealing frame (unit vector on axis 1)
+    embs = np.zeros((10, 8), dtype=np.float32)
+    embs[:9, 0] = 1.0
+    embs[9, 1] = 1.0
+    probs = np.array([0.05] * 9 + [0.95], dtype=np.float32)
+
+    pooled = attention_pool_video_embedding(embs, probs, temperature=0.2)
+    assert pooled.shape == (24,)
+    assert np.isfinite(pooled).all()
+    attn_slice = pooled[16:]
+    # Attention-pooled slice must weight axis 1 much higher than global mean (0.1)
+    assert attn_slice[1] > 0.5
+
+    # Flat all-zero MIL probs must still be finite (no 0/0 NaN)
+    pooled_zero = attention_pool_video_embedding(embs, np.zeros(10, dtype=np.float32))
+    assert np.isfinite(pooled_zero).all()
+    assert np.linalg.norm(pooled_zero[16:]) > 0.0
+
+    # Prototype similarity feature shape = (2 * C,)
+    protos = np.eye(8, dtype=np.float32)[:3]  # 3 classes
+    pfeat = compute_prototype_features(embs, probs, protos)
+    assert pfeat.shape == (6,)
+    assert np.isfinite(pfeat).all()
+    assert pfeat[1] == pytest.approx(1.0, abs=1e-5)  # max sim to class 1
+    assert pfeat[4] > 0.5  # mil-weighted sim to class 1
