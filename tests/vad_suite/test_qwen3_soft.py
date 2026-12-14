@@ -33,6 +33,83 @@ def test_fuse_vlm_residual_preserves_unevaluated_normal_frames():
     assert fused[22] > base[22]
 
 
+def test_fuse_vlm_residual_asymmetric_symmetric_parity():
+    base = np.array([0.1, 0.4, 0.85, 0.95, 0.2], dtype=np.float64)
+    verdicts = [SoftClipVerdict(video_id="V1", start_s=0.0, end_s=2.5, p_vlm=0.05)]
+    fused = fuse_vlm_residual(
+        base, sample_fps=2.0, verdicts=verdicts, vlm_weight=0.15, vlm_temp=3.0, decay_tau_s=6.0
+    )
+    # Exact pre-change symmetric formula: (1 - w*m) * base + w*m * p_cal
+    p_cal = 1.0 / (1.0 + np.exp(-np.log(0.05 / 0.95) / 3.0))
+    expected = (1.0 - 0.15) * base + 0.15 * p_cal
+    assert np.array_equal(fused, expected)
+    # Explicit vlm_weight_down=None must be byte-identical
+    fused_none = fuse_vlm_residual(
+        base,
+        sample_fps=2.0,
+        verdicts=verdicts,
+        vlm_weight=0.15,
+        vlm_temp=3.0,
+        decay_tau_s=6.0,
+        vlm_weight_down=None,
+        high_conf_floor=0.75,
+    )
+    assert np.array_equal(fused, fused_none)
+
+
+def test_fuse_vlm_residual_asymmetric_boost_only():
+    # Low base with high VLM -> lifted; high base with low VLM -> unchanged
+    base = np.array([0.30, 0.85], dtype=np.float64)
+    verdicts = [
+        SoftClipVerdict(video_id="V1", start_s=0.0, end_s=0.5, p_vlm=0.95),
+        SoftClipVerdict(video_id="V1", start_s=0.5, end_s=1.0, p_vlm=0.05),
+    ]
+    fused = fuse_vlm_residual(
+        base,
+        sample_fps=2.0,
+        verdicts=verdicts,
+        vlm_weight=0.2,
+        vlm_temp=3.0,
+        decay_tau_s=0.0,
+        vlm_weight_down=0.0,
+        high_conf_floor=0.75,
+    )
+    assert fused[0] > 0.30
+    assert fused[1] == pytest.approx(0.85, abs=1e-12)
+
+
+def test_fuse_vlm_residual_asymmetric_high_conf_protection():
+    base = np.array([0.60, 0.90], dtype=np.float64)
+    verdicts = [SoftClipVerdict(video_id="V1", start_s=0.0, end_s=1.0, p_vlm=0.05)]
+    fused = fuse_vlm_residual(
+        base,
+        sample_fps=2.0,
+        verdicts=verdicts,
+        vlm_weight=0.2,
+        vlm_temp=3.0,
+        decay_tau_s=0.0,
+        vlm_weight_down=0.1,
+        high_conf_floor=0.75,
+    )
+    drop_mid = base[0] - fused[0]
+    drop_high = base[1] - fused[1]
+    assert drop_mid > 0.0
+    assert 0.0 < drop_high < drop_mid
+    assert np.isfinite(fused).all()
+    assert ((fused >= 0.0) & (fused <= 1.0)).all()
+
+
+def test_fuse_vlm_residual_asymmetric_invalid_params():
+    base = np.array([0.5, 0.5], dtype=np.float64)
+    verdicts = [SoftClipVerdict(video_id="V1", start_s=0.0, end_s=1.0, p_vlm=0.5)]
+    with pytest.raises(ValueError, match="vlm_weight_down"):
+        fuse_vlm_residual(base, sample_fps=2.0, verdicts=verdicts, vlm_weight_down=-0.1)
+    with pytest.raises(ValueError, match="vlm_weight_down"):
+        fuse_vlm_residual(base, sample_fps=2.0, verdicts=verdicts, vlm_weight_down=1.1)
+    with pytest.raises(ValueError, match="high_conf_floor"):
+        fuse_vlm_residual(base, sample_fps=2.0, verdicts=verdicts, vlm_weight_down=0.05, high_conf_floor=1.2)
+
+
 def test_plan_peak_centered_clips_short_and_long_windows():
     # 60s video at 2 fps -> 120 samples
     scores = np.zeros(120, dtype=np.float64)

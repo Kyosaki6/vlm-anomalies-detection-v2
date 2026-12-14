@@ -275,21 +275,35 @@ def fuse_vlm_residual(
     vlm_weight: float = 0.15,
     vlm_temp: float = 3.0,
     decay_tau_s: float = 6.0,
+    vlm_weight_down: float | None = None,
+    high_conf_floor: float = 0.75,
 ) -> np.ndarray:
     """Proximity-gated residual fusion with temperature-scaled VLM probabilities.
 
     Outside VLM-evaluated windows, influence m(t) decays smoothly to 0 so un-evaluated
     normal frames retain their exact Tier-1 score s_base(t) instead of drifting to a flat prior.
+
+    When ``vlm_weight_down is None`` (default), uses symmetric blending with ``vlm_weight``.
+    When ``vlm_weight_down`` is provided, boosts (``p_cal >= s_base``) use ``vlm_weight`` while
+    suppressions (``p_cal < s_base``) use ``vlm_weight_down`` and are further attenuated for
+    high-confidence Tier-1 detections (``s_base >= high_conf_floor``).
     """
     base = np.asarray(s_base, dtype=np.float64)
     if base.ndim != 1:
         raise ValueError(f"s_base must be 1-D, got shape {base.shape}")
-    if base.size == 0 or not verdicts or vlm_weight <= 0.0:
-        return base.copy()
     if sample_fps <= 0 or vlm_temp <= 0:
         raise ValueError("sample_fps and vlm_temp must be > 0")
-    if not (0.0 <= vlm_weight <= 1.0):
+    if not (math.isfinite(vlm_weight) and 0.0 <= vlm_weight <= 1.0):
         raise ValueError(f"vlm_weight must be in [0, 1], got {vlm_weight}")
+    if vlm_weight_down is not None and not (math.isfinite(vlm_weight_down) and 0.0 <= vlm_weight_down <= 1.0):
+        raise ValueError(f"vlm_weight_down must be in [0, 1], got {vlm_weight_down}")
+    if not (math.isfinite(high_conf_floor) and 0.0 <= high_conf_floor <= 1.0):
+        raise ValueError(f"high_conf_floor must be in [0, 1], got {high_conf_floor}")
+    if not np.isfinite(base).all():
+        raise ValueError("s_base contains NaN or Inf")
+    w_down_val = vlm_weight if vlm_weight_down is None else float(vlm_weight_down)
+    if base.size == 0 or not verdicts or (vlm_weight == 0.0 and w_down_val == 0.0):
+        return base.copy()
 
     times = (np.arange(base.size, dtype=np.float64) + 0.5) / sample_fps
     best_m = np.zeros(base.size, dtype=np.float64)
@@ -310,7 +324,17 @@ def fuse_vlm_residual(
         best_p = np.where(take, p_cal, best_p)
         best_m = np.where(take, m, best_m)
 
-    eff_w = vlm_weight * best_m
+    if vlm_weight_down is None:
+        eff_w = vlm_weight * best_m
+    else:
+        w_up = vlm_weight * best_m
+        atten = np.where(
+            base >= high_conf_floor,
+            np.clip((1.0 - base) / max(1.0 - high_conf_floor, 1e-6), 0.0, 1.0),
+            1.0,
+        )
+        w_down = w_down_val * best_m * atten
+        eff_w = np.where(best_p >= base, w_up, w_down)
     return (1.0 - eff_w) * base + eff_w * best_p
 
 

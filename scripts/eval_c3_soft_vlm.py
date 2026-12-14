@@ -142,6 +142,8 @@ def evaluate_c3_soft_vlm(
     prior: float = 0.5,
     decay_tau_s: float = 6.0,
     vlm_temp: float = 3.0,
+    vlm_weight_down: float | None = None,
+    high_conf_floor: float = 0.75,
     fusion_mode: str = "residual",
     op_threshold: float = 0.5,
     debias_beta: float = 0.5,
@@ -221,6 +223,7 @@ def evaluate_c3_soft_vlm(
             s_final = fuse_vlm_residual(
                 s_c2, sample_fps=sample_fps, verdicts=verdicts,
                 vlm_weight=w3, vlm_temp=vlm_temp, decay_tau_s=decay_tau_s,
+                vlm_weight_down=vlm_weight_down, high_conf_floor=high_conf_floor,
             )
         else:
             s_vlm = project_vlm_scores_with_decay(
@@ -274,7 +277,13 @@ def evaluate_c3_soft_vlm(
         "n_frames": int(sum(len(s) for s in frame_scores_pv)),
         "clips_evaluated": total_clips_scored,
         "clips_newly_scored": newly_scored,
-        "weights": {"w1_temp": w1, "w2_rag": w2, "w3_vlm": w3},
+        "weights": {
+            "w1_temp": w1,
+            "w2_rag": w2,
+            "w3_vlm": w3,
+            "vlm_weight_down": vlm_weight_down,
+            "high_conf_floor": high_conf_floor,
+        },
         "operating_point": op,
         "elapsed_s": round(time.time() - t0, 2),
         "per_class": per_class,
@@ -303,6 +312,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--prior", type=float, default=0.5)
     p.add_argument("--decay-tau-s", type=float, default=6.0)
     p.add_argument("--vlm-temp", type=float, default=3.0, help="Logit temperature for soft VLM calibration")
+    p.add_argument("--vlm-weight-down", type=float, default=None, help="Asymmetric VLM suppression weight when p_cal < s_base")
+    p.add_argument("--high-conf-floor", type=float, default=0.75, help="Tier-1 score floor above which VLM suppression is attenuated")
     p.add_argument("--fusion-mode", default="residual", choices=["residual", "three_way"])
     p.add_argument("--n-bootstraps", type=int, default=1000)
     p.add_argument("--seed", type=int, default=42)
@@ -357,6 +368,8 @@ def main(argv: list[str] | None = None) -> int:
         prior=args.prior,
         decay_tau_s=args.decay_tau_s,
         vlm_temp=args.vlm_temp,
+        vlm_weight_down=args.vlm_weight_down,
+        high_conf_floor=args.high_conf_floor,
         fusion_mode=args.fusion_mode,
         op_threshold=args.op_threshold,
         debias_beta=beta,
