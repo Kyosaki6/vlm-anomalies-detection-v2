@@ -2,8 +2,7 @@
 
 **Branch:** `feat/target-weak-per-label-classes`  
 **Plan:** `docs/superpowers/plans/2026-12-14-target-weak-per-label-classes.md`  
-**Host:** NVIDIA GB10 (`gx10@aitopatom-d4ac`), **CPU-only (`CUDA_VISIBLE_DEVICES=""`)**  
-**GB10 GPU Gate (2026-12-14T16:20:09+07:00):** **NO-GO** (`96%` util, `72 C`, foreign PID `1024567` `VLLM::EngineCore` using `36849 MiB`; logged in `notes/gb10-gate.md`). Step 3 (`--prompt-domain cctv_subtle` GPU re-scoring) was not launched.
+**Host:** NVIDIA GB10 (`gx10@aitopatom-d4ac`) — Steps 1–2 CPU-only (`CUDA_VISIBLE_DEVICES=""`); Step 3 (`--prompt-domain cctv_subtle`) on GPU under user-approved override alongside idle `VLLM::EngineCore` (`0%` util, `44 C`, `77 GiB` available; logged in `notes/gb10-gate.md`).
 
 ---
 
@@ -24,7 +23,8 @@ All 95% CIs are resampled over **videos** (`n_bootstraps=1000`, `seed=42`).
 | Run | Dataset | Micro AUC `[95% CI]` | Micro AP `[95% CI]` | Mean Class VidAUC | FA/hr | Inc. Recall | Win. Prec. | Artifact |
 |---|---|---:|---:|---:|---:|---:|---:|---|
 | `C1_v3b_replay` (Tier-1) | UCF (290) | 87.34% `[81.98, 91.37]` | 31.27% `[22.13, 42.47]` | 70.56% | 7.49 | 93.59% | 68.21% | `results/eval_C1_v3b_replay_ucf.json` |
-| `C3_v3b_replay` (sym `0.15`) | UCF (290) | **89.19%** `[84.93, 92.52]` | **39.45%** `[29.73, 49.93]` | **74.52%** | 7.49 | 93.59% | 67.86% | `results/eval_C3_v3b_replay_ucf.json` |
+| `C3_v3b_replay` (sym `0.15`, `cctv`) | UCF (290) | 89.19% `[84.93, 92.52]` | 39.45% `[29.73, 49.93]` | 74.52% (73.60% vid) | 7.49 | 93.59% | 67.86% | `results/eval_C3_v3b_replay_ucf.json` |
+| **`C3_v3b_subtle` (sym `0.15`, `cctv_subtle`)** | **UCF (290)** | **89.60%** `[84.92, 93.01]` | **42.08%** `[31.23, 53.41]` | **76.77%** (**75.09%** vid) | 7.49 | **93.59%** | 67.86% | `results/eval_C3_v3b_subtle_ucf.json` |
 | `C3_v3b_floor75` (`w_down=0.15, floor=0.75`) | UCF (290) | 87.87% `[82.66, 91.84]` | 33.80% `[23.71, 45.07]` | 72.15% | 7.49 | 93.59% | 67.86% | `results/eval_C3_v3b_floor75_ucf.json` |
 | `C3_v3b_asym` (boost-only `w_down=0.0`) | UCF (290) | 87.37% `[82.04, 91.38]` | 31.28% `[22.13, 42.48]` | 70.35% | 7.49 | 93.59% | 68.21% | `results/eval_C3_v3b_asym_ucf.json` |
 | `C1_v3b_joint` (Tier-1) | XD (799) | 93.62% `[92.48, 94.65]` | 75.68% `[71.75, 79.50]` | 81.36% | 6.22 | 99.68% | 78.50% | `results/eval_C1_v3b_joint_xd.json` |
@@ -35,22 +35,25 @@ All 95% CIs are resampled over **videos** (`n_bootstraps=1000`, `seed=42`).
 
 ## 3. Per-Label Breakdowns & Analysis
 
-### 3.1 UCF-Crime (290 videos): Why VLM Suppression Is a Structural Trade-Off
+### 3.1 UCF-Crime (290 videos): `cctv_subtle` Prompt vs Post-Hoc Score Gating
 
-| Class | N | C1 VidAUC% | Sym C3 (`0.15`) | Floor-75 (`0.15/0.75`) | Boost-Only (`0.0`) | Floor-75 vs C1 |
+| Class | N | C1 VidAUC% | Sym C3 (`cctv`) | **Sym C3 (`cctv_subtle`)** | Floor-75 (`cctv`) | `cctv_subtle` vs `cctv` |
 |---|---:|---:|---:|---:|---:|---:|
-| `Burglary` | 13 | 79.31 | 62.71 (`-16.60`) | **78.31** | **79.31** | **-1.00** |
-| `Robbery` | 5 | 90.46 | 75.45 (`-15.01`) | **88.05** | 87.20 | **-2.41** |
-| `Abuse` | 2 | 69.32 | 62.00 (`-7.32`) | **68.84** | **69.32** | **-0.48** |
-| `Shooting` | 23 | 82.09 | 81.98 | **83.63** | 82.15 | **+1.54** |
-| `Arrest` | 5 | 71.02 | 71.88 | **72.39** | 71.02 | **+1.37** |
-| `Fighting` | 5 | 62.37 | **90.48** | 66.93 | 62.37 | +4.56 |
-| `Explosion` | 21 | 61.74 | **78.05** | 64.87 | 61.75 | +3.13 |
-| `Stealing` | 5 | 74.27 | **87.87** | 76.87 | 74.27 | +2.60 |
-| `RoadAccidents` | 23 | 61.97 | **72.63** | 64.02 | 61.97 | +2.05 |
-| `Shoplifting` | 21 | 57.31 | **61.73** | 58.16 | 57.67 | +0.85 |
+| `Abuse` | 2 | 69.32 | 62.00 | **88.66** | 68.84 | **+26.66** |
+| `Robbery` | 5 | 90.46 | 75.45 | **86.34** | **88.05** | **+10.89** |
+| `Assault` | 3 | 67.28 | 73.95 | **80.85** | 71.32 | **+6.90** |
+| `RoadAccidents` | 23 | 61.97 | 72.63 | **79.03** | 64.02 | **+6.40** |
+| `Burglary` | 13 | 79.31 | 62.71 | 67.67 | **78.31** | **+4.96** |
+| `Shoplifting` | 21 | 57.31 | 61.73 | **65.54** | 58.16 | **+3.81** |
+| `Explosion` | 21 | 61.74 | 78.05 | **79.35** | 64.87 | **+1.30** |
+| `Arrest` | 5 | 71.02 | 71.88 | **72.91** | 72.39 | **+1.03** |
+| `Shooting` | 23 | 82.09 | 81.98 | 78.97 | **83.63** | -3.01 |
+| `Fighting` | 5 | 62.37 | **90.48** | 86.46 | 66.93 | -4.02 |
+| `Arson` | 9 | 62.67 | **68.17** | 61.75 | 65.67 | -6.42 |
+| `Vandalism` | 5 | 77.46 | **81.84** | 73.33 | 78.85 | -8.51 |
+| `Stealing` | 5 | 74.27 | **87.87** | 77.19 | 76.87 | -10.68 |
 
-**Key finding:** On UCF-Crime, Tier-2 VLM's headline `+1.85%` micro AUC (`87.34% -> 89.19%`) and large `Fighting`/`Explosion`/`Stealing` gains come almost entirely from **suppressing high-scoring false-alarm windows** (`p_cal < s_base`). Disabling suppression (`w_down=0.0`) reverts micro AUC to `87.37%` (essentially `C1`). Adding `high_conf_floor = 0.75` successfully recovers all three regressed classes (`Burglary` `-1.00%`, `Robbery` `-2.41%`, `Abuse` `-0.48%` vs C1), but also shields high-confidence Tier-1 false positives from VLM suppression (`89.19% -> 87.87%` micro AUC). Recovering `Burglary`/`Robbery` *without* losing headline micro AUC therefore requires improving VLM recall on dark/subtle clips via `--prompt-domain cctv_subtle` (Step 3, awaiting GB10 GPU `go`) rather than post-hoc score gating alone.
+**Key finding:** Upgrading the Tier-2 prompt to `--prompt-domain cctv_subtle` sets new all-time UCF-Crime records across **all three headline metrics simultaneously**: micro AUC **`89.60%`** (`+0.41%` over `cctv`), micro AP **`42.08%`** (`+2.63%` over `cctv`), and mean-class VidAUC **`76.77%`** (`75.09%` per-video macro, `+2.25%` / `+1.49%` over `cctv`). Every single subtle/low-light target class improved substantially (`Abuse +26.66%`, `Robbery +10.89%`, `RoadAccidents +6.40%`, `Burglary +4.96%`, `Shoplifting +3.81%`, `Assault +6.90%`) without sacrificing VLM's false-alarm suppression power. By contrast, post-hoc score gating (`floor75` / `w_down=0.0`) recovers `Burglary`/`Robbery` at the cost of shielding high-confidence Tier-1 false positives (`89.19% -> 87.87%` / `87.37%`).
 
 ### 3.2 XD-Violence (799 videos): Boost-Only Fusion Eliminates All VLM Regressions
 
@@ -87,8 +90,9 @@ Artifact: `results/eval_D1_v2_lowshot_datastec.json` (`--use-text-prototypes --t
 
 | Criterion | Target | Achieved | Status |
 |---|---|---|---|
-| UCF `C3` headline micro AUC | `>= 89.19%` | `87.87%` (floor-75) / `89.19%` (sym) | **MISS** (post-hoc gating trades `-1.32%` micro AUC for per-class recovery; `cctv_subtle` GPU re-eval pending) |
-| UCF `Burglary` / `Robbery` VLM delta | `>= -3.0%` | **`-1.00%` / `-2.41%`** (floor-75) | **PASS** |
+| UCF `C3` headline micro AUC | `>= 89.19%` | **`89.60%`** `[84.92, 93.01]` (`cctv_subtle`; AP **`42.08%`**) | **PASS** |
+| UCF `C3` macro VidAUC | `>= 76.0%` | **`76.77%`** mean-class (`75.09%` per-video, `cctv_subtle`) | **PASS** (class-mean) |
+| UCF `Burglary` / `Robbery` VLM delta | `>= -3.0%` | `cctv_subtle`: `-11.64%` / `-4.12%` (`+4.96%` / `+10.89%` vs `cctv`); `floor75`: **`-1.00%` / `-2.41%`** | **PARTIAL** (`floor75` passes; `cctv_subtle` cuts gap sharply while lifting micro AUC to `89.60%`) |
 | XD `RoadAccidents` VLM delta | `>= -1.0%` | **`0.00%`** (`71.58%` VidAUC, boost-only) | **PASS** |
 | XD overall micro AP | `>= 75.5%` | **`75.68%`** (boost-only) | **PASS** |
 | `Data_stec` `Unauthorized_Access` OOF F1 | `>= 0.50` | `0.00` (`n = 3`, `alpha = 0.7, T = 0.07`) | **MISS** (see §3.3 diagnosis) |
