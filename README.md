@@ -1,69 +1,92 @@
-# Zero-Shot Video Anomaly Detection & Surveillance Alerting
+# Video Anomaly Detection & Surveillance Alerting (Zero-Shot → Weakly-Supervised MIL v3b + VLM)
 
-Phát hiện bất thường trong video giám sát **không cần huấn luyện** (training-free) và biến phát hiện đó
-thành **cảnh báo có quy trình xử lý**: SigLIP 2 nhúng từng khung hình → chấm điểm bằng prompt tổng quát →
-lọc theo thời gian → **Generative VLM kiểm chứng** từng cửa sổ nghi vấn → Alert Policy Graph → dashboard
-Streamlit. Đồ án cơ sở KHMT, 4 thành viên, nộp 04/11/2026.
+Hệ thống phát hiện bất thường trong video giám sát và điều phối cảnh báo có quy trình xử lý: bắt đầu từ
+mốc **không cần huấn luyện** (zero-shot / training-free: SigLIP 2 → prompt tổng quát → lọc thời gian →
+**Qwen2.5-VL-3B** kiểm chứng tầng 2 → Alert Policy Graph → dashboard Streamlit), và mở rộng sang nhánh
+**Weakly-Supervised Temporal MIL v3b** (`motion-delta` + `domain-FiLM` + đa thang `top-k`), **FAISS RAG**
+(`C2`), **hợp nhất mềm VLM** (`C3` với `Qwen3SoftVerifier`), huấn luyện liên miền trên **XD-Violence**
+và chuyển giao miền thương mại **Data\_stec** (`D1`, phân loại 6 lớp S-TEC).
 
-> **Đọc đúng thuật ngữ:** SigLIP 2 là **dual-encoder**, không phải VLM sinh ngôn ngữ. Nó chỉ cho một
-> vector cho mỗi khung hình. Câu mô tả sự việc ("người đang đánh nhau") do **Qwen2.5-VL-3B** sinh ra ở
-> tầng 2, và chỉ cho các cửa sổ tầng 1 đã nghi vấn. Tên repo giữ nguyên theo đề bài.
+> **Đọc đúng thuật ngữ:** SigLIP 2 là **dual-encoder**, không phải VLM sinh ngôn ngữ — nó chỉ xuất vector
+> nhúng cho từng khung hình. Phần suy luận/mô tả sự việc và kiểm chứng ngôn ngữ thị giác ở tầng 2 do
+> **Qwen2.5-VL-3B** (mốc `A6`) và **Qwen3-VL / `Qwen3SoftVerifier`** (mốc `C3`) đảm nhiệm, và chỉ chạy
+> trên các cửa sổ ứng viên đã lọc ở tầng 1.
 
-## TL;DR kết quả (UCF-Crime test, 290 video, τ = 1.1686)
+## TL;DR kết quả
 
-| Chỉ số | Tầng 1 (A4c) | Sau kiểm chứng VLM (A6) |
-|---|---:|---:|
-| ROC-AUC micro (frame-level) [CI 95% theo video] | **73.00** [64.45, 81.15] | 67.90 [58.39, 77.49] |
-| Báo động giả / giờ (150 video bình thường) | 20.64 | **0.17** |
-| Precision cửa sổ (giao nhãn mặt đất) | 28.0% (86/307) | **49.6%** (64/129) |
-| Incident recall | **51.9%** (81/156) | 39.7% (62/156) |
+Mọi số liệu trích trực tiếp từ các file JSON đã khóa trong `results/` (tất cả `fake=false`), CI 95% tái
+lấy mẫu theo **video** (`n_bootstraps=1000`, `seed=42`), và đã kiểm tra chống rò rỉ dữ liệu bằng
+`python scripts/check_leakage.py --check-all` (`0 leakage`).
 
-Đọc bảng này đúng cách: tầng 2 **đổi báo động giả lấy recall**. Nó dập 99% báo động giả và nâng precision
-cửa sổ lên gần gấp đôi, nhưng làm mất 22 cửa sổ có thật, nên AUC giảm 5.10 điểm (hiệu cặp CI 95%
-[-11.42, -0.25] — giảm có ý nghĩa thống kê sát biên). Đây là kết quả chính, không phải lỗi cần che.
+### 1. Tiến trình trên UCF-Crime test (290 video, 1.111.808 khung hình)
 
-Dữ liệu đã tính sẵn trong repo: 290 kết quả tầng 1 (`results/run_A4c/`), 307 cửa sổ đã được VLM thật
-kiểm chứng (`results/verify/`, 129 xác nhận), **101 cảnh báo trong 72 video**, 5 hình cho báo cáo
-(`results/figures/`). Tất cả là `fake=false`, có thể kiểm tra lại từng file.
+| Cấu hình | Mô tả ngắn | Micro AUC (%) `[95% CI]` | Micro AP (%) | Macro VidAUC (%) | FA/hour | Incident Recall (%) | Window Precision (%) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `A4c` | Zero-shot Tier-1 (SigLIP 2 + `calib_normal`, τ = 1.1686) | 73.00 `[64.45, 81.15]` | — | 63.35 | 20.64 | 51.90 | 28.00 |
+| `A6` | Zero-shot Tier-2 (Qwen2.5-VL-3B lọc cứng) | 67.90 `[58.39, 77.49]` | — | — | **0.17** | 39.70 | 49.60 |
+| `C1_joint_replay` | Temporal MIL liên miền (trước v3b) | 85.68 `[80.91, 89.96]` | 26.53 | 68.81 | 7.32 | 91.67 | 65.99 |
+| `C1_v3b_replay` | Temporal MIL v3b (`motion-delta` + `FiLM` + 80/20 replay) | 87.34 `[81.98, 91.37]` | 31.27 | 68.76 | 7.49 | **93.59** | **68.21** |
+| **`C3_v3b_replay`** | **MIL v3b + `Qwen3SoftVerifier` hợp nhất mềm (`cctv`)** | **89.19** `[84.93, 92.52]` | **39.45** | **73.60** | 7.49 | **93.59** | 67.86 |
+
+- **Mốc zero-shot (`A4c` → `A6`):** tầng 2 lọc cứng **đổi báo động giả lấy recall** — dập 99% báo động
+  giả (`20.64 → 0.17` FA/hour) và nâng window precision lên gần gấp đôi (`28.0% → 49.6%`), nhưng làm mất
+  22 cửa sổ có thật nên micro AUC giảm 5.10 điểm (hiệu cặp CI 95% `[-11.42, -0.25]`).
+- **Mốc MIL v3b + hợp nhất mềm (`C3_v3b_replay`):** nâng micro AUC lên **89.19%** (`+16.19` điểm so với
+  `A4c`, vượt tham chiếu zero-shot LAVAD 80.3%) và tăng incident recall lên **93.59%** với `7.49` FA/hour.
+
+### 2. Đa tập dữ liệu & Chuyển giao miền (XD-Violence + `Data_stec` D1)
+
+| Tập dữ liệu | Cấu hình | Kết quả chính | Ghi chú & giới hạn đã biết |
+|---|---|---|---|
+| **XD-Violence** (799 video đa nhãn) | `C1_v3b_joint` → `C3_v3b_joint` | **93.62%** micro AUC `[92.48, 94.65]`, **75.68%** micro AP, **80.24%** macro VidAUC, **99.68%** incident recall | `C3` tăng mạnh Pooled AP ở `Abuse` (`+19.83%`), `Explosion` (`+16.51%`), `Riot` (`+4.87%`); lớp yếu nhất là `RoadAccidents` (`65.78%` VidAUC) |
+| **`Data_stec` (`D1`)** (miền an ninh thương mại S-TEC) | Zero-shot + 5-fold OOF (`--exclude-unknown`, 141 video có nhãn chuẩn) | Zero-shot video AUC **92.95%** (từ `76.79%`); OOF macro F1 **0.6332** (5 lớp `n≥10`: **0.7598**); `Stealing` F1 **0.8302** (từ `0.3158`), `Normal` **0.9767**, `Fighting` **0.7143** | `406` video trong `SmartHome Bench LLM` chưa có nhãn chuẩn; `Unauthorized_Access` chỉ có `n = 3` (`F1 = 0.0000`) |
+
+Dữ liệu đã tính sẵn trong repo: 290 kết quả tầng 1 zero-shot (`results/run_A4c/`), 307 cửa sổ đã được VLM
+thật kiểm chứng (`results/verify/`, 129 xác nhận), **101 cảnh báo trong 72 video**, các file đánh giá
+`eval_C1/C2/C3/D1*.json`, và 9 hình cho báo cáo (`results/figures/01..09*.png`).
 
 ## Hệ thống chạy thế nào
 
 ```
 Video ──> lấy mẫu 1 fps ──> SigLIP 2 (cache .npy)
                               │
-        ┌─────────────────────┴─────────────────────┐
-        │ TẦNG 1 (rẻ, chạy mọi khung hình)          │
-        │ score = prompt tổng quát + normal memory  │
-        │ robust_normalize (median/MAD calib_normal)│
-        │ top-k pooling + EMA + median filter        │
-        │ candidate window (nối các mẫu > τ, gap 5s) │
-        └─────────────────────┬─────────────────────┘
-                              │ chỉ những cửa sổ này (307/290 video)
-        ┌─────────────────────┴─────────────────────┐
-        │ TẦNG 2 (đắt, chỉ chạy trên cửa sổ)        │
-        │ Qwen2.5-VL-3B-Instruct 4-bit, 4 khung/chunk│
-        │ is_anomaly = OR trên các chunk (quy tắc D-1)│
-        └─────────────────────┬─────────────────────┘
-                              │ 129 xác nhận / 178 bị loại
-        Typer zero-shot (13 lớp) ──> Alert Policy Graph (YAML → NetworkX)
+        ┌─────────────────────┴────────────────────────────────────────┐
+        │ NHÁNH ZERO-SHOT (A4c → A6)                                   │
+        │  Tầng 1: prompt tổng quát → robust_normalize (calib_normal)  │
+        │          → top-k pooling + EMA/median → candidate windows    │
+        │  Tầng 2: Qwen2.5-VL-3B 4-bit (lọc cứng OR theo chunk)        │
+        ├──────────────────────────────────────────────────────────────┤
+        │ NHÁNH WEAKLY-SUPERVISED & LIÊN MIỀN (C1 → C2 / C3 / D1)      │
+        │  C1: TemporalMILModel v3b (motion-delta + domain-FiLM +      │
+        │      multi-scale top-k, 80/20 replay)                        │
+        │  C2: FAISS RAG retrieval (vad/rag/)                          │
+        │  C3: Qwen3SoftVerifier hợp nhất mềm tầng 2                   │
+        │  D1: MIL-attention + SigLIP 2 prototypes (đầu 6 lớp S-TEC)   │
+        └─────────────────────┬────────────────────────────────────────┘
+                              │
+        Typer / S-TEC head ──> Alert Policy Graph (YAML → NetworkX)
                               │
                     Dashboard Streamlit (replay)
 ```
 
-Ba nguyên tắc thiết kế được giữ bằng test, không chỉ bằng lời:
+Bốn nguyên tắc thiết kế được khóa bằng test và kiểm toán tự động:
 
-1. **Không rò rỉ nhãn:** prompt phát hiện chỉ dùng câu tổng quát ("an unusual event is happening"), không
-   bao giờ chứa tên lớp ("fighting", "explosion"). Tên lớp chỉ xuất hiện ở bước gọi tên cuối cùng.
-2. **Không hiệu chỉnh trên tập test:** ngưỡng τ = 1.1686 lấy từ phân vị 95% của 60 video `calib_normal`.
-3. **Cửa sổ bị VLM loại thì không bao giờ thành cảnh báo:** chặn hai lần (build + policy), có test khóa.
+1. **Không rò rỉ nhãn ở nhánh zero-shot:** prompt phát hiện chỉ dùng câu tổng quát ("an unusual event is
+   happening"), không chứa tên lớp ("fighting", "explosion"). Tên lớp chỉ xuất hiện ở bước gọi tên.
+2. **Không hiệu chỉnh trên tập test:** ngưỡng `A4c` (τ = 1.1686) lấy từ phân vị 95% của 60 video
+   `calib_normal`; nhánh MIL kiểm tra tách train/val/test bằng `scripts/check_leakage.py --check-all`.
+3. **Cửa sổ bị VLM loại (lọc cứng) không bao giờ thành cảnh báo:** chặn hai lần (build + policy), có test khóa.
+4. **Không giả lập kết quả:** mọi backend GPU đều có `Fake*` chỉ dùng cho test/`--fake`; đường chạy thật
+   raise lỗi rõ ràng nếu thiếu model/cache.
 
 ## Cài đặt và chạy
 
 ```bash
-pip install -r requirements-dev.txt        # test, CPU, không tải model
+pip install -r requirements.txt            # thư viện lõi (bao gồm faiss-cpu cho RAG)
+pip install -r requirements-dev.txt        # thêm pytest cho test CPU, không tải model
 pip install -r requirements-app.txt        # thêm streamlit để mở dashboard
 
-python -m pytest -q                       # 725 passed (~25 s trên CPU), không cần GPU
+python -m pytest -q                        # 918 passed (~38 s trên CPU), không cần GPU
 python -m streamlit run app/streamlit_app.py   # dashboard đọc results/run_A4c/ (dữ liệu thật)
 ```
 
@@ -78,79 +101,94 @@ danh sách cảnh báo kèm lực lượng ứng cứu) và tab **Overview** (b�
 
 | Đường dẫn | Nội dung |
 |---|---|
-| `vad/` | Thư viện lõi: `types.py`/`interfaces.py` (hợp đồng), `embed/` (SigLIP 2 + CLIP, cache), `score/`, `temporal/`, `verify/` (parser JSON + VLMVerifier), `graph/` (policy), `eval/` (AUC, bootstrap theo video, FA/hour), `datasets/` (GT UCF-Crime, sharding) |
-| `scripts/` | `precompute_embeddings.py` (cache, chia shard), `run_benchmark.py`, `calibrate_threshold.py`, `run_verify.py` (tầng 2), `build_results.py` (RunResult + cảnh báo), `eval_tier2.py`, `eval_vlm_typing.py`, `make_figures.py` |
-| `app/` | `data.py` (đọc RunResult, không import streamlit), `streamlit_app.py` |
+| `vad/` | Thư viện lõi: `types.py`/`interfaces.py` (hợp đồng), `embed/` (SigLIP 2 + CLIP, cache), `score/`, `temporal/`, `models/` (`TemporalMILModel` v3b), `rag/` (FAISS KB store), `train/`, `verify/` (`VLMVerifier` + `Qwen3SoftVerifier`), `graph/` (Alert Policy), `eval/` (AUC/AP, video bootstrap, FA/hour), `datasets/` (UCF-Crime, XD-Violence, sharding), `leakcheck.py` |
+| `scripts/` | Nhánh zero-shot: `precompute_embeddings.py`, `fetch_cache.py`, `run_benchmark.py`, `calibrate_threshold.py`, `export_windows.py`, `run_verify.py`, `build_results.py`, `eval_tier2.py`, `eval_vlm_typing.py`, `make_figures.py`. Nhánh MIL/RAG/D1: `train_temporal_mil.py`, `eval_temporal_mil.py`, `mine_rag_kb.py`, `caption_rag_kb.py`, `eval_c2_rag.py`, `eval_c3_soft_vlm.py`, `eval_datastec.py`, `check_leakage.py`, `make_v3b_figures.py` |
+| `app/` | `data.py` (đọc `RunResult`, không import streamlit), `streamlit_app.py` |
 | `configs/` | `prompts.yaml` (prompt phát hiện/gọi tên), `policy.yaml` (zone, khung giờ, leo thang) |
-| `manifests/` | `ucf_test.csv` (290 video), `ucf_calib_normal.csv` (60), `own_demo*.csv` (7 clip demo, chưa chạy) |
-| `results/` | Kết quả đã tính sẵn: `ablation_A*.json`, `run_A4c/` (290 + windows), `verify/` (307), `figures/`, `vlm_typing_eval.json` |
-| `report/` | Báo cáo tiếng Việt 6 chương + phụ lục + tài liệu tham khảo |
-| `notes/` | Nhật ký thí nghiệm, giao thức đăng ký trước, phân tích lỗi |
-| `tests/` | `tests/vad_suite/` — toàn bộ test, không cần GPU hay tải model |
-
-Trạng thái từng module và ai phụ trách: `vad/README.md`. Kế hoạch và quyết định: `notes/2026-10-28-plan-zero-shot-video-vad.md`.
+| `manifests/` | `ucf_test.csv` (290), `ucf_calib_normal.csv` (60), `ucf_train*.csv`, `ucf_val_tune.csv`, `xd_train*.csv`, `xd_val_tune.csv`, `xd_test.csv` (799), `own_demo*.csv` (7 clip demo) |
+| `results/` | Kết quả đã tính sẵn: `ablation_A*.json`, `run_A4c/` (290 + windows), `verify/` (307), `eval_C1/C2/C3/D1*.json`, `figures/` (9 hình `01..09`), `vlm_typing_eval*.json` |
+| `report/` | Báo cáo tiếng Việt: chương `01`–`04`, `04b-trained.md`, `04c-v3b-and-datastec.md`, `05-ket-luan.md`, `06-phu-luc.md`, `refs.md` |
+| `notes/` | Nhật ký thí nghiệm, giao thức đăng ký trước, phân tích lỗi và kế hoạch thực thi |
+| `tests/` | `tests/vad_suite/` — 918 test chạy trên CPU, không cần GPU hay tải model |
 
 ## Kết quả chi tiết
 
-Bảng ablation đầy đủ nằm ở `report/04-thuc-nghiem.md` §4.2 (nguồn: `results/ablation_A*.json`). Tóm tắt
-đường đi: A0 CLIP B/32 **48.77** → A1 SigLIP 2 **65.87** → A2 thêm prompt ensemble **72.39** → A3/A4/A5
-chuẩn hóa theo video làm micro AUC **giảm** (58.99 / 58.41 / 57.08) → A3c/A4c dùng thống kê cố định từ
-`calib_normal` trở lại **73.00**, A4c là cấu hình đóng băng → A6 thêm VLM **67.90**.
-
-Hai kết quả âm được báo cáo nguyên trạng: normal memory bank (A5c) giảm 8.1 điểm so với A4c, và chuẩn hóa
-theo từng video (A3) làm mất thông tin so sánh giữa các video.
-
-Cổng kiểm chứng A0 cũng **không đạt như kỳ vọng**: tái lập ZS-CLIP của LAVAD cho 48.77 (CI [38.30, 59.40]),
-thấp hơn mốc 53.16 và nằm ngoài dải chấp nhận 50.2–56.2 đã đặt trước khi chạy. Mốc của bài báo vẫn nằm
-trong CI. Chi tiết các phép kiểm tra sai sót (đảo nhãn, dịch nhãn, stride, logit scale): `notes/a0-gate.md`.
-
-Gọi tên sự kiện (C7e, 62 cửa sổ vừa được VLM xác nhận vừa giao nhãn mặt đất): VLM **83.9%** (52/62) so với
-typer zero-shot **24.2%** (15/62) và mức đoán mò 7.7%; typer không chứng minh được là hơn baseline luôn
-đoán "Shooting" (25.8%). Mẫu này lệch lớp (73% là 4 lớp), nên **không** được trích thành "VLM gọi tên đúng
-84% mọi sự cố". Nhãn cảnh báo vẫn do typer quyết định vì tính tất định (quyết định D-2), không phải vì nó
-chính xác hơn.
+- **Ablation zero-shot (`report/04-thuc-nghiem.md` §4.2, nguồn `results/ablation_A*.json`):** A0 CLIP B/32
+  **48.77** → A1 SigLIP 2 **65.87** → A2 prompt ensemble **72.39** → A3/A4/A5 chuẩn hóa theo từng video làm
+  micro AUC giảm (`58.99 / 58.41 / 57.08`) → A3c/A4c chuẩn hóa theo `calib_normal` trở lại **73.00** (A5c
+  thêm normal memory giảm 8.1 điểm còn `64.95`) → A6 thêm VLM lọc cứng **67.90**.
+- **Cổng kiểm chứng A0:** tái lập ZS-CLIP của LAVAD cho **48.77** (`CI [38.30, 59.40]`), thấp hơn mốc 53.16
+  và nằm ngoài dải 50.2–56.2 đặt trước (mốc bài báo vẫn nằm trong CI). Chi tiết debug: `notes/a0-gate.md`.
+- **Gọi tên sự kiện (C7e, 62 cửa sổ xác nhận ∩ GT):** VLM **83.9%** (52/62) vs typer zero-shot **24.2%**
+  (15/62) vs đoán mò 7.7%. Mẫu lệch lớp (73% rơi vào 4 lớp) nên **không** trích thành "VLM gọi tên đúng 84%
+  mọi sự cố".
+- **Mở rộng MIL v3b, XD-Violence & `Data_stec` (`report/04c-v3b-and-datastec.md`):**
+  - `C3_v3b_replay` trên UCF-Crime cải thiện mạnh `Fighting (+28.11%)`, `Explosion (+16.31%)`,
+    `Stealing (+13.60%)`, `RoadAccidents (+10.66%)`, nhưng giảm cục bộ ở `Burglary (-16.60%)`,
+    `Robbery (-15.01%)`, `Abuse (-7.32%)`; `Shoplifting` còn thấp (`61.73%` VidAUC).
+  - `C2` FAISS RAG đạt **85.68%** AUC trên UCF-Crime và **91.27%** AUC (`62.12%` AP) trên XD-Violence
+    (unified KB).
+  - `Data_stec` `D1` (5-fold OOF trên 141 video có nhãn chuẩn, tách riêng 406 video chưa gán nhãn trong
+    `SmartHome Bench LLM`) nâng `Stealing` F1 từ `31.58%` lên **83.02%** và zero-shot video AUC lên **92.95%**.
 
 ## Clip demo
 
 7 clip ngắn tải từ iStock (bản preview có watermark, **chưa mua licence**). Hiện chỉ có manifest và nhãn tay
-(`manifests/own_demo*.csv`); **chưa** chạy qua pipeline và **không** có kết quả trong `results/`. Các clip này
-**không tham gia bất kỳ số liệu benchmark nào**.
+(`manifests/own_demo*.csv`); **chưa** chạy qua pipeline và **không** có kết quả trong `results/`. Các clip
+này **không tham gia bất kỳ số liệu benchmark nào**.
 
 ## Tái lập
 
-```bash
-# 0) dữ liệu: tải UCF-Crime test + sinh manifest (xem scripts/download_ucf_crime.py)
-# 1) nhúng khung hình (chia shard i/N, chạy được --dry-run trước)
-python scripts/precompute_embeddings.py --manifest manifests/ucf_test.csv --shard 1/4
+### Nhánh Zero-Shot (`A4c` → `A6`)
 
-# 2) kiểm chuẩn tầng 1
+```bash
+# 0) Tải embedding cache đã tính sẵn (~101 MB, có kiểm SHA-256)
+python scripts/fetch_cache.py
+
+# 1) Kiểm chuẩn tầng 1
 python scripts/run_benchmark.py --manifest manifests/ucf_test.csv --ablation A4c \
     --calib-manifest manifests/ucf_calib_normal.csv --out-dir results
 
-# 3) hiệu chỉnh ngưỡng trên calib_normal (KHÔNG dùng tập test)
+# 2) Hiệu chỉnh ngưỡng trên calib_normal (KHÔNG dùng tập test)
 python scripts/calibrate_threshold.py --ablation A4c --calib-manifest manifests/ucf_calib_normal.csv
 
-# 4) tầng 2 trên các cửa sổ ứng viên
+# 3) Tầng 2 trên các cửa sổ ứng viên
 python scripts/run_verify.py --manifest manifests/ucf_test.csv --windows-dir results/windows \
     --out-dir results/verify --k 4 --verifier-model Qwen/Qwen2.5-VL-3B-Instruct
 
-# 5) dựng RunResult + cảnh báo cho dashboard
+# 4) Dựng RunResult + cảnh báo cho dashboard
 python scripts/build_results.py --manifest manifests/ucf_test.csv \
     --calib-manifest manifests/ucf_calib_normal.csv --ablation A4c --threshold 1.1686 \
     --threshold-source calib_normal --verify-dir results/verify --out-dir results/run_A4c
 
-# 6) đánh giá, hình, gọi tên
+# 5) Đánh giá, gọi tên, xuất hình
 python scripts/eval_tier2.py --manifest manifests/ucf_test.csv --verify-dir results/verify
 python scripts/eval_vlm_typing.py
 python scripts/make_figures.py
 ```
 
-Các lệnh trên đã chạy thật để sinh `results/`; số liệu trong báo cáo lấy trực tiếp từ các file JSON đó,
-không chép tay.
+### Nhánh Weakly-Supervised MIL v3b, RAG (`C2`), Soft VLM (`C3`) & `Data_stec` (`D1`)
+
+```bash
+# Kiểm tra chống rò rỉ dữ liệu trên toàn bộ manifest/split
+python scripts/check_leakage.py --check-all
+
+# Huấn luyện & đánh giá Temporal MIL v3b (C1), RAG (C2), Soft VLM (C3), Data_stec (D1)
+python scripts/train_temporal_mil.py --help
+python scripts/eval_temporal_mil.py --help
+python scripts/eval_c2_rag.py --help
+python scripts/eval_c3_soft_vlm.py --help
+python scripts/eval_datastec.py --help
+
+# Sinh 4 hình báo cáo cho Chương 4c (06..09 trong results/figures/)
+python scripts/make_v3b_figures.py
+```
 
 ## Báo cáo và tài liệu
 
-- `report/README.md` — cấu trúc báo cáo, trạng thái từng chương, lệnh xuất PDF/DOCX bằng pandoc.
+- `report/README.md` — cấu trúc báo cáo, trạng thái từng chương, lệnh xuất PDF/DOCX bằng Pandoc.
+- `report/04-thuc-nghiem.md` — thực nghiệm zero-shot (`A0`–`A6`), typing và chỉ số vận hành.
+- `report/04c-v3b-and-datastec.md` — kết quả MIL v3b, XD-Violence, chẩn đoán theo lớp và `Data_stec` `D1`.
 - `notes/a6-protocol.md` — giao thức đánh giá tầng 2, commit **trước** khi có verdict.
 - `notes/a6-handcheck.md` — kiểm tay 20 cửa sổ (precision 6/10, mẫu nhỏ, không kiểm được bỏ sót).
 - `notes/a7-fp-analysis.md` — phân tích 5 lost true positive và 1 báo động giả sống sót.
