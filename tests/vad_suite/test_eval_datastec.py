@@ -172,3 +172,29 @@ def test_attention_pool_and_prototype_features_focus_on_anomaly_peak():
     assert np.isfinite(pfeat).all()
     assert pfeat[1] == pytest.approx(1.0, abs=1e-5)  # max sim to class 1
     assert pfeat[4] > 0.5  # mil-weighted sim to class 1
+
+
+def test_cross_validate_datastec_head_handles_tiny_classes():
+    from scripts.eval_datastec import cross_validate_datastec_head
+
+    rng = np.random.default_rng(42)
+    # Class C has only 2 samples (< 5 folds)
+    x_a = rng.normal(loc=2.0, size=(20, 16)).astype(np.float32)
+    x_b = rng.normal(loc=-2.0, size=(15, 16)).astype(np.float32)
+    x_c = rng.normal(loc=0.0, size=(2, 16)).astype(np.float32)
+    feats = np.vstack([x_a, x_b, x_c])
+    labels = ["Stealing"] * 20 + ["Normal"] * 15 + ["Unauthorized_Access"] * 2
+
+    res = cross_validate_datastec_head(feats, labels, n_splits=5, epochs=15, seed=42, device="cpu")
+    assert res["n_splits"] == 5
+    assert res["n_evaluated"] == 37
+    assert set(res["oof_per_class"].keys()) == {"Stealing", "Normal", "Unauthorized_Access"}
+    assert res["oof_per_class"]["Unauthorized_Access"]["support"] == 2
+    assert res["oof_accuracy"] > 0.7
+
+    # Also handle a 1-sample class without crashing
+    feats_1 = np.vstack([feats, rng.normal(loc=5.0, size=(1, 16)).astype(np.float32)])
+    labels_1 = labels + ["Fire_Leak_Damage"]
+    res_1 = cross_validate_datastec_head(feats_1, labels_1, n_splits=5, epochs=10, seed=42, device="cpu")
+    assert res_1["n_evaluated"] == 38
+    assert res_1["oof_per_class"]["Fire_Leak_Damage"]["support"] == 1

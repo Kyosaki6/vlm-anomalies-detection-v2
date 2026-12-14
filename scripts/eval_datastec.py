@@ -363,6 +363,126 @@ def train_datastec_multiclass_head(
     }
 
 
+def cross_validate_datastec_head(
+    features: np.ndarray,
+    labels: list[str],
+    n_splits: int = 5,
+    epochs: int = 80,
+    lr: float = 1e-3,
+    seed: int = 42,
+    device: torch.device | str = "cpu",
+) -> dict[str, Any]:
+    """Stratified k-fold out-of-fold evaluation for DataStecMultiClassHead.
+
+    Handles tiny classes (support < n_splits) by assigning each class's shuffled
+    indices round-robin across folds and aggregating OOF predictions globally.
+    """
+    if n_splits < 2:
+        raise ValueError(f"n_splits must be >= 2, got {n_splits}")
+    feats = np.asarray(features, dtype=np.float32)
+    if feats.ndim != 2 or feats.shape[0] != len(labels):
+        raise ValueError(f"features shape {feats.shape} incompatible with {len(labels)} labels")
+
+    classes = sorted(set(labels))
+    if len(classes) < 2:
+        return {
+            "n_splits": int(n_splits),
+            "n_evaluated": 0,
+            "classes": classes,
+            "oof_accuracy": 0.0,
+            "oof_macro_f1": 0.0,
+            "oof_per_class": {},
+            "reason": f"Need >= 2 classes, got {classes}",
+        }
+
+    cls_to_idx = {c: i for i, c in enumerate(classes)}
+    y_all = np.array([cls_to_idx[c] for c in labels], dtype=np.int64)
+    n_samples = len(labels)
+    feat_dim = int(feats.shape[1])
+
+    rng = np.random.default_rng(seed)
+    folds: list[list[int]] = [[] for _ in range(n_splits)]
+    for c_idx in range(len(classes)):
+        idxs = np.where(y_all == c_idx)[0]
+        rng.shuffle(idxs)
+        for pos, sample_idx in enumerate(idxs):
+            folds[pos % n_splits].append(int(sample_idx))
+
+    dev = torch.device(device)
+    oof_preds = np.full(n_samples, -1, dtype=np.int64)
+    evaluated_mask = np.zeros(n_samples, dtype=bool)
+
+    for fold_id in range(n_splits):
+        val_idx = folds[fold_id]
+        if not val_idx:
+            continue
+        val_set = set(val_idx)
+        tr_idx = [i for i in range(n_samples) if i not in val_set]
+        if not tr_idx:
+            continue
+
+        torch.manual_seed(seed + fold_id)
+        x_tr = torch.from_numpy(feats[tr_idx]).to(dev)
+        y_tr = torch.from_numpy(y_all[tr_idx]).to(dev)
+        x_va = torch.from_numpy(feats[val_idx]).to(dev)
+
+        head = DataStecMultiClassHead(feat_dim=feat_dim, num_classes=len(classes)).to(dev)
+        opt = torch.optim.AdamW(head.parameters(), lr=lr, weight_decay=1e-2)
+        sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs))
+
+        counts = np.bincount(y_all[tr_idx], minlength=len(classes)).astype(np.float32)
+        inv_w = len(tr_idx) / (len(classes) * np.maximum(counts, 1.0))
+        inv_w = np.clip(inv_w, 0.5, 10.0)
+        loss_fn = nn.CrossEntropyLoss(weight=torch.from_numpy(inv_w).to(dev))
+
+        head.train()
+        for _ in range(epochs):
+            opt.zero_grad(set_to_none=True)
+            loss = loss_fn(head(x_tr), y_tr)
+            loss.backward()
+            opt.step()
+            sched.step()
+
+        head.eval()
+        with torch.no_grad():
+            preds_np = head(x_va).argmax(dim=-1).cpu().numpy()
+        oof_preds[val_idx] = preds_np
+        evaluated_mask[val_idx] = True
+
+    eval_idx = np.where(evaluated_mask)[0]
+    y_eval = y_all[eval_idx]
+    p_eval = oof_preds[eval_idx]
+    oof_acc = float((p_eval == y_eval).mean()) if len(eval_idx) > 0 else 0.0
+
+    f1s: list[float] = []
+    oof_per_class: dict[str, dict[str, Any]] = {}
+    for c_name, c_idx in cls_to_idx.items():
+        tp = int(((p_eval == c_idx) & (y_eval == c_idx)).sum())
+        fp = int(((p_eval == c_idx) & (y_eval != c_idx)).sum())
+        fn = int(((p_eval != c_idx) & (y_eval == c_idx)).sum())
+        support = int((y_eval == c_idx).sum())
+        prec = tp / (tp + fp) if (tp + fp) > 0 else 0.0
+        rec = tp / (tp + fn) if (tp + fn) > 0 else 0.0
+        f1 = (2 * prec * rec / (prec + rec)) if (prec + rec) > 0 else 0.0
+        if support > 0:
+            f1s.append(f1)
+        oof_per_class[c_name] = {
+            "support": support,
+            "precision": round(prec, 4),
+            "recall": round(rec, 4),
+            "f1": round(f1, 4),
+        }
+
+    return {
+        "n_splits": int(n_splits),
+        "n_evaluated": int(len(eval_idx)),
+        "classes": classes,
+        "oof_accuracy": round(oof_acc, 4),
+        "oof_macro_f1": round(float(np.mean(f1s)) if f1s else 0.0, 4),
+        "oof_per_class": oof_per_class,
+    }
+
+
 def evaluate_datastec(
     manifest_path: str | Path,
     checkpoint_path: str | Path,
@@ -376,6 +496,7 @@ def evaluate_datastec(
     head_out: Path | None = None,
     use_text_prototypes: bool = False,
     proto_embs: np.ndarray | None = None,
+    cv_folds: int = 5,
     device: str | None = None,
     seed: int = 42,
 ) -> dict[str, Any]:
@@ -453,6 +574,11 @@ def evaluate_datastec(
         head_res = train_datastec_multiclass_head(
             feat_mat, mapped_labels, seed=seed, device=dev, save_path=head_out
         )
+        if cv_folds >= 2:
+            cv_res = cross_validate_datastec_head(
+                feat_mat, mapped_labels, n_splits=cv_folds, seed=seed, device=dev
+            )
+            head_res[f"cv_{cv_folds}fold"] = cv_res
 
     return {
         "dataset": "Data_stec",
@@ -487,6 +613,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--threshold", type=float, default=0.5)
     p.add_argument("--train-head", action="store_true")
     p.add_argument("--use-text-prototypes", action="store_true")
+    p.add_argument("--cv-folds", type=int, default=5, help="Stratified k-fold CV (0 disables CV)")
     p.add_argument("--head-out", default="checkpoints/datastec_multiclass_head.pt")
     p.add_argument("--device", default=None)
     p.add_argument("--seed", type=int, default=42)
@@ -503,6 +630,7 @@ def main(argv: list[str] | None = None) -> int:
         train_head=args.train_head,
         head_out=Path(args.head_out) if args.train_head else None,
         use_text_prototypes=args.use_text_prototypes,
+        cv_folds=args.cv_folds,
         device=args.device,
         seed=args.seed,
     )
