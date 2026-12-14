@@ -248,6 +248,80 @@ def build_stec_text_prototypes(
     return np.stack(proto_rows, axis=0).astype(np.float32)
 
 
+def load_external_labels(csv_path: str | Path) -> dict[str, str]:
+    """Load external video_id -> canonical S-TEC event_type overrides from CSV (UTF-8-SIG).
+
+    Validates canonical S-TEC class names and rejects empty IDs or conflicting duplicate rows.
+    """
+    valid_classes = set(STEC_CLASS_PROMPTS.keys())
+    out: dict[str, str] = {}
+    with open(csv_path, newline="", encoding="utf-8-sig") as f:
+        reader = csv.DictReader(f)
+        if not reader.fieldnames or "video_id" not in reader.fieldnames or "event_type" not in reader.fieldnames:
+            raise ValueError(f"External labels CSV must have columns 'video_id,event_type', got {reader.fieldnames}")
+        for line_no, row in enumerate(reader, start=2):
+            vid = (row.get("video_id") or "").strip()
+            ev = (row.get("event_type") or "").strip()
+            if not vid:
+                raise ValueError(f"Empty video_id at line {line_no} in {csv_path}")
+            if ev not in valid_classes:
+                raise ValueError(f"Unknown event_type {ev!r} for video_id={vid!r} at line {line_no}")
+            if vid in out and out[vid] != ev:
+                raise ValueError(
+                    f"Conflicting duplicate labels for video_id={vid!r}: {out[vid]!r} vs {ev!r} at line {line_no}"
+                )
+            out[vid] = ev
+    return out
+
+
+def _softmax_rows(logits: np.ndarray) -> np.ndarray:
+    shifted = logits - np.max(logits, axis=-1, keepdims=True)
+    exps = np.exp(shifted)
+    return exps / np.sum(exps, axis=-1, keepdims=True)
+
+
+def predict_with_prototype_shrinkage(
+    mlp_logits: np.ndarray,
+    proto_sim: np.ndarray,
+    train_counts: np.ndarray,
+    low_shot_threshold: int = 5,
+    proto_alpha: float = 0.7,
+    proto_temp: float = 0.07,
+) -> np.ndarray:
+    """Blend MLP softmax probabilities with temperature-scaled prototype scores for low-shot classes.
+
+    Only classes with strictly fewer than ``low_shot_threshold`` training samples are shrunk
+    toward their SigLIP 2 text prototype probability; high-support classes keep pure MLP scores.
+    """
+    logits = np.asarray(mlp_logits, dtype=np.float64)
+    psim = np.asarray(proto_sim, dtype=np.float64)
+    counts = np.asarray(train_counts, dtype=np.int64).reshape(-1)
+    if logits.ndim != 2 or psim.shape != logits.shape:
+        raise ValueError(f"Shape mismatch: mlp_logits={logits.shape}, proto_sim={psim.shape}")
+    if counts.shape[0] != logits.shape[1]:
+        raise ValueError(f"train_counts length {counts.shape[0]} != num_classes {logits.shape[1]}")
+    if not (np.isfinite(logits).all() and np.isfinite(psim).all()):
+        raise ValueError("mlp_logits and proto_sim must be finite")
+    if low_shot_threshold < 0:
+        raise ValueError(f"low_shot_threshold must be >= 0, got {low_shot_threshold}")
+    if not (math.isfinite(proto_alpha) and 0.0 <= proto_alpha <= 1.0):
+        raise ValueError(f"proto_alpha must be in [0, 1], got {proto_alpha}")
+    if not (math.isfinite(proto_temp) and proto_temp > 0.0):
+        raise ValueError(f"proto_temp must be > 0, got {proto_temp}")
+
+    if logits.shape[0] == 0:
+        return np.empty(0, dtype=np.int64)
+    low_mask = counts < low_shot_threshold
+    if proto_alpha == 0.0 or not low_mask.any():
+        return np.argmax(logits, axis=-1).astype(np.int64)
+
+    p_mlp = _softmax_rows(logits)
+    p_proto = _softmax_rows(psim / proto_temp)
+    blended = p_mlp.copy()
+    blended[:, low_mask] = (1.0 - proto_alpha) * p_mlp[:, low_mask] + proto_alpha * p_proto[:, low_mask]
+    return np.argmax(blended, axis=-1).astype(np.int64)
+
+
 def train_datastec_multiclass_head(
     features: np.ndarray,
     labels: list[str],
@@ -373,6 +447,11 @@ def cross_validate_datastec_head(
     lr: float = 1e-3,
     seed: int = 42,
     device: torch.device | str = "cpu",
+    proto_sims: np.ndarray | None = None,
+    proto_classes: list[str] | None = None,
+    low_shot_threshold: int = 5,
+    low_shot_proto_alpha: float = 0.0,
+    proto_temp: float = 0.07,
 ) -> dict[str, Any]:
     """Stratified k-fold out-of-fold evaluation for DataStecMultiClassHead.
 
@@ -401,6 +480,20 @@ def cross_validate_datastec_head(
     y_all = np.array([cls_to_idx[c] for c in labels], dtype=np.int64)
     n_samples = len(labels)
     feat_dim = int(feats.shape[1])
+
+    aligned_proto_sims: np.ndarray | None = None
+    if proto_sims is not None and low_shot_proto_alpha > 0.0:
+        ps = np.asarray(proto_sims, dtype=np.float32)
+        p_names = proto_classes if proto_classes is not None else classes
+        if ps.ndim != 2 or ps.shape[0] != n_samples or ps.shape[1] != len(p_names):
+            raise ValueError(
+                f"proto_sims shape {ps.shape} incompatible with n_samples={n_samples}, proto_classes={len(p_names)}"
+            )
+        p_idx = {name: idx for idx, name in enumerate(p_names)}
+        aligned_proto_sims = np.full((n_samples, len(classes)), -1.0, dtype=np.float32)
+        for c_i, c_name in enumerate(classes):
+            if c_name in p_idx:
+                aligned_proto_sims[:, c_i] = ps[:, p_idx[c_name]]
 
     rng = np.random.default_rng(seed)
     folds: list[list[int]] = [[] for _ in range(n_splits)]
@@ -449,7 +542,18 @@ def cross_validate_datastec_head(
 
         head.eval()
         with torch.no_grad():
-            preds_np = head(x_va).argmax(dim=-1).cpu().numpy()
+            logits_np = head(x_va).cpu().numpy()
+        if aligned_proto_sims is not None:
+            preds_np = predict_with_prototype_shrinkage(
+                logits_np,
+                aligned_proto_sims[val_idx],
+                train_counts=counts.astype(np.int64),
+                low_shot_threshold=low_shot_threshold,
+                proto_alpha=low_shot_proto_alpha,
+                proto_temp=proto_temp,
+            )
+        else:
+            preds_np = np.argmax(logits_np, axis=-1)
         oof_preds[val_idx] = preds_np
         evaluated_mask[val_idx] = True
 
@@ -502,11 +606,17 @@ def evaluate_datastec(
     proto_embs: np.ndarray | None = None,
     cv_folds: int = 5,
     exclude_unknown: bool = False,
+    external_labels_path: str | Path | None = None,
+    low_shot_proto_alpha: float = 0.0,
+    low_shot_threshold: int = 5,
+    proto_temp: float = 0.07,
     device: str | None = None,
     seed: int = 42,
 ) -> dict[str, Any]:
     """Run zero-shot TemporalMIL + S-TEC GraphRAG mapping on Data_stec, plus optional multi-class head."""
     t0 = time.time()
+    if not (math.isfinite(low_shot_proto_alpha) and 0.0 <= low_shot_proto_alpha <= 1.0):
+        raise ValueError(f"low_shot_proto_alpha must be in [0, 1], got {low_shot_proto_alpha}")
     dev = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
     model, ckpt_cfg = load_mil_checkpoint(checkpoint_path, device=dev)
     mid = model_id or str(ckpt_cfg.get("model_id", "google/siglip2-so400m-patch14-384"))
@@ -516,6 +626,11 @@ def evaluate_datastec(
     active_protos: np.ndarray | None = proto_embs
     if active_protos is None and use_text_prototypes:
         active_protos = build_stec_text_prototypes(model_id=mid, device=dev)
+    if low_shot_proto_alpha > 0.0 and active_protos is None:
+        raise ValueError("low_shot_proto_alpha > 0 requires use_text_prototypes=True or proto_embs")
+
+    ext_labels = load_external_labels(external_labels_path) if external_labels_path is not None else {}
+    proto_names = sorted(STEC_CLASS_PROMPTS.keys())
 
     grag = SurveillanceGraphRAG()
     with open(manifest_path, newline="", encoding="utf-8-sig") as f:
@@ -525,8 +640,10 @@ def evaluate_datastec(
     video_is_anom: list[bool] = []
     per_category_scores: dict[str, list[float]] = defaultdict(list)
     pooled_feats: list[np.ndarray] = []
+    proto_attn_sims: list[np.ndarray] = []
     mapped_labels: list[str] = []
     unknown_folders: Counter[str] = Counter()
+    external_labels_applied = 0
     flagged_count = 0
     skipped = 0
 
@@ -542,7 +659,12 @@ def evaluate_datastec(
         vid_score = float(np.sort(probs)[-k:].mean())
 
         raw_folder = r.get("split") or r.get("path", "")
-        ev_label, is_anom = map_datastec_folder_to_event(raw_folder)
+        if vid in ext_labels:
+            ev_label = ext_labels[vid]
+            is_anom = ev_label != "Normal"
+            external_labels_applied += 1
+        else:
+            ev_label, is_anom = map_datastec_folder_to_event(raw_folder)
         if ev_label == "Unknown":
             unknown_folders[raw_folder] += 1
         video_scores.append(vid_score)
@@ -552,6 +674,7 @@ def evaluate_datastec(
         if active_protos is not None:
             pfeat = compute_prototype_features(embs, probs, active_protos)
             feat = np.concatenate([feat, pfeat], axis=0).astype(np.float32)
+            proto_attn_sims.append(pfeat[len(proto_names):])
         pooled_feats.append(feat)
         mapped_labels.append(ev_label)
         if vid_score >= threshold:
@@ -576,10 +699,13 @@ def evaluate_datastec(
     head_res = None
     if train_head:
         feat_mat = np.stack(pooled_feats, axis=0)
+        proto_mat = np.stack(proto_attn_sims, axis=0) if proto_attn_sims else None
         head_labels = mapped_labels
         if exclude_unknown:
             keep_idx = [i for i, lbl in enumerate(mapped_labels) if lbl != "Unknown"]
             feat_mat = feat_mat[keep_idx]
+            if proto_mat is not None:
+                proto_mat = proto_mat[keep_idx]
             head_labels = [mapped_labels[i] for i in keep_idx]
         if len(head_labels) == 0:
             head_res = {"trained": False, "reason": "No labelled samples remaining after excluding Unknown"}
@@ -589,7 +715,16 @@ def evaluate_datastec(
             )
             if cv_folds >= 2:
                 cv_res = cross_validate_datastec_head(
-                    feat_mat, head_labels, n_splits=cv_folds, seed=seed, device=dev
+                    feat_mat,
+                    head_labels,
+                    n_splits=cv_folds,
+                    seed=seed,
+                    device=dev,
+                    proto_sims=proto_mat,
+                    proto_classes=proto_names if proto_mat is not None else None,
+                    low_shot_threshold=low_shot_threshold,
+                    low_shot_proto_alpha=low_shot_proto_alpha,
+                    proto_temp=proto_temp,
                 )
                 head_res[f"cv_{cv_folds}fold"] = cv_res
 
@@ -605,6 +740,8 @@ def evaluate_datastec(
         "threshold": threshold,
         "use_text_prototypes": bool(active_protos is not None),
         "exclude_unknown": bool(exclude_unknown),
+        "external_labels_applied": external_labels_applied,
+        "low_shot_proto_alpha": float(low_shot_proto_alpha),
         "flagged_above_threshold": flagged_count,
         "category_counts": dict(Counter(mapped_labels)),
         "unknown_folder_breakdown": dict(unknown_folders.most_common(50)),
@@ -633,6 +770,17 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Exclude unlabelled Unknown videos when training/cross-validating the multi-class head",
     )
+    p.add_argument(
+        "--external-labels",
+        default=None,
+        help="Optional CSV (video_id,event_type) overriding folder-derived labels (e.g. SmartHome Bench LLM)",
+    )
+    p.add_argument(
+        "--low-shot-proto-alpha",
+        type=float,
+        default=0.0,
+        help="Prototype shrinkage weight in [0, 1] for ultra-low-shot classes (<5 train samples per fold)",
+    )
     p.add_argument("--head-out", default="checkpoints/datastec_multiclass_head.pt")
     p.add_argument("--device", default=None)
     p.add_argument("--seed", type=int, default=42)
@@ -651,6 +799,8 @@ def main(argv: list[str] | None = None) -> int:
         use_text_prototypes=args.use_text_prototypes,
         cv_folds=args.cv_folds,
         exclude_unknown=args.exclude_unknown,
+        external_labels_path=args.external_labels,
+        low_shot_proto_alpha=args.low_shot_proto_alpha,
         device=args.device,
         seed=args.seed,
     )

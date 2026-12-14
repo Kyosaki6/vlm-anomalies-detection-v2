@@ -56,6 +56,7 @@ from vad.graph.graphrag import SurveillanceGraphRAG  # noqa: E402
 from vad.rag.store import MultimodalRAGStore, fuse_temp_rag, l2_normalize  # noqa: E402
 from vad.temporal.ops import candidate_windows, expand_to_frames  # noqa: E402
 from vad.verify.qwen3_soft import (  # noqa: E402
+    PROMPT_DOMAINS,
     Qwen3SoftVerifier,
     SoftClipVerdict,
     fuse_three_way,
@@ -142,6 +143,8 @@ def evaluate_c3_soft_vlm(
     prior: float = 0.5,
     decay_tau_s: float = 6.0,
     vlm_temp: float = 3.0,
+    vlm_weight_down: float | None = None,
+    high_conf_floor: float = 0.75,
     fusion_mode: str = "residual",
     op_threshold: float = 0.5,
     debias_beta: float = 0.5,
@@ -152,6 +155,7 @@ def evaluate_c3_soft_vlm(
     dataset: str = "ucf_crime",
     allowed_sources: list[str] | None = None,
     domain_id: int | None = None,
+    max_peaks: int = 1,
 ) -> dict[str, Any]:
     """Run C3 continuous soft VLM verification + 3-way fusion evaluation."""
     t0 = time.time()
@@ -196,7 +200,9 @@ def evaluate_c3_soft_vlm(
         verdicts: list[SoftClipVerdict] = []
 
         for w in wins:
-            plans = plan_peak_centered_clips(w, s_c2, sample_fps=sample_fps, video_duration_s=dur_s)
+            plans = plan_peak_centered_clips(
+                w, s_c2, sample_fps=sample_fps, video_duration_s=dur_s, max_peaks=max_peaks
+            )
             for plan in plans:
                 total_clips_scored += 1
                 key = f"{vid}:{plan.start_s:.3f}:{plan.end_s:.3f}"
@@ -221,6 +227,7 @@ def evaluate_c3_soft_vlm(
             s_final = fuse_vlm_residual(
                 s_c2, sample_fps=sample_fps, verdicts=verdicts,
                 vlm_weight=w3, vlm_temp=vlm_temp, decay_tau_s=decay_tau_s,
+                vlm_weight_down=vlm_weight_down, high_conf_floor=high_conf_floor,
             )
         else:
             s_vlm = project_vlm_scores_with_decay(
@@ -274,7 +281,13 @@ def evaluate_c3_soft_vlm(
         "n_frames": int(sum(len(s) for s in frame_scores_pv)),
         "clips_evaluated": total_clips_scored,
         "clips_newly_scored": newly_scored,
-        "weights": {"w1_temp": w1, "w2_rag": w2, "w3_vlm": w3},
+        "weights": {
+            "w1_temp": w1,
+            "w2_rag": w2,
+            "w3_vlm": w3,
+            "vlm_weight_down": vlm_weight_down,
+            "high_conf_floor": high_conf_floor,
+        },
         "operating_point": op,
         "elapsed_s": round(time.time() - t0, 2),
         "per_class": per_class,
@@ -292,7 +305,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--annotations", default=str(DEFAULT_ANNOTATIONS))
     p.add_argument("--dataset", default="ucf_crime", choices=["ucf_crime", "xd_violence"])
     p.add_argument("--allowed-sources", default=None, help="Comma-separated RAG source filter")
-    p.add_argument("--prompt-domain", default="cctv", choices=["cctv", "general"])
+    p.add_argument("--prompt-domain", default="cctv", choices=list(PROMPT_DOMAINS))
+    p.add_argument("--max-peaks", type=int, default=1, help="Max peak-centered clips per short candidate window")
     p.add_argument("--cache-dir", default=str(DEFAULT_CACHE_DIR))
     p.add_argument("--verdict-cache", default="results/c3_soft_verdicts.jsonl")
     p.add_argument("--out", default=str(DEFAULT_OUT))
@@ -303,6 +317,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--prior", type=float, default=0.5)
     p.add_argument("--decay-tau-s", type=float, default=6.0)
     p.add_argument("--vlm-temp", type=float, default=3.0, help="Logit temperature for soft VLM calibration")
+    p.add_argument("--vlm-weight-down", type=float, default=None, help="Asymmetric VLM suppression weight when p_cal < s_base")
+    p.add_argument("--high-conf-floor", type=float, default=0.75, help="Tier-1 score floor above which VLM suppression is attenuated")
     p.add_argument("--fusion-mode", default="residual", choices=["residual", "three_way"])
     p.add_argument("--n-bootstraps", type=int, default=1000)
     p.add_argument("--seed", type=int, default=42)
@@ -357,6 +373,8 @@ def main(argv: list[str] | None = None) -> int:
         prior=args.prior,
         decay_tau_s=args.decay_tau_s,
         vlm_temp=args.vlm_temp,
+        vlm_weight_down=args.vlm_weight_down,
+        high_conf_floor=args.high_conf_floor,
         fusion_mode=args.fusion_mode,
         op_threshold=args.op_threshold,
         debias_beta=beta,
@@ -366,6 +384,7 @@ def main(argv: list[str] | None = None) -> int:
         dataset=args.dataset,
         allowed_sources=allowed,
         domain_id=domain_id,
+        max_peaks=args.max_peaks,
     )
     res["commit"] = _git_commit()
     res["timestamp"] = datetime.now(timezone.utc).isoformat(timespec="seconds")

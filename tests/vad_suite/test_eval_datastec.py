@@ -338,3 +338,136 @@ def test_evaluate_datastec_exclude_unknown_filters_multiclass_head(tmp_path: Pat
     assert "Unknown" not in payload["multiclass_head"]["classes"]
     assert payload["multiclass_head"]["cv_4fold"]["n_evaluated"] == 8
     assert set(payload["multiclass_head"]["cv_4fold"]["oof_per_class"].keys()) == {"Stealing", "Normal"}
+
+
+def test_predict_with_prototype_shrinkage_rescues_low_shot_without_hurting_high_shot():
+    from scripts.eval_datastec import predict_with_prototype_shrinkage
+
+    train_counts = np.array([20, 15, 2], dtype=np.int64)
+    mlp_logits = np.array(
+        [
+            [1.2, 0.8, -1.0],   # low-shot class 2 missed by MLP
+            [2.0, 0.1, -1.0],   # high-shot class 0 predicted by MLP
+        ],
+        dtype=np.float32,
+    )
+    proto_sim = np.array(
+        [
+            [0.10, 0.05, 0.45],  # aligns strongly with low-shot class 2
+            [0.10, 0.45, 0.05],  # proto favors high-shot class 1, must NOT override class 0
+        ],
+        dtype=np.float32,
+    )
+
+    # alpha=0.0 preserves exact MLP argmax
+    raw_preds = predict_with_prototype_shrinkage(
+        mlp_logits, proto_sim, train_counts, low_shot_threshold=5, proto_alpha=0.0
+    )
+    assert raw_preds.tolist() == [0, 0]
+
+    # alpha=0.7 rescues class 2 without disturbing high-shot class 0
+    shrunk_preds = predict_with_prototype_shrinkage(
+        mlp_logits, proto_sim, train_counts, low_shot_threshold=5, proto_alpha=0.7, proto_temp=0.07
+    )
+    assert shrunk_preds.tolist() == [2, 0]
+
+    with pytest.raises(ValueError, match="proto_alpha"):
+        predict_with_prototype_shrinkage(mlp_logits, proto_sim, train_counts, proto_alpha=1.5)
+
+
+def test_cross_validate_datastec_head_prototype_shrinkage_rescues_tiny_class():
+    from scripts.eval_datastec import cross_validate_datastec_head
+
+    rng = np.random.default_rng(17)
+    # 20 Stealing, 20 Normal, 3 Unauthorized_Access whose MLP features overlap with Normal
+    x_s = rng.normal(loc=2.0, scale=0.3, size=(20, 16)).astype(np.float32)
+    x_n = rng.normal(loc=-2.0, scale=0.3, size=(20, 16)).astype(np.float32)
+    x_u = rng.normal(loc=-2.0, scale=0.3, size=(3, 16)).astype(np.float32)
+    feats = np.vstack([x_s, x_n, x_u])
+    labels = ["Stealing"] * 20 + ["Normal"] * 20 + ["Unauthorized_Access"] * 3
+
+    # Alphabetical classes: ["Normal", "Stealing", "Unauthorized_Access"]
+    proto_sims = np.zeros((43, 3), dtype=np.float32)
+    proto_sims[:20, 1] = 0.5   # Stealing
+    proto_sims[20:40, 0] = 0.5  # Normal
+    proto_sims[40:, 2] = 0.6   # Unauthorized_Access strongly aligned with its text prototype
+
+    base_cv = cross_validate_datastec_head(feats, labels, n_splits=5, epochs=15, seed=42, device="cpu")
+    shrunk_cv = cross_validate_datastec_head(
+        feats,
+        labels,
+        n_splits=5,
+        epochs=15,
+        seed=42,
+        device="cpu",
+        proto_sims=proto_sims,
+        proto_classes=["Normal", "Stealing", "Unauthorized_Access"],
+        low_shot_threshold=5,
+        low_shot_proto_alpha=0.7,
+    )
+    assert shrunk_cv["oof_per_class"]["Unauthorized_Access"]["f1"] > base_cv["oof_per_class"]["Unauthorized_Access"]["f1"]
+    assert shrunk_cv["oof_per_class"]["Unauthorized_Access"]["f1"] >= 0.66
+
+
+def test_load_external_labels_overrides_unknown_and_rejects_conflicts(tmp_path: Path):
+    from scripts.eval_datastec import load_external_labels
+
+    # 1. Valid CSV with UTF-8 BOM
+    good_csv = tmp_path / "ext_labels.csv"
+    good_csv.write_text(
+        "\ufeffvideo_id,event_type\nunk_0,Stealing\nunk_1,Normal\n",
+        encoding="utf-8",
+    )
+    mapping = load_external_labels(good_csv)
+    assert mapping == {"unk_0": "Stealing", "unk_1": "Normal"}
+
+    # 2. Conflicting duplicate video_id -> ValueError
+    dup_csv = tmp_path / "dup.csv"
+    dup_csv.write_text(
+        "video_id,event_type\nunk_0,Stealing\nunk_0,Fighting\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Conflicting"):
+        load_external_labels(dup_csv)
+
+    # 3. Unknown/malformed event_type -> ValueError
+    bad_csv = tmp_path / "bad.csv"
+    bad_csv.write_text(
+        "video_id,event_type\nunk_0,MadeUpClass\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Unknown event_type"):
+        load_external_labels(bad_csv)
+
+    # 4. End-to-end override in evaluate_datastec
+    dim = 16
+    model = TemporalMILModel(in_dim=dim, hidden_dim=8, num_layers=1, num_heads=2, dropout=0.0)
+    ckpt = tmp_path / "mil.pt"
+    torch.save(
+        {
+            "state_dict": model.state_dict(),
+            "config": {
+                "in_dim": dim, "hidden_dim": 8, "num_layers": 1, "num_heads": 2, "dropout": 0.0,
+                "model_id": "fake/siglip2", "fps": 2.0, "debias_beta": 0.5,
+            },
+        },
+        ckpt,
+    )
+    cache_dir = tmp_path / "cache"
+    rng = np.random.default_rng(5)
+    rows = []
+    for vid in ("unk_0", "unk_1"):
+        save_embeddings(rng.normal(size=(6, dim)).astype(np.float32), "fake/siglip2", vid, 2.0, cache_dir)
+        rows.append({"video_id": vid, "path": "SmartHome Bench LLM/v.mp4", "dataset": "data_stec", "split": "SmartHome Bench LLM", "n_frames": "", "fps": ""})
+
+    manifest = tmp_path / "stec_ext.csv"
+    with open(manifest, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=["video_id", "path", "dataset", "split", "n_frames", "fps"])
+        w.writeheader()
+        w.writerows(rows)
+
+    res = evaluate_datastec(manifest, ckpt, cache_dir=cache_dir, external_labels_path=good_csv, device="cpu")
+    assert res["unknown_folder_breakdown"] == {}
+    assert res["category_counts"] == {"Stealing": 1, "Normal": 1}
+    assert res["n_normal"] == 1
+    assert res["n_anomalous"] == 1

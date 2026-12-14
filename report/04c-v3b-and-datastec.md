@@ -14,7 +14,8 @@ Mọi con số dưới đây được trích trực tiếp từ các tệp JSON 
 | `A6` | Zero-shot Tier-2 (Qwen2.5-VL-3B lọc cứng) | 67.90 `[58.39, 77.49]` | — | — | **0.17** | 39.70 | 49.60 | `results/ablation_A6.json` |
 | `C1_joint_replay` | Temporal MIL liên miền (trước v3b) | 85.68 `[80.91, 89.96]` | 26.53 | 68.81 | 7.32 | 91.67 | 65.99 | `results/eval_C1_joint_replay_ucf.json` |
 | `C1_v3b_replay` | Temporal MIL v3b (`motion-delta` + `FiLM` + 80/20 replay) | 87.34 `[81.98, 91.37]` | 31.27 | 68.76 | 7.49 | **93.59** | **68.21** | `results/eval_C1_v3b_replay_ucf.json` |
-| **`C3_v3b_replay`** | **MIL v3b + `Qwen3SoftVerifier` hợp nhất mềm (`cctv`)** | **89.19** `[84.93, 92.52]` | **39.45** | **73.60** | 7.49 | **93.59** | 67.86 | `results/eval_C3_v3b_replay_ucf.json` |
+| `C3_v3b_replay` | MIL v3b + `Qwen3SoftVerifier` hợp nhất mềm (`cctv`) | 89.19 `[84.93, 92.52]` | 39.45 | 73.60 | 7.49 | **93.59** | 67.86 | `results/eval_C3_v3b_replay_ucf.json` |
+| **`C3_v3b_subtle`** | **MIL v3b + `Qwen3SoftVerifier` (`cctv_subtle`, 1.953 clip)** | **89.60** `[84.92, 93.01]` | **42.08** | **75.09** (76.77 lớp) | 7.49 | **93.59** | 67.86 | `results/eval_C3_v3b_subtle_ucf.json` |
 
 ![Tiến trình AUC micro trên UCF-Crime từ Zero-Shot đến MIL v3b + Qwen3-VL](../results/figures/06_headline_progression.png){width=95%}
 
@@ -57,3 +58,21 @@ Sau khi nâng cấp `scripts/eval_datastec.py` với: (1) chuẩn hóa tên thư
 Zero-shot video AUC trên `Data_stec` tăng từ **76.79%** lên **92.95%** (`+16.16%`), và F1 5-fold OOF của `Stealing` tăng từ **31.58%** lên **83.02%** (`+51.44%`). Lớp `Unauthorized_Access` chỉ có `n = 3` video nên chưa đủ mẫu cho đầu phân loại có giám sát.
 
 ![So sánh F1 theo lớp trên Data_stec D1 trước và sau khi nâng cấp](../results/figures/09_datastec_d1_overhaul.png){width=95%}
+
+---
+
+## 4c.4. Phân tích Hợp nhất VLM Bất đối xứng và Co cụm Prototype cho Lớp ít mẫu
+
+Để xử lý trực tiếp các lớp yếu còn lại mà không vi phạm quy tắc không tinh chỉnh siêu tham số trên tập kiểm thử (zero test-set tuning), chúng tôi bổ sung hai cơ chế: (1) hợp nhất phần dư VLM bất đối xứng có ngưỡng bảo vệ độ tin cậy cao (`vlm_weight_down`, `high_conf_floor` trong `vad/verify/qwen3_soft.py`) và (2) co cụm xác suất về prototype văn bản SigLIP 2 cho các lớp có số mẫu huấn luyện `< 5` trong từng fold (`--low-shot-proto-alpha` trong `scripts/eval_datastec.py`).
+
+| Tập dữ liệu & Cấu hình | Micro AUC (%) `[95% CI]` | Micro AP (%) | Mean Class VidAUC (%) | Lớp mục tiêu (so với C1 / Sym C3) | Nguồn |
+|---|---|---:|---:|---|---|
+| **UCF-Crime `C3_v3b_subtle` (`cctv_subtle`, GPU)** | **89.60** `[84.92, 93.01]` | **42.08** | **76.77** | `Abuse`: `62.00%` → **88.66%**; `Robbery`: `75.45%` → **86.34%**; `RoadAccidents`: `72.63%` → **79.03%**; `Burglary`: `62.71%` → **67.67%**; `Shoplifting`: `61.73%` → **65.54%** | `results/eval_C3_v3b_subtle_ucf.json` |
+| **XD-Violence `C3_v3b_asym` (`w_down=0.0`, boost-only)** | **93.62** `[92.49, 94.65]` | **75.68** | **81.44** | `RoadAccidents`: `65.78%` → **71.58%** (`0.00%` vs C1; PoolAP `47.25%` → **51.69%**) | `results/eval_C3_v3b_asym_xd.json` |
+| UCF-Crime `C3_v3b_floor75` (`w_down=0.15, floor=0.75`) | 87.87 `[82.66, 91.84]` | 33.80 | 72.15 | `Burglary`: `62.71%` → **78.31%** (`-1.00%` vs C1); `Robbery`: `75.45%` → **88.05%**; `Abuse`: `62.00%` → **68.84%** | `results/eval_C3_v3b_floor75_ucf.json` |
+| UCF-Crime `C3_v3b_asym` (`w_down=0.0`, boost-only) | 87.37 `[82.04, 91.38]` | 31.28 | 70.35 | Xác nhận đóng góp chính của VLM trên UCF đến từ việc triệt giảm báo động giả (`p_cal < s_base`) | `results/eval_C3_v3b_asym_ucf.json` |
+| `Data_stec` `D1_v2_lowshot` (`alpha=0.7, T=0.07`) | 92.95 (video AUC) | — | 63.20 (6-cl OOF F1) | `Stealing` OOF F1: `0.8302` → **0.8333**; `Unauthorized_Access` (`n=3`) giữ `0.00` do độ phân tán cosine SigLIP 2 hẹp ở `T=0.07` | `results/eval_D1_v2_lowshot_datastec.json` |
+
+Kết quả chỉ ra hai phát hiện thực nghiệm quan trọng:
+1. **Trên XD-Violence**, hợp nhất bất đối xứng chỉ tăng cường (`w_down=0.0`) vượt trội toàn diện cấu hình đối xứng (`93.62%` vs `92.97%` micro AUC, `75.68%` vs `75.12%` micro AP, `81.44%` vs `79.50%` mean class VidAUC) và loại bỏ hoàn toàn suy giảm trên `RoadAccidents`, `Fighting` (`87.51%`) và `Shooting` (`80.12%`).
+2. **Trên UCF-Crime**, nâng cấp prompt tầng 2 sang `--prompt-domain cctv_subtle` lập kỷ lục mới trên cả ba chỉ số chính: **89.60%** micro AUC (`+0.41%`), **42.08%** micro AP (`+2.63%`) và **76.77%** mean-class VidAUC (`75.09%` per-video), đồng thời cải thiện mạnh tất cả các lớp kín đáo/ban đêm mục tiêu (`Abuse +26.66%`, `Robbery +10.89%`, `RoadAccidents +6.40%`, `Burglary +4.96%`, `Shoplifting +3.81%`). Ngược lại, cắt giảm hậu kỳ bằng ngưỡng `high_conf_floor=0.75` khôi phục `Burglary`/`Robbery` sát `C1` nhưng kéo giảm AUC tổng (`87.87%`) do đồng thời bảo vệ báo động giả Tier-1 có điểm cao.

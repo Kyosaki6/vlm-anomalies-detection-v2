@@ -193,3 +193,31 @@ The box was idle after XD-Violence `SigLIP 2-SO400M` 2 fps embedding extraction 
 | Verdict | **go** |
 
 Confirmed idle again before Tier-2 `C3` launches (`0%`, `44 C` before UCF-Crime `C3`; `0%`, `52 C` before XD-Violence `C3`). This go covered Tier-1 joint `TemporalMILModel` training/ablations, unified RAG KB mining, and locked `C1`/`C2`/`C3`/`D1` evaluations across UCF-Crime, XD-Violence, and `Data_stec`.
+
+## 2026-12-14 no-go
+
+Read-only check before Task 4 Step 3 (`--prompt-domain cctv_subtle` GPU re-scoring) in `docs/superpowers/plans/2026-12-14-target-weak-per-label-classes.md`.
+
+| Field | Value |
+|---|---|
+| Timestamp | 2026-12-14T16:20:09+07:00, read from the box (`date -Iseconds`) |
+| Host | `aitopatom-d4ac`, reached as `gx10@100.104.163.47` port 22 |
+| GPU util | 96% |
+| Temperature | 72 C |
+| Memory | `[N/A]` (GB10 unified memory) |
+| Resident PIDs | 1024567 `VLLM::EngineCore` 36849 MiB |
+| Verdict | **no-go** (for GPU launches; CPU-only `CUDA_VISIBLE_DEVICES=""` steps 1–2 proceeded) |
+
+Task 4 Step 3 (`cctv_subtle` GPU VLM re-scoring) stays blocked until a same-day reading shows util under 10% and zero foreign compute PIDs. Nobody kills `VLLM::EngineCore`.
+
+## 2026-12-14 evening user-approved override (alongside idle vLLM)
+
+| Field | Value |
+|---|---|
+| Timestamp | 2026-12-14T18:19:58+07:00, read from the box (`date -Iseconds`) |
+| Host | `aitopatom-d4ac`, reached as `gx10@100.104.163.47` port 22 |
+| GPU util | 0% (confirmed 0% at both 18:18:31 and 18:19:58) |
+| Temperature | 44 C |
+| Memory | `[N/A]` (GB10 unified memory). Host `free -h`: 121 GiB total, 77 GiB available |
+| Resident PIDs | 1024567 `VLLM::EngineCore` 36851 MiB (idle at 0% util) |
+| Verdict | **override-go** (explicit user approval to run `--prompt-domain cctv_subtle` ~18 GiB bf16 alongside idle vLLM) |
