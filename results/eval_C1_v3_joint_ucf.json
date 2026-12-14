@@ -1,0 +1,1920 @@
+{
+  "protocol": "micro-pooled frame-level AUC & AP, CI bootstrap over videos",
+  "dataset": "ucf_crime",
+  "auc_micro": 0.8549814572827459,
+  "frame_level_auc": 0.8549814572827459,
+  "ci_lo": 0.8005837707777445,
+  "ci_hi": 0.8971841176032224,
+  "ap_micro": 0.26075931323771817,
+  "frame_level_ap": 0.26075931323771817,
+  "ap_ci_lo": 0.18466228314680705,
+  "ap_ci_hi": 0.35702786369048584,
+  "ap_ci_95": [
+    0.18466228314680705,
+    0.35702786369048584
+  ],
+  "auc_macro_mean_per_video": 0.6788157633436226,
+  "n_videos": 290,
+  "n_videos_anomalous": 140,
+  "n_videos_normal": 150,
+  "n_frames": 1111808,
+  "n_anomalous_frames": 84331,
+  "operating_point": {
+    "threshold": 0.5,
+    "total_windows": 233,
+    "videos_with_windows": 177,
+    "n_false_alarms": 92,
+    "normal_seconds": 21630.17,
+    "fa_per_hour": 15.3119,
+    "total_incidents": 156,
+    "recalled_incidents": 149,
+    "incident_recall": 0.9551,
+    "tp_windows": 136,
+    "window_precision": 0.5837
+  },
+  "eval_params": {
+    "model_id": "google/siglip2-so400m-patch14-384",
+    "sample_fps": 2.0,
+    "debias_beta": 0.5,
+    "window_len": 256,
+    "stride": 128,
+    "ema_alpha": 1.0,
+    "median_kernel": 1,
+    "topk_window": 1,
+    "topk_k": 1,
+    "n_bootstraps": 1000,
+    "seed": 42
+  },
+  "elapsed_s": {
+    "score": 3.19,
+    "total": 15.13
+  },
+  "per_class": {
+    "Shoplifting": {
+      "n_videos": 21,
+      "mean_video_auc": 0.575092009508681,
+      "pooled_auc_with_normals": 0.8773462386838307,
+      "pooled_ap_with_normals": 0.06064301462521386
+    },
+    "Explosion": {
+      "n_videos": 21,
+      "mean_video_auc": 0.5982014056617798,
+      "pooled_auc_with_normals": 0.9074454390254779,
+      "pooled_ap_with_normals": 0.06347290963199771
+    },
+    "Fighting": {
+      "n_videos": 5,
+      "mean_video_auc": 0.615050261883239,
+      "pooled_auc_with_normals": 0.9874133847873305,
+      "pooled_ap_with_normals": 0.30891050233286005
+    },
+    "Arson": {
+      "n_videos": 9,
+      "mean_video_auc": 0.6291131086189654,
+      "pooled_auc_with_normals": 0.9576879265289773,
+      "pooled_ap_with_normals": 0.15700096788349766
+    },
+    "RoadAccidents": {
+      "n_videos": 23,
+      "mean_video_auc": 0.6466959670279792,
+      "pooled_auc_with_normals": 0.975260117555726,
+      "pooled_ap_with_normals": 0.10107076443789108
+    },
+    "Stealing": {
+      "n_videos": 5,
+      "mean_video_auc": 0.6767151045013673,
+      "pooled_auc_with_normals": 0.9842494744061774,
+      "pooled_ap_with_normals": 0.3465540138963925
+    },
+    "Assault": {
+      "n_videos": 3,
+      "mean_video_auc": 0.6876344081545883,
+      "pooled_auc_with_normals": 0.9918421441358741,
+      "pooled_ap_with_normals": 0.4554512999702662
+    },
+    "Burglary": {
+      "n_videos": 13,
+      "mean_video_auc": 0.7344840273502803,
+      "pooled_auc_with_normals": 0.945866748767908,
+      "pooled_ap_with_normals": 0.2099116788720271
+    },
+    "Vandalism": {
+      "n_videos": 5,
+      "mean_video_auc": 0.7522634827743586,
+      "pooled_auc_with_normals": 0.9762179653611536,
+      "pooled_ap_with_normals": 0.13482410104296935
+    },
+    "Shooting": {
+      "n_videos": 23,
+      "mean_video_auc": 0.7926658100108258,
+      "pooled_auc_with_normals": 0.9682352982776211,
+      "pooled_ap_with_normals": 0.2528319145814338
+    },
+    "Abuse": {
+      "n_videos": 2,
+      "mean_video_auc": 0.7943390826441068,
+      "pooled_auc_with_normals": 0.9481478602018402,
+      "pooled_ap_with_normals": 0.0060240430693431395
+    },
+    "Arrest": {
+      "n_videos": 5,
+      "mean_video_auc": 0.7979175346435496,
+      "pooled_auc_with_normals": 0.9910968421513567,
+      "pooled_ap_with_normals": 0.5371584189512145
+    },
+    "Robbery": {
+      "n_videos": 5,
+      "mean_video_auc": 0.8436201271492193,
+      "pooled_auc_with_normals": 0.9838962974218257,
+      "pooled_ap_with_normals": 0.27230749336751764
+    }
+  },
+  "per_video": [
+    {
+      "video_id": "Abuse028_x264",
+      "n_frames": 1412,
+      "n_anomalous_frames": 76,
+      "auc": 0.8802690671289001
+    },
+    {
+      "video_id": "Abuse030_x264",
+      "n_frames": 1544,
+      "n_anomalous_frames": 86,
+      "auc": 0.7084090981593135
+    },
+    {
+      "video_id": "Arrest001_x264",
+      "n_frames": 2374,
+      "n_anomalous_frames": 301,
+      "auc": 0.9338080333604178
+    },
+    {
+      "video_id": "Arrest007_x264",
+      "n_frames": 3144,
+      "n_anomalous_frames": 631,
+      "auc": 0.5633249101502614
+    },
+    {
+      "video_id": "Arrest024_x264",
+      "n_frames": 3629,
+      "n_anomalous_frames": 2101,
+      "auc": 0.8269971168055102
+    },
+    {
+      "video_id": "Arrest030_x264",
+      "n_frames": 8642,
+      "n_anomalous_frames": 1666,
+      "auc": 0.7017020110796612
+    },
+    {
+      "video_id": "Arrest039_x264",
+      "n_frames": 15835,
+      "n_anomalous_frames": 3121,
+      "auc": 0.9637556018218972
+    },
+    {
+      "video_id": "Arson007_x264",
+      "n_frames": 6252,
+      "n_anomalous_frames": 3451,
+      "auc": 0.2792780779228679
+    },
+    {
+      "video_id": "Arson009_x264",
+      "n_frames": 743,
+      "n_anomalous_frames": 96,
+      "auc": 0.4489470633693972
+    },
+    {
+      "video_id": "Arson010_x264",
+      "n_frames": 3159,
+      "n_anomalous_frames": 346,
+      "auc": 0.6110523190225399
+    },
+    {
+      "video_id": "Arson011_x264",
+      "n_frames": 1266,
+      "n_anomalous_frames": 857,
+      "auc": 0.8561479888049801
+    },
+    {
+      "video_id": "Arson016_x264",
+      "n_frames": 1795,
+      "n_anomalous_frames": 795,
+      "auc": 0.5663050314465409
+    },
+    {
+      "video_id": "Arson018_x264",
+      "n_frames": 842,
+      "n_anomalous_frames": 331,
+      "auc": 0.8443192366132398
+    },
+    {
+      "video_id": "Arson022_x264",
+      "n_frames": 8640,
+      "n_anomalous_frames": 501,
+      "auc": 0.6076376550253713
+    },
+    {
+      "video_id": "Arson035_x264",
+      "n_frames": 1437,
+      "n_anomalous_frames": 301,
+      "auc": 0.6029315427448412
+    },
+    {
+      "video_id": "Arson041_x264",
+      "n_frames": 3754,
+      "n_anomalous_frames": 1486,
+      "auc": 0.845399062620911
+    },
+    {
+      "video_id": "Assault006_x264",
+      "n_frames": 8096,
+      "n_anomalous_frames": 6911,
+      "auc": 0.3814703765232092
+    },
+    {
+      "video_id": "Assault010_x264",
+      "n_frames": 16177,
+      "n_anomalous_frames": 1022,
+      "auc": 0.9058671613161067
+    },
+    {
+      "video_id": "Assault011_x264",
+      "n_frames": 2288,
+      "n_anomalous_frames": 586,
+      "auc": 0.775565686624449
+    },
+    {
+      "video_id": "Burglary005_x264",
+      "n_frames": 7729,
+      "n_anomalous_frames": 331,
+      "auc": 0.9663553226192431
+    },
+    {
+      "video_id": "Burglary017_x264",
+      "n_frames": 2113,
+      "n_anomalous_frames": 451,
+      "auc": 0.8284905051216577
+    },
+    {
+      "video_id": "Burglary018_x264",
+      "n_frames": 1125,
+      "n_anomalous_frames": 331,
+      "auc": 0.5178072705411432
+    },
+    {
+      "video_id": "Burglary021_x264",
+      "n_frames": 1537,
+      "n_anomalous_frames": 642,
+      "auc": 0.756774395656033
+    },
+    {
+      "video_id": "Burglary024_x264",
+      "n_frames": 3605,
+      "n_anomalous_frames": 1171,
+      "auc": 0.6679593181424271
+    },
+    {
+      "video_id": "Burglary032_x264",
+      "n_frames": 15795,
+      "n_anomalous_frames": 2401,
+      "auc": 0.926134598613377
+    },
+    {
+      "video_id": "Burglary033_x264",
+      "n_frames": 1259,
+      "n_anomalous_frames": 271,
+      "auc": 0.9322982804726833
+    },
+    {
+      "video_id": "Burglary035_x264",
+      "n_frames": 4050,
+      "n_anomalous_frames": 1740,
+      "auc": 0.9232758620689655
+    },
+    {
+      "video_id": "Burglary037_x264",
+      "n_frames": 1920,
+      "n_anomalous_frames": 1412,
+      "auc": 0.7468646137717204
+    },
+    {
+      "video_id": "Burglary061_x264",
+      "n_frames": 8990,
+      "n_anomalous_frames": 1501,
+      "auc": 0.6830223746326947
+    },
+    {
+      "video_id": "Burglary076_x264",
+      "n_frames": 12923,
+      "n_anomalous_frames": 2711,
+      "auc": 0.09456753997112921
+    },
+    {
+      "video_id": "Burglary079_x264",
+      "n_frames": 14853,
+      "n_anomalous_frames": 2961,
+      "auc": 0.9939476395291497
+    },
+    {
+      "video_id": "Burglary092_x264",
+      "n_frames": 625,
+      "n_anomalous_frames": 181,
+      "auc": 0.510794634413419
+    },
+    {
+      "video_id": "Explosion002_x264",
+      "n_frames": 4013,
+      "n_anomalous_frames": 601,
+      "auc": 0.8854746778035045
+    },
+    {
+      "video_id": "Explosion004_x264",
+      "n_frames": 1902,
+      "n_anomalous_frames": 151,
+      "auc": 0.24532433689736424
+    },
+    {
+      "video_id": "Explosion007_x264",
+      "n_frames": 16289,
+      "n_anomalous_frames": 691,
+      "auc": 0.016564612072236803
+    },
+    {
+      "video_id": "Explosion008_x264",
+      "n_frames": 1748,
+      "n_anomalous_frames": 241,
+      "auc": 0.850842678840377
+    },
+    {
+      "video_id": "Explosion010_x264",
+      "n_frames": 2498,
+      "n_anomalous_frames": 796,
+      "auc": 0.6149338791489763
+    },
+    {
+      "video_id": "Explosion011_x264",
+      "n_frames": 1571,
+      "n_anomalous_frames": 151,
+      "auc": 0.6384339147467587
+    },
+    {
+      "video_id": "Explosion013_x264",
+      "n_frames": 3317,
+      "n_anomalous_frames": 451,
+      "auc": 0.6239634958679092
+    },
+    {
+      "video_id": "Explosion016_x264",
+      "n_frames": 963,
+      "n_anomalous_frames": 271,
+      "auc": 0.595231747115159
+    },
+    {
+      "video_id": "Explosion017_x264",
+      "n_frames": 1643,
+      "n_anomalous_frames": 451,
+      "auc": 0.8091917290435869
+    },
+    {
+      "video_id": "Explosion020_x264",
+      "n_frames": 1291,
+      "n_anomalous_frames": 211,
+      "auc": 0.6210198350008777
+    },
+    {
+      "video_id": "Explosion021_x264",
+      "n_frames": 782,
+      "n_anomalous_frames": 136,
+      "auc": 0.7433072300127481
+    },
+    {
+      "video_id": "Explosion022_x264",
+      "n_frames": 3594,
+      "n_anomalous_frames": 191,
+      "auc": 0.6010880451957236
+    },
+    {
+      "video_id": "Explosion025_x264",
+      "n_frames": 505,
+      "n_anomalous_frames": 161,
+      "auc": 0.9430882565361838
+    },
+    {
+      "video_id": "Explosion027_x264",
+      "n_frames": 776,
+      "n_anomalous_frames": 76,
+      "auc": 0.23633458646616542
+    },
+    {
+      "video_id": "Explosion028_x264",
+      "n_frames": 1705,
+      "n_anomalous_frames": 421,
+      "auc": 0.22993947062697478
+    },
+    {
+      "video_id": "Explosion029_x264",
+      "n_frames": 2410,
+      "n_anomalous_frames": 191,
+      "auc": 0.7428986690386925
+    },
+    {
+      "video_id": "Explosion033_x264",
+      "n_frames": 3154,
+      "n_anomalous_frames": 1985,
+      "auc": 0.9980383242151897
+    },
+    {
+      "video_id": "Explosion035_x264",
+      "n_frames": 2865,
+      "n_anomalous_frames": 101,
+      "auc": 0.15794300124657906
+    },
+    {
+      "video_id": "Explosion036_x264",
+      "n_frames": 5327,
+      "n_anomalous_frames": 121,
+      "auc": 0.55329356146595
+    },
+    {
+      "video_id": "Explosion039_x264",
+      "n_frames": 998,
+      "n_anomalous_frames": 91,
+      "auc": 0.5736518167609678
+    },
+    {
+      "video_id": "Explosion043_x264",
+      "n_frames": 7646,
+      "n_anomalous_frames": 141,
+      "auc": 0.8816656507954508
+    },
+    {
+      "video_id": "Fighting003_x264",
+      "n_frames": 3102,
+      "n_anomalous_frames": 1282,
+      "auc": 0.7588599972570331
+    },
+    {
+      "video_id": "Fighting018_x264",
+      "n_frames": 1389,
+      "n_anomalous_frames": 341,
+      "auc": 0.5551028631550671
+    },
+    {
+      "video_id": "Fighting033_x264",
+      "n_frames": 1105,
+      "n_anomalous_frames": 271,
+      "auc": 0.7531701576008566
+    },
+    {
+      "video_id": "Fighting042_x264",
+      "n_frames": 2237,
+      "n_anomalous_frames": 911,
+      "auc": 0.47923527259421883
+    },
+    {
+      "video_id": "Fighting047_x264",
+      "n_frames": 4459,
+      "n_anomalous_frames": 1631,
+      "auc": 0.5288830188090193
+    },
+    {
+      "video_id": "Normal_Videos_003_x264",
+      "n_frames": 2822,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_006_x264",
+      "n_frames": 450,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_010_x264",
+      "n_frames": 1053,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_014_x264",
+      "n_frames": 1499,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_015_x264",
+      "n_frames": 480,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_018_x264",
+      "n_frames": 1181,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_019_x264",
+      "n_frames": 2843,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_024_x264",
+      "n_frames": 1076,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_025_x264",
+      "n_frames": 602,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_027_x264",
+      "n_frames": 4922,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_033_x264",
+      "n_frames": 1680,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_034_x264",
+      "n_frames": 1318,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_041_x264",
+      "n_frames": 1269,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_042_x264",
+      "n_frames": 3154,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_048_x264",
+      "n_frames": 1650,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_050_x264",
+      "n_frames": 4198,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_051_x264",
+      "n_frames": 2358,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_056_x264",
+      "n_frames": 1572,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_059_x264",
+      "n_frames": 1835,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_063_x264",
+      "n_frames": 355,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_067_x264",
+      "n_frames": 1068,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_070_x264",
+      "n_frames": 993,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_100_x264",
+      "n_frames": 627,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_129_x264",
+      "n_frames": 467,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_150_x264",
+      "n_frames": 864,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_168_x264",
+      "n_frames": 1740,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_175_x264",
+      "n_frames": 8847,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_182_x264",
+      "n_frames": 4094,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_189_x264",
+      "n_frames": 737,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_196_x264",
+      "n_frames": 2004,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_203_x264",
+      "n_frames": 2571,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_210_x264",
+      "n_frames": 5408,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_217_x264",
+      "n_frames": 1817,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_224_x264",
+      "n_frames": 6958,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_246_x264",
+      "n_frames": 4993,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_247_x264",
+      "n_frames": 8211,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_248_x264",
+      "n_frames": 1140,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_251_x264",
+      "n_frames": 405,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_289_x264",
+      "n_frames": 863,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_310_x264",
+      "n_frames": 2518,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_312_x264",
+      "n_frames": 1261,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_317_x264",
+      "n_frames": 929,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_345_x264",
+      "n_frames": 209,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_352_x264",
+      "n_frames": 5403,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_360_x264",
+      "n_frames": 984,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_365_x264",
+      "n_frames": 6626,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_401_x264",
+      "n_frames": 1626,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_417_x264",
+      "n_frames": 1077,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_439_x264",
+      "n_frames": 4226,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_452_x264",
+      "n_frames": 443,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_453_x264",
+      "n_frames": 5322,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_478_x264",
+      "n_frames": 4502,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_576_x264",
+      "n_frames": 11275,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_597_x264",
+      "n_frames": 2229,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_603_x264",
+      "n_frames": 3277,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_606_x264",
+      "n_frames": 1233,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_621_x264",
+      "n_frames": 4802,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_634_x264",
+      "n_frames": 13459,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_641_x264",
+      "n_frames": 3600,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_656_x264",
+      "n_frames": 1815,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_686_x264",
+      "n_frames": 2410,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_696_x264",
+      "n_frames": 3625,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_702_x264",
+      "n_frames": 2523,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_704_x264",
+      "n_frames": 1694,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_710_x264",
+      "n_frames": 1797,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_717_x264",
+      "n_frames": 1255,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_722_x264",
+      "n_frames": 8731,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_725_x264",
+      "n_frames": 920,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_745_x264",
+      "n_frames": 305,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_758_x264",
+      "n_frames": 1589,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_778_x264",
+      "n_frames": 1262,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_780_x264",
+      "n_frames": 2021,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_781_x264",
+      "n_frames": 3975,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_782_x264",
+      "n_frames": 5543,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_783_x264",
+      "n_frames": 9590,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_798_x264",
+      "n_frames": 6001,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_801_x264",
+      "n_frames": 2744,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_828_x264",
+      "n_frames": 930,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_831_x264",
+      "n_frames": 448,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_866_x264",
+      "n_frames": 1198,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_867_x264",
+      "n_frames": 624,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_868_x264",
+      "n_frames": 2401,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_869_x264",
+      "n_frames": 2401,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_870_x264",
+      "n_frames": 601,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_871_x264",
+      "n_frames": 4358,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_872_x264",
+      "n_frames": 530,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_873_x264",
+      "n_frames": 1799,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_874_x264",
+      "n_frames": 4226,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_875_x264",
+      "n_frames": 2565,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_876_x264",
+      "n_frames": 351,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_877_x264",
+      "n_frames": 10025,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_878_x264",
+      "n_frames": 265,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_879_x264",
+      "n_frames": 1143,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_880_x264",
+      "n_frames": 18054,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_881_x264",
+      "n_frames": 224,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_882_x264",
+      "n_frames": 1654,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_883_x264",
+      "n_frames": 326,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_884_x264",
+      "n_frames": 9029,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_885_x264",
+      "n_frames": 474,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_886_x264",
+      "n_frames": 2747,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_887_x264",
+      "n_frames": 7630,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_888_x264",
+      "n_frames": 574,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_889_x264",
+      "n_frames": 314,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_890_x264",
+      "n_frames": 3579,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_891_x264",
+      "n_frames": 1800,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_892_x264",
+      "n_frames": 1770,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_893_x264",
+      "n_frames": 6374,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_894_x264",
+      "n_frames": 2575,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_895_x264",
+      "n_frames": 3030,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_896_x264",
+      "n_frames": 2303,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_897_x264",
+      "n_frames": 875,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_898_x264",
+      "n_frames": 1005,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_899_x264",
+      "n_frames": 1380,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_900_x264",
+      "n_frames": 1455,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_901_x264",
+      "n_frames": 1170,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_902_x264",
+      "n_frames": 1384,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_903_x264",
+      "n_frames": 790,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_904_x264",
+      "n_frames": 908,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_905_x264",
+      "n_frames": 1196,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_906_x264",
+      "n_frames": 676,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_907_x264",
+      "n_frames": 598,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_908_x264",
+      "n_frames": 889,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_909_x264",
+      "n_frames": 870,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_910_x264",
+      "n_frames": 567,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_911_x264",
+      "n_frames": 776,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_912_x264",
+      "n_frames": 746,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_913_x264",
+      "n_frames": 609,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_914_x264",
+      "n_frames": 880,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_915_x264",
+      "n_frames": 1245,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_923_x264",
+      "n_frames": 18224,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_924_x264",
+      "n_frames": 107997,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_925_x264",
+      "n_frames": 7726,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_926_x264",
+      "n_frames": 1796,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_927_x264",
+      "n_frames": 1633,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_928_x264",
+      "n_frames": 918,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_929_x264",
+      "n_frames": 924,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_930_x264",
+      "n_frames": 3187,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_931_x264",
+      "n_frames": 1765,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_932_x264",
+      "n_frames": 1784,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_933_x264",
+      "n_frames": 1771,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_934_x264",
+      "n_frames": 1765,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_935_x264",
+      "n_frames": 107994,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_936_x264",
+      "n_frames": 1150,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_937_x264",
+      "n_frames": 1150,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_938_x264",
+      "n_frames": 4827,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_939_x264",
+      "n_frames": 801,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_940_x264",
+      "n_frames": 36017,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_941_x264",
+      "n_frames": 2020,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_943_x264",
+      "n_frames": 1020,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "Normal_Videos_944_x264",
+      "n_frames": 7170,
+      "n_anomalous_frames": 0,
+      "auc": null
+    },
+    {
+      "video_id": "RoadAccidents001_x264",
+      "n_frames": 1366,
+      "n_anomalous_frames": 91,
+      "auc": 0.6350398620986857
+    },
+    {
+      "video_id": "RoadAccidents002_x264",
+      "n_frames": 347,
+      "n_anomalous_frames": 61,
+      "auc": 0.998624326493179
+    },
+    {
+      "video_id": "RoadAccidents004_x264",
+      "n_frames": 389,
+      "n_anomalous_frames": 50,
+      "auc": 0.8884955752212389
+    },
+    {
+      "video_id": "RoadAccidents009_x264",
+      "n_frames": 918,
+      "n_anomalous_frames": 31,
+      "auc": 0.24791795468596575
+    },
+    {
+      "video_id": "RoadAccidents010_x264",
+      "n_frames": 528,
+      "n_anomalous_frames": 41,
+      "auc": 0.9418039765613262
+    },
+    {
+      "video_id": "RoadAccidents011_x264",
+      "n_frames": 2159,
+      "n_anomalous_frames": 41,
+      "auc": 0.34104884958198023
+    },
+    {
+      "video_id": "RoadAccidents012_x264",
+      "n_frames": 468,
+      "n_anomalous_frames": 141,
+      "auc": 0.9365606090181534
+    },
+    {
+      "video_id": "RoadAccidents016_x264",
+      "n_frames": 2192,
+      "n_anomalous_frames": 191,
+      "auc": 0.7616976851888192
+    },
+    {
+      "video_id": "RoadAccidents017_x264",
+      "n_frames": 243,
+      "n_anomalous_frames": 71,
+      "auc": 0.736570586308549
+    },
+    {
+      "video_id": "RoadAccidents019_x264",
+      "n_frames": 1314,
+      "n_anomalous_frames": 151,
+      "auc": 0.6889979671208851
+    },
+    {
+      "video_id": "RoadAccidents020_x264",
+      "n_frames": 1773,
+      "n_anomalous_frames": 121,
+      "auc": 0.6043363416244772
+    },
+    {
+      "video_id": "RoadAccidents021_x264",
+      "n_frames": 155,
+      "n_anomalous_frames": 61,
+      "auc": 0.7127659574468085
+    },
+    {
+      "video_id": "RoadAccidents022_x264",
+      "n_frames": 716,
+      "n_anomalous_frames": 101,
+      "auc": 0.618079368912501
+    },
+    {
+      "video_id": "RoadAccidents121_x264",
+      "n_frames": 1835,
+      "n_anomalous_frames": 61,
+      "auc": 0.49759735339235217
+    },
+    {
+      "video_id": "RoadAccidents122_x264",
+      "n_frames": 647,
+      "n_anomalous_frames": 61,
+      "auc": 0.5617131986795726
+    },
+    {
+      "video_id": "RoadAccidents123_x264",
+      "n_frames": 1005,
+      "n_anomalous_frames": 81,
+      "auc": 0.6129349046015713
+    },
+    {
+      "video_id": "RoadAccidents124_x264",
+      "n_frames": 1495,
+      "n_anomalous_frames": 171,
+      "auc": 0.2516938746665253
+    },
+    {
+      "video_id": "RoadAccidents125_x264",
+      "n_frames": 1771,
+      "n_anomalous_frames": 111,
+      "auc": 0.5863073917290785
+    },
+    {
+      "video_id": "RoadAccidents127_x264",
+      "n_frames": 2580,
+      "n_anomalous_frames": 141,
+      "auc": 0.7630786946167334
+    },
+    {
+      "video_id": "RoadAccidents128_x264",
+      "n_frames": 565,
+      "n_anomalous_frames": 111,
+      "auc": 0.45490534587450887
+    },
+    {
+      "video_id": "RoadAccidents131_x264",
+      "n_frames": 1524,
+      "n_anomalous_frames": 61,
+      "auc": 0.8473045504969577
+    },
+    {
+      "video_id": "RoadAccidents132_x264",
+      "n_frames": 1862,
+      "n_anomalous_frames": 101,
+      "auc": 0.5236617358499053
+    },
+    {
+      "video_id": "RoadAccidents133_x264",
+      "n_frames": 673,
+      "n_anomalous_frames": 181,
+      "auc": 0.6628711314737457
+    },
+    {
+      "video_id": "Robbery048_x264",
+      "n_frames": 1409,
+      "n_anomalous_frames": 481,
+      "auc": 0.900850867445695
+    },
+    {
+      "video_id": "Robbery050_x264",
+      "n_frames": 1701,
+      "n_anomalous_frames": 916,
+      "auc": 0.8053507356826969
+    },
+    {
+      "video_id": "Robbery102_x264",
+      "n_frames": 1827,
+      "n_anomalous_frames": 481,
+      "auc": 0.9146937256149738
+    },
+    {
+      "video_id": "Robbery106_x264",
+      "n_frames": 1197,
+      "n_anomalous_frames": 121,
+      "auc": 0.8709100125963931
+    },
+    {
+      "video_id": "Robbery137_x264",
+      "n_frames": 2193,
+      "n_anomalous_frames": 1816,
+      "auc": 0.726295294406338
+    },
+    {
+      "video_id": "Shooting002_x264",
+      "n_frames": 1206,
+      "n_anomalous_frames": 81,
+      "auc": 0.8142716049382716
+    },
+    {
+      "video_id": "Shooting004_x264",
+      "n_frames": 1793,
+      "n_anomalous_frames": 161,
+      "auc": 0.9340652021678236
+    },
+    {
+      "video_id": "Shooting007_x264",
+      "n_frames": 1430,
+      "n_anomalous_frames": 121,
+      "auc": 0.9765640290676751
+    },
+    {
+      "video_id": "Shooting008_x264",
+      "n_frames": 1625,
+      "n_anomalous_frames": 241,
+      "auc": 0.9694882834048881
+    },
+    {
+      "video_id": "Shooting010_x264",
+      "n_frames": 2641,
+      "n_anomalous_frames": 166,
+      "auc": 0.8038505537300717
+    },
+    {
+      "video_id": "Shooting011_x264",
+      "n_frames": 4003,
+      "n_anomalous_frames": 271,
+      "auc": 0.9395652638198407
+    },
+    {
+      "video_id": "Shooting013_x264",
+      "n_frames": 1073,
+      "n_anomalous_frames": 86,
+      "auc": 0.9532645319384557
+    },
+    {
+      "video_id": "Shooting015_x264",
+      "n_frames": 1713,
+      "n_anomalous_frames": 858,
+      "auc": 0.8014354066985646
+    },
+    {
+      "video_id": "Shooting018_x264",
+      "n_frames": 1799,
+      "n_anomalous_frames": 166,
+      "auc": 0.4249920687034728
+    },
+    {
+      "video_id": "Shooting019_x264",
+      "n_frames": 2756,
+      "n_anomalous_frames": 436,
+      "auc": 0.9076815090161341
+    },
+    {
+      "video_id": "Shooting021_x264",
+      "n_frames": 1275,
+      "n_anomalous_frames": 151,
+      "auc": 0.8996488416487946
+    },
+    {
+      "video_id": "Shooting022_x264",
+      "n_frames": 4554,
+      "n_anomalous_frames": 451,
+      "auc": 0.9838326074750345
+    },
+    {
+      "video_id": "Shooting024_x264",
+      "n_frames": 2003,
+      "n_anomalous_frames": 586,
+      "auc": 0.6964010877183686
+    },
+    {
+      "video_id": "Shooting026_x264",
+      "n_frames": 1403,
+      "n_anomalous_frames": 406,
+      "auc": 0.39402567307834835
+    },
+    {
+      "video_id": "Shooting028_x264",
+      "n_frames": 1898,
+      "n_anomalous_frames": 271,
+      "auc": 0.7219884921651921
+    },
+    {
+      "video_id": "Shooting032_x264",
+      "n_frames": 21681,
+      "n_anomalous_frames": 211,
+      "auc": 0.8239421478664156
+    },
+    {
+      "video_id": "Shooting033_x264",
+      "n_frames": 3630,
+      "n_anomalous_frames": 321,
+      "auc": 0.893002092847883
+    },
+    {
+      "video_id": "Shooting034_x264",
+      "n_frames": 1409,
+      "n_anomalous_frames": 91,
+      "auc": 0.9414113958878754
+    },
+    {
+      "video_id": "Shooting037_x264",
+      "n_frames": 305,
+      "n_anomalous_frames": 121,
+      "auc": 0.3466133668702839
+    },
+    {
+      "video_id": "Shooting043_x264",
+      "n_frames": 1874,
+      "n_anomalous_frames": 286,
+      "auc": 0.6142903066706593
+    },
+    {
+      "video_id": "Shooting046_x264",
+      "n_frames": 5088,
+      "n_anomalous_frames": 554,
+      "auc": 0.9100821072713345
+    },
+    {
+      "video_id": "Shooting047_x264",
+      "n_frames": 8287,
+      "n_anomalous_frames": 3482,
+      "auc": 0.7272900440559177
+    },
+    {
+      "video_id": "Shooting048_x264",
+      "n_frames": 2741,
+      "n_anomalous_frames": 321,
+      "auc": 0.7536070132076929
+    },
+    {
+      "video_id": "Shoplifting001_x264",
+      "n_frames": 4344,
+      "n_anomalous_frames": 451,
+      "auc": 0.6816384858148373
+    },
+    {
+      "video_id": "Shoplifting004_x264",
+      "n_frames": 6673,
+      "n_anomalous_frames": 2701,
+      "auc": 0.47565790969962635
+    },
+    {
+      "video_id": "Shoplifting005_x264",
+      "n_frames": 1967,
+      "n_anomalous_frames": 211,
+      "auc": 0.9454895335154218
+    },
+    {
+      "video_id": "Shoplifting007_x264",
+      "n_frames": 5124,
+      "n_anomalous_frames": 502,
+      "auc": 0.6022284725227174
+    },
+    {
+      "video_id": "Shoplifting010_x264",
+      "n_frames": 2736,
+      "n_anomalous_frames": 592,
+      "auc": 0.46012126865671643
+    },
+    {
+      "video_id": "Shoplifting015_x264",
+      "n_frames": 2256,
+      "n_anomalous_frames": 151,
+      "auc": 0.9176762989413412
+    },
+    {
+      "video_id": "Shoplifting016_x264",
+      "n_frames": 1483,
+      "n_anomalous_frames": 91,
+      "auc": 0.9746037008968044
+    },
+    {
+      "video_id": "Shoplifting017_x264",
+      "n_frames": 457,
+      "n_anomalous_frames": 61,
+      "auc": 0.9997102169233317
+    },
+    {
+      "video_id": "Shoplifting020_x264",
+      "n_frames": 5770,
+      "n_anomalous_frames": 121,
+      "auc": 0.3761171801050138
+    },
+    {
+      "video_id": "Shoplifting021_x264",
+      "n_frames": 3551,
+      "n_anomalous_frames": 151,
+      "auc": 0.2977639267627581
+    },
+    {
+      "video_id": "Shoplifting022_x264",
+      "n_frames": 2191,
+      "n_anomalous_frames": 272,
+      "auc": 0.4081533733868743
+    },
+    {
+      "video_id": "Shoplifting027_x264",
+      "n_frames": 1873,
+      "n_anomalous_frames": 322,
+      "auc": 0.4713328607870699
+    },
+    {
+      "video_id": "Shoplifting028_x264",
+      "n_frames": 1357,
+      "n_anomalous_frames": 271,
+      "auc": 0.8583379203957785
+    },
+    {
+      "video_id": "Shoplifting029_x264",
+      "n_frames": 2176,
+      "n_anomalous_frames": 451,
+      "auc": 0.7884996304508499
+    },
+    {
+      "video_id": "Shoplifting031_x264",
+      "n_frames": 447,
+      "n_anomalous_frames": 211,
+      "auc": 0.01755161057113021
+    },
+    {
+      "video_id": "Shoplifting033_x264",
+      "n_frames": 899,
+      "n_anomalous_frames": 121,
+      "auc": 0.7053156005013915
+    },
+    {
+      "video_id": "Shoplifting034_x264",
+      "n_frames": 11937,
+      "n_anomalous_frames": 121,
+      "auc": 0.9482722684467622
+    },
+    {
+      "video_id": "Shoplifting037_x264",
+      "n_frames": 1386,
+      "n_anomalous_frames": 61,
+      "auc": 0.14306217135787194
+    },
+    {
+      "video_id": "Shoplifting039_x264",
+      "n_frames": 2803,
+      "n_anomalous_frames": 151,
+      "auc": 0.4734025551127226
+    },
+    {
+      "video_id": "Shoplifting044_x264",
+      "n_frames": 14555,
+      "n_anomalous_frames": 181,
+      "auc": 0.3364584766694315
+    },
+    {
+      "video_id": "Shoplifting049_x264",
+      "n_frames": 2149,
+      "n_anomalous_frames": 331,
+      "auc": 0.1955387381638466
+    },
+    {
+      "video_id": "Stealing019_x264",
+      "n_frames": 4911,
+      "n_anomalous_frames": 242,
+      "auc": 0.5672219970298203
+    },
+    {
+      "video_id": "Stealing036_x264",
+      "n_frames": 2503,
+      "n_anomalous_frames": 331,
+      "auc": 0.7881447758619731
+    },
+    {
+      "video_id": "Stealing058_x264",
+      "n_frames": 4991,
+      "n_anomalous_frames": 3091,
+      "auc": 0.5764797629791074
+    },
+    {
+      "video_id": "Stealing062_x264",
+      "n_frames": 1560,
+      "n_anomalous_frames": 691,
+      "auc": 0.71034457491436
+    },
+    {
+      "video_id": "Stealing079_x264",
+      "n_frames": 5846,
+      "n_anomalous_frames": 1652,
+      "auc": 0.7413844117215762
+    },
+    {
+      "video_id": "Vandalism007_x264",
+      "n_frames": 1146,
+      "n_anomalous_frames": 511,
+      "auc": 0.5347026827126061
+    },
+    {
+      "video_id": "Vandalism015_x264",
+      "n_frames": 2982,
+      "n_anomalous_frames": 691,
+      "auc": 0.86247734638973
+    },
+    {
+      "video_id": "Vandalism017_x264",
+      "n_frames": 1011,
+      "n_anomalous_frames": 122,
+      "auc": 0.5959265337734423
+    },
+    {
+      "video_id": "Vandalism028_x264",
+      "n_frames": 4495,
+      "n_anomalous_frames": 422,
+      "auc": 0.9703759470236897
+    },
+    {
+      "video_id": "Vandalism036_x264",
+      "n_frames": 1443,
+      "n_anomalous_frames": 332,
+      "auc": 0.7978349039723249
+    }
+  ],
+  "checkpoint": "checkpoints/temporal_mil_v3_joint_so400m.pt",
+  "checkpoint_config": {
+    "in_dim": 1152,
+    "hidden_dim": 512,
+    "dropout": 0.5,
+    "use_motion_delta": true,
+    "num_domains": 2,
+    "domain_to_idx": {
+      "ucf_crime": 0,
+      "xd_violence": 1
+    },
+    "model_id": "google/siglip2-so400m-patch14-384",
+    "fps": 2.0,
+    "debias_beta": 0.5,
+    "debias_beta_by_dataset": {
+      "ucf_crime": 0.5,
+      "xd_violence": 0.0
+    },
+    "top_k_frac": 0.125,
+    "top_k_fracs": [
+      0.03,
+      0.0625,
+      0.125,
+      0.25
+    ],
+    "classes": [
+      "Normal",
+      "Abuse",
+      "Arrest",
+      "Arson",
+      "Assault",
+      "Burglary",
+      "Explosion",
+      "Fighting",
+      "RoadAccidents",
+      "Robbery",
+      "Shooting",
+      "Shoplifting",
+      "Stealing",
+      "Vandalism",
+      "Riot"
+    ]
+  },
+  "manifest": "manifests/ucf_test.csv",
+  "commit": "unknown",
+  "timestamp": "2026-12-13T07:31:17+00:00"
+}

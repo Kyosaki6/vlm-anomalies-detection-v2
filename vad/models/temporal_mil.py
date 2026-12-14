@@ -58,10 +58,14 @@ class TemporalMILModel(nn.Module):
         num_layers: int = 2,
         num_heads: int = 4,
         dropout: float = 0.5,
+        use_motion_delta: bool = False,
+        num_domains: int = 0,
     ):
         super().__init__()
         self.in_dim = in_dim
         self.hidden_dim = hidden_dim
+        self.use_motion_delta = bool(use_motion_delta)
+        self.num_domains = int(num_domains)
 
         self.in_proj = nn.Sequential(
             nn.Linear(in_dim, hidden_dim),
@@ -69,9 +73,30 @@ class TemporalMILModel(nn.Module):
             nn.GELU(),
             nn.Dropout(dropout),
         )
+        if self.use_motion_delta:
+            self.delta_proj = nn.Sequential(
+                nn.Linear(in_dim, hidden_dim),
+                nn.LayerNorm(hidden_dim),
+                nn.GELU(),
+                nn.Dropout(dropout),
+            )
+            self.delta_gate = nn.Parameter(torch.tensor(0.2))
+        else:
+            self.delta_proj = None
+            self.delta_gate = None
+
         self.blocks = nn.ModuleList(
             [LocalGlobalTemporalBlock(hidden_dim, num_heads=num_heads, dropout=dropout) for _ in range(num_layers)]
         )
+        if self.num_domains > 0:
+            self.domain_gamma = nn.Embedding(self.num_domains, hidden_dim)
+            self.domain_beta = nn.Embedding(self.num_domains, hidden_dim)
+            nn.init.zeros_(self.domain_gamma.weight)
+            nn.init.zeros_(self.domain_beta.weight)
+        else:
+            self.domain_gamma = None
+            self.domain_beta = None
+
         # C-Branch: binary anomaly logit per snippet
         self.c_head = nn.Sequential(
             nn.Dropout(dropout),
@@ -89,12 +114,14 @@ class TemporalMILModel(nn.Module):
         self,
         x: torch.Tensor,
         mask: torch.Tensor | None = None,
+        domain_ids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Forward pass.
 
         Args:
             x: (B, T, D) L2-normalized SigLIP 2 embeddings.
             mask: (B, T) bool tensor, True for valid tokens, False for padding.
+            domain_ids: optional (B,) long tensor of domain indices in [0, num_domains).
 
         Returns:
             logits: (B, T) per-snippet anomaly logits.
@@ -102,9 +129,24 @@ class TemporalMILModel(nn.Module):
         """
         key_padding_mask = (~mask) if mask is not None else None
         h = self.in_proj(x)
+        if self.use_motion_delta and self.delta_proj is not None and self.delta_gate is not None:
+            delta = torch.zeros_like(x)
+            if x.shape[1] > 1:
+                delta[:, 1:] = x[:, 1:] - x[:, :-1]
+            h = h + self.delta_gate * self.delta_proj(delta)
         for blk in self.blocks:
             h = blk(h, key_padding_mask=key_padding_mask)
-        logits = self.c_head(h).squeeze(-1)
+        h_cls = h
+        if self.num_domains > 0 and domain_ids is not None and self.domain_gamma is not None and self.domain_beta is not None:
+            d_ids = domain_ids.to(device=x.device, dtype=torch.long)
+            if int(d_ids.min().item()) < 0 or int(d_ids.max().item()) >= self.num_domains:
+                raise ValueError(
+                    f"domain_ids out of range [0, {self.num_domains}): min={int(d_ids.min().item())}, max={int(d_ids.max().item())}"
+                )
+            gamma = self.domain_gamma(d_ids).unsqueeze(1)
+            beta = self.domain_beta(d_ids).unsqueeze(1)
+            h_cls = h * (1.0 + gamma) + beta
+        logits = self.c_head(h_cls).squeeze(-1)
         aligned = F.normalize(x + self.a_gate * self.a_head(h), p=2, dim=-1)
         return logits, aligned
 
@@ -165,11 +207,11 @@ def multiscale_mil_bce_loss(
     logits: torch.Tensor,
     labels: torch.Tensor,
     mask: torch.Tensor | None = None,
-    top_k_fracs: tuple[float, ...] = (0.0625, 0.125, 0.25),
+    top_k_fracs: tuple[float, ...] = (0.03, 0.0625, 0.125, 0.25),
     smooth_weight: float = 8e-5,
     sparse_weight: float = 8e-5,
 ) -> torch.Tensor:
-    """Multi-scale Top-K MIL BCE covering short bursts (6.25%) through long events (25%)."""
+    """Multi-scale Top-K MIL BCE covering short bursts (3%) through long events (25%)."""
     losses = [
         mil_bce_loss(
             logits, labels, mask=mask, top_k_frac=frac,
@@ -221,3 +263,52 @@ def mil_align_text_loss(
     targets = torch.stack(valid_cls, dim=0)     # (N,)
     sim = (vid_embs @ text_embs.T) / temperature
     return F.cross_entropy(sim, targets)
+
+
+def multilabel_mil_align_text_loss(
+    logits: torch.Tensor,
+    aligned: torch.Tensor,
+    class_multihot: torch.Tensor,
+    text_embs: torch.Tensor,
+    mask: torch.Tensor | None = None,
+    top_k_frac: float = 0.125,
+    temperature: float = 0.07,
+) -> torch.Tensor:
+    """Multi-positive A-Branch MIL-Align contrastive loss for single- and multi-label videos.
+
+    Reduces identically to `mil_align_text_loss` when each row of `class_multihot` has one 1.0,
+    and distributes target probability mass evenly across active classes for multi-label videos.
+    """
+    bsz = logits.shape[0]
+    pooled_list = []
+    target_list = []
+
+    for i in range(bsz):
+        row = class_multihot[i].to(dtype=logits.dtype)
+        row_sum = float(row.sum().item())
+        if row_sum <= 0.0:
+            continue
+        if mask is not None:
+            valid = mask[i]
+            li = logits[i, valid]
+            ai = aligned[i, valid]
+        else:
+            li = logits[i]
+            ai = aligned[i]
+        n = li.numel()
+        if n == 0:
+            continue
+        k = max(1, int(round(n * top_k_frac)))
+        _, top_idx = torch.topk(li, k=k)
+        pooled = F.normalize(ai[top_idx].mean(dim=0), p=2, dim=-1)
+        pooled_list.append(pooled)
+        target_list.append(row / row_sum)
+
+    if not pooled_list:
+        return logits.sum() * 0.0
+
+    vid_embs = torch.stack(pooled_list, dim=0)  # (N, D)
+    targets = torch.stack(target_list, dim=0)   # (N, C)
+    sim = (vid_embs @ text_embs.T) / temperature
+    log_probs = F.log_softmax(sim, dim=-1)
+    return -(targets * log_probs).sum(dim=-1).mean()

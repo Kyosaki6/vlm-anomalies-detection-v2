@@ -1,0 +1,52 @@
+{
+  "protocol": "micro-pooled frame-level AUC & AP, CI bootstrap over videos",
+  "dataset": "ucf_crime",
+  "auc_micro": 0.8568243378087675,
+  "frame_level_auc": 0.8568243378087675,
+  "ci_lo": 0.8090699624599892,
+  "ci_hi": 0.8995906358386526,
+  "ap_micro": 0.26533733482574123,
+  "frame_level_ap": 0.26533733482574123,
+  "ap_ci_lo": 0.194486440614535,
+  "ap_ci_hi": 0.3554858378314872,
+  "ap_ci_95": [
+    0.194486440614535,
+    0.3554858378314872
+  ],
+  "n_videos": 290,
+  "n_frames": 1111808,
+  "operating_point": {
+    "threshold": 0.5,
+    "total_windows": 197,
+    "videos_with_windows": 148,
+    "n_false_alarms": 44,
+    "normal_seconds": 21630.17,
+    "fa_per_hour": 7.3231,
+    "total_incidents": 156,
+    "recalled_incidents": 143,
+    "incident_recall": 0.9167,
+    "tp_windows": 130,
+    "window_precision": 0.6599
+  },
+  "c2_params": {
+    "alpha": 0.5,
+    "w1": 1.0,
+    "w2": 0.0,
+    "rag_k": 5,
+    "txt_weight": 0.0,
+    "allowed_sources": [
+      "ucf_train_kb"
+    ]
+  },
+  "elapsed_s": 32.56,
+  "val_tune": {
+    "n_val_videos": 247,
+    "c1_val_video_auc": 0.9862,
+    "c2_best_val_video_auc": 0.9862,
+    "alpha": 0.5,
+    "w1": 1.0,
+    "w2": 0.0
+  },
+  "commit": "unknown",
+  "timestamp": "2026-12-11T04:56:25+00:00"
+}

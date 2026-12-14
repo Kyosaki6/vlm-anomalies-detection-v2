@@ -15,6 +15,7 @@ import csv
 import json
 import math
 import os
+import re
 import sys
 import time
 import unicodedata
@@ -39,10 +40,11 @@ DEFAULT_OUT = ROOT / "results" / "eval_D1_datastec.json"
 
 
 def _norm_key(text: str) -> str:
-    """Fold Unicode accents and lowercase for robust Vietnamese/English folder matching."""
+    """Fold Unicode accents, lowercase, and normalize separators for Vietnamese/English folder matching."""
     nfd = unicodedata.normalize("NFD", text.strip().lower())
     stripped = "".join(ch for ch in nfd if unicodedata.category(ch) != "Mn")
-    return stripped.replace("đ", "d")
+    folded = stripped.replace("đ", "d")
+    return re.sub(r"[\s_\-/\\]+", " ", folded).strip()
 
 
 def map_datastec_folder_to_event(split_or_path: str) -> tuple[str, bool]:
@@ -51,17 +53,30 @@ def map_datastec_folder_to_event(split_or_path: str) -> tuple[str, bool]:
     Returns ("Normal", False) for benign baseline folders, or (EventType, True) for incident folders.
     """
     k = _norm_key(split_or_path)
-    if any(tok in k for tok in ("normal", "benign", "patrol_normal", "standing", "walking")):
-        return "Normal", False
     if any(tok in k for tok in ("an trom", "trom cap", "steal", "theft", "shoplift")):
         return "Stealing", True
-    if any(tok in k for tok in ("danh nhau", "fight", "assault", "violence")):
+    if any(tok in k for tok in ("danh nhau", "gay roi", "assault", "violence")) or re.search(
+        r"\bfight(?:ing|s)?\b", k
+    ):
         return "Fighting", True
-    if any(tok in k for tok in ("nga", "fallen", "fall_")):
+    if any(tok in k for tok in ("te nga", "bat tinh")) or re.search(r"\b(nga|fall|falls|falling|fallen)\b", k):
         return "Fallen_Person", True
-    if any(tok in k for tok in ("ngu", "sleep")):
+    if any(tok in k for tok in ("ngu gat", "sleep")) or re.search(r"\bngu\b", k):
         return "Sleeping_On_Duty", True
-    if any(tok in k for tok in ("nhay", "jump", "climb", "trespass", "unauthorized")):
+    if any(
+        tok in k
+        for tok in (
+            "nhay",
+            "treo tuong",
+            "dot nhap",
+            "jump",
+            "climb",
+            "trespass",
+            "unauthorized",
+            "hazardous area",
+            "restricted",
+        )
+    ):
         return "Unauthorized_Access", True
     if "crowd" in k:
         return "Crowd_Surge", True
@@ -69,7 +84,9 @@ def map_datastec_folder_to_event(split_or_path: str) -> tuple[str, bool]:
         return "Unattended_Luggage", True
     if any(tok in k for tok in ("fire", "smoke", "arson", "leak")):
         return "Fire_Leak_Damage", True
-    if "security_guard" in k:
+    if "patrol normal" in k or re.search(r"\b(normal|benign|standing|walking)\b", k):
+        return "Normal", False
+    if "security guard" in k:
         # Non-sleeping guard activity folders without explicit anomaly cue default to Normal
         if any(tok in k for tok in ("phone", "absent", "leaving")):
             return "Sleeping_On_Duty", True
@@ -77,13 +94,59 @@ def map_datastec_folder_to_event(split_or_path: str) -> tuple[str, bool]:
     return "Unknown", True
 
 
-class DataStecMultiClassHead(nn.Module):
-    """Lightweight 2-layer MLP head over mean+max pooled SigLIP 2 embeddings."""
+STEC_CLASS_PROMPTS: dict[str, list[str]] = {
+    "Normal": [
+        "CCTV security camera footage of normal everyday activity with people walking calmly",
+        "surveillance video of a security guard standing on duty in a quiet corridor or lobby",
+        "routine peaceful indoor or outdoor scene captured by a fixed security camera",
+    ],
+    "Stealing": [
+        "CCTV footage of a person stealing an item, shoplifting, or taking property without permission",
+        "surveillance video of a thief sneaking around and grabbing a package, bag, or object",
+        "security camera capturing burglary or theft inside a home, store, or entrance",
+    ],
+    "Fighting": [
+        "CCTV footage of two or more people fighting, punching, kicking, or physically assaulting each other",
+        "surveillance video of a violent altercation or physical brawl between people",
+        "security camera showing aggressive pushing, grappling, and street fighting",
+    ],
+    "Fallen_Person": [
+        "CCTV footage of a person slipping, tripping, and falling down onto the floor",
+        "surveillance video of an unconscious or injured person lying motionless on the ground",
+        "security camera showing someone collapsing suddenly on the floor or sidewalk",
+    ],
+    "Sleeping_On_Duty": [
+        "CCTV footage of a security guard sleeping or dozing off at a desk or chair while on duty",
+        "surveillance video of a worker nodding off with head down or distracted on a phone while seated",
+        "security camera showing a guard resting eyes closed instead of monitoring the post",
+    ],
+    "Unauthorized_Access": [
+        "CCTV footage of a person climbing over a wall, fence, or barrier to enter a restricted area",
+        "surveillance video of an intruder jumping a gate or trespassing into a hazardous or secured zone",
+        "security camera capturing unauthorized entry into a closed or access-controlled facility",
+    ],
+    "Crowd_Surge": [
+        "CCTV footage of a dense crowd surging, rushing, or gathering chaotically in a public area",
+        "surveillance video of many people running or pushing together in a crowded space",
+    ],
+    "Unattended_Luggage": [
+        "CCTV footage of an unattended suitcase, backpack, or suspicious bag left alone in a public area",
+        "surveillance video of an abandoned piece of luggage sitting near an entrance or hallway",
+    ],
+    "Fire_Leak_Damage": [
+        "CCTV footage of fire flames, heavy smoke, or arson burning inside or outside a building",
+        "surveillance video of a smoke cloud, water leak, or visible property damage hazard",
+    ],
+}
 
-    def __init__(self, in_dim: int, num_classes: int, hidden_dim: int = 256, dropout: float = 0.3):
+
+class DataStecMultiClassHead(nn.Module):
+    """Lightweight 2-layer MLP head over pooled SigLIP 2 video descriptors (+ optional prototype features)."""
+
+    def __init__(self, feat_dim: int, num_classes: int, hidden_dim: int = 256, dropout: float = 0.3):
         super().__init__()
         self.net = nn.Sequential(
-            nn.Linear(in_dim * 2, hidden_dim),
+            nn.Linear(feat_dim, hidden_dim),
             nn.LayerNorm(hidden_dim),
             nn.GELU(),
             nn.Dropout(dropout),
@@ -94,6 +157,21 @@ class DataStecMultiClassHead(nn.Module):
         return self.net(x)
 
 
+def _mil_attention_weights(mil_probs: np.ndarray, temperature: float = 0.25) -> np.ndarray:
+    """Numerically stable softmax attention weights over per-frame MIL anomaly probabilities."""
+    if temperature <= 0:
+        raise ValueError(f"temperature must be > 0, got {temperature}")
+    p = np.asarray(mil_probs, dtype=np.float32).reshape(-1)
+    if p.size == 0:
+        raise ValueError("mil_probs must be non-empty")
+    if not np.isfinite(p).all():
+        raise ValueError("mil_probs contains NaN or Inf")
+    shifted = (p - float(p.max())) / float(temperature)
+    exp_w = np.exp(shifted)
+    w = exp_w / float(exp_w.sum())
+    return w.astype(np.float32)
+
+
 def pool_video_embedding(embs: np.ndarray) -> np.ndarray:
     """Mean + max pooling over (T, D) -> (2*D,) float32 video descriptor."""
     arr = np.asarray(embs, dtype=np.float32)
@@ -102,6 +180,72 @@ def pool_video_embedding(embs: np.ndarray) -> np.ndarray:
     mean_v = arr.mean(axis=0)
     max_v = arr.max(axis=0)
     return np.concatenate([mean_v, max_v], axis=0).astype(np.float32)
+
+
+def attention_pool_video_embedding(
+    embs: np.ndarray,
+    mil_probs: np.ndarray,
+    temperature: float = 0.25,
+) -> np.ndarray:
+    """Mean + max + MIL-attention-weighted pooling over (T, D) -> (3*D,) float32 descriptor."""
+    arr = np.asarray(embs, dtype=np.float32)
+    if arr.ndim != 2 or arr.shape[0] == 0:
+        raise ValueError(f"Expected non-empty 2-D embeddings, got {arr.shape}")
+    if not np.isfinite(arr).all():
+        raise ValueError("embeddings contain NaN or Inf")
+    w = _mil_attention_weights(mil_probs, temperature=temperature)
+    if w.shape[0] != arr.shape[0]:
+        raise ValueError(f"mil_probs length {w.shape[0]} != embeddings length {arr.shape[0]}")
+    mean_v = arr.mean(axis=0)
+    max_v = arr.max(axis=0)
+    attn_v = (w[:, None] * arr).sum(axis=0)
+    return np.concatenate([mean_v, max_v, attn_v], axis=0).astype(np.float32)
+
+
+def compute_prototype_features(
+    embs: np.ndarray,
+    mil_probs: np.ndarray,
+    proto_embs: np.ndarray,
+    temperature: float = 0.25,
+) -> np.ndarray:
+    """Compute (2*C,) float32 [max_frame_cos_sim, mil_weighted_cos_sim] against class text prototypes."""
+    arr = np.asarray(embs, dtype=np.float32)
+    protos = np.asarray(proto_embs, dtype=np.float32)
+    if arr.ndim != 2 or arr.shape[0] == 0:
+        raise ValueError(f"Expected non-empty 2-D embeddings, got {arr.shape}")
+    if protos.ndim != 2 or protos.shape[0] == 0:
+        raise ValueError(f"Expected non-empty 2-D proto_embs, got {protos.shape}")
+    if arr.shape[1] != protos.shape[1]:
+        raise ValueError(f"Embedding dim {arr.shape[1]} != proto_embs dim {protos.shape[1]}")
+    w = _mil_attention_weights(mil_probs, temperature=temperature)
+    if w.shape[0] != arr.shape[0]:
+        raise ValueError(f"mil_probs length {w.shape[0]} != embeddings length {arr.shape[0]}")
+
+    arr_norm = arr / np.maximum(np.linalg.norm(arr, axis=-1, keepdims=True), 1e-8)
+    proto_norm = protos / np.maximum(np.linalg.norm(protos, axis=-1, keepdims=True), 1e-8)
+    sim = arr_norm @ proto_norm.T  # (T, C)
+    max_sim = sim.max(axis=0)
+    attn_sim = (w[:, None] * sim).sum(axis=0)
+    return np.concatenate([max_sim, attn_sim], axis=0).astype(np.float32)
+
+
+def build_stec_text_prototypes(
+    model_id: str,
+    device: torch.device | str = "cpu",
+    prompts_by_class: dict[str, list[str]] | None = None,
+) -> np.ndarray:
+    """Encode STEC_CLASS_PROMPTS once via SigLIPEmbedder -> (C, D) L2-normalized class prototypes."""
+    from vad.embed.siglip import SigLIPEmbedder
+
+    prompt_map = prompts_by_class or STEC_CLASS_PROMPTS
+    embedder = SigLIPEmbedder(model_id=model_id, device=str(device), dtype="float32")
+    proto_rows: list[np.ndarray] = []
+    for cls_name in sorted(prompt_map.keys()):
+        vecs = embedder.embed_texts(prompt_map[cls_name])  # (K, D)
+        mean_vec = vecs.mean(axis=0).astype(np.float32)
+        norm = float(np.linalg.norm(mean_vec))
+        proto_rows.append(mean_vec / max(norm, 1e-8))
+    return np.stack(proto_rows, axis=0).astype(np.float32)
 
 
 def train_datastec_multiclass_head(
@@ -142,8 +286,8 @@ def train_datastec_multiclass_head(
     x_va = torch.from_numpy(features[val_idx]).to(dev)
     y_va = torch.from_numpy(y_all[val_idx]).to(dev)
 
-    in_dim = features.shape[1] // 2
-    head = DataStecMultiClassHead(in_dim=in_dim, num_classes=len(classes)).to(dev)
+    feat_dim = int(features.shape[1])
+    head = DataStecMultiClassHead(feat_dim=feat_dim, num_classes=len(classes)).to(dev)
     opt = torch.optim.AdamW(head.parameters(), lr=lr, weight_decay=1e-2)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs))
 
@@ -207,7 +351,7 @@ def train_datastec_multiclass_head(
 
     if save_path is not None and best_state is not None:
         save_path.parent.mkdir(parents=True, exist_ok=True)
-        torch.save({"state_dict": best_state, "classes": classes, "in_dim": in_dim}, save_path)
+        torch.save({"state_dict": best_state, "classes": classes, "feat_dim": feat_dim}, save_path)
 
     return {
         "trained": True,
@@ -218,6 +362,128 @@ def train_datastec_multiclass_head(
         "val_macro_f1": round(float(np.mean(f1s)) if f1s else 0.0, 4),
         "per_class": per_class,
         "checkpoint": str(save_path) if save_path is not None else None,
+    }
+
+
+def cross_validate_datastec_head(
+    features: np.ndarray,
+    labels: list[str],
+    n_splits: int = 5,
+    epochs: int = 80,
+    lr: float = 1e-3,
+    seed: int = 42,
+    device: torch.device | str = "cpu",
+) -> dict[str, Any]:
+    """Stratified k-fold out-of-fold evaluation for DataStecMultiClassHead.
+
+    Handles tiny classes (support < n_splits) by assigning each class's shuffled
+    indices round-robin across folds and aggregating OOF predictions globally.
+    """
+    if n_splits < 2:
+        raise ValueError(f"n_splits must be >= 2, got {n_splits}")
+    feats = np.asarray(features, dtype=np.float32)
+    if feats.ndim != 2 or feats.shape[0] != len(labels):
+        raise ValueError(f"features shape {feats.shape} incompatible with {len(labels)} labels")
+
+    classes = sorted(set(labels))
+    if len(classes) < 2:
+        return {
+            "n_splits": int(n_splits),
+            "n_evaluated": 0,
+            "classes": classes,
+            "oof_accuracy": 0.0,
+            "oof_macro_f1": 0.0,
+            "oof_per_class": {},
+            "reason": f"Need >= 2 classes, got {classes}",
+        }
+
+    cls_to_idx = {c: i for i, c in enumerate(classes)}
+    y_all = np.array([cls_to_idx[c] for c in labels], dtype=np.int64)
+    n_samples = len(labels)
+    feat_dim = int(feats.shape[1])
+
+    rng = np.random.default_rng(seed)
+    folds: list[list[int]] = [[] for _ in range(n_splits)]
+    cursor = 0
+    for c_idx in range(len(classes)):
+        idxs = np.where(y_all == c_idx)[0]
+        rng.shuffle(idxs)
+        for pos, sample_idx in enumerate(idxs):
+            folds[(cursor + pos) % n_splits].append(int(sample_idx))
+        cursor = (cursor + len(idxs)) % n_splits
+
+    dev = torch.device(device)
+    oof_preds = np.full(n_samples, -1, dtype=np.int64)
+    evaluated_mask = np.zeros(n_samples, dtype=bool)
+
+    for fold_id in range(n_splits):
+        val_idx = folds[fold_id]
+        if not val_idx:
+            continue
+        val_set = set(val_idx)
+        tr_idx = [i for i in range(n_samples) if i not in val_set]
+        if not tr_idx:
+            continue
+
+        torch.manual_seed(seed + fold_id)
+        x_tr = torch.from_numpy(feats[tr_idx]).to(dev)
+        y_tr = torch.from_numpy(y_all[tr_idx]).to(dev)
+        x_va = torch.from_numpy(feats[val_idx]).to(dev)
+
+        head = DataStecMultiClassHead(feat_dim=feat_dim, num_classes=len(classes)).to(dev)
+        opt = torch.optim.AdamW(head.parameters(), lr=lr, weight_decay=1e-2)
+        sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs))
+
+        counts = np.bincount(y_all[tr_idx], minlength=len(classes)).astype(np.float32)
+        inv_w = len(tr_idx) / (len(classes) * np.maximum(counts, 1.0))
+        inv_w = np.clip(inv_w, 0.5, 10.0)
+        loss_fn = nn.CrossEntropyLoss(weight=torch.from_numpy(inv_w).to(dev))
+
+        head.train()
+        for _ in range(epochs):
+            opt.zero_grad(set_to_none=True)
+            loss = loss_fn(head(x_tr), y_tr)
+            loss.backward()
+            opt.step()
+            sched.step()
+
+        head.eval()
+        with torch.no_grad():
+            preds_np = head(x_va).argmax(dim=-1).cpu().numpy()
+        oof_preds[val_idx] = preds_np
+        evaluated_mask[val_idx] = True
+
+    eval_idx = np.where(evaluated_mask)[0]
+    y_eval = y_all[eval_idx]
+    p_eval = oof_preds[eval_idx]
+    oof_acc = float((p_eval == y_eval).mean()) if len(eval_idx) > 0 else 0.0
+
+    f1s: list[float] = []
+    oof_per_class: dict[str, dict[str, Any]] = {}
+    for c_name, c_idx in cls_to_idx.items():
+        tp = int(((p_eval == c_idx) & (y_eval == c_idx)).sum())
+        fp = int(((p_eval == c_idx) & (y_eval != c_idx)).sum())
+        fn = int(((p_eval != c_idx) & (y_eval == c_idx)).sum())
+        support = int((y_eval == c_idx).sum())
+        prec = tp / (tp + fp) if (tp + fp) > 0 else 0.0
+        rec = tp / (tp + fn) if (tp + fn) > 0 else 0.0
+        f1 = (2 * prec * rec / (prec + rec)) if (prec + rec) > 0 else 0.0
+        if support > 0:
+            f1s.append(f1)
+        oof_per_class[c_name] = {
+            "support": support,
+            "precision": round(prec, 4),
+            "recall": round(rec, 4),
+            "f1": round(f1, 4),
+        }
+
+    return {
+        "n_splits": int(n_splits),
+        "n_evaluated": int(len(eval_idx)),
+        "classes": classes,
+        "oof_accuracy": round(oof_acc, 4),
+        "oof_macro_f1": round(float(np.mean(f1s)) if f1s else 0.0, 4),
+        "oof_per_class": oof_per_class,
     }
 
 
@@ -232,6 +498,10 @@ def evaluate_datastec(
     threshold: float = 0.5,
     train_head: bool = False,
     head_out: Path | None = None,
+    use_text_prototypes: bool = False,
+    proto_embs: np.ndarray | None = None,
+    cv_folds: int = 5,
+    exclude_unknown: bool = False,
     device: str | None = None,
     seed: int = 42,
 ) -> dict[str, Any]:
@@ -243,6 +513,10 @@ def evaluate_datastec(
     fps = sample_fps if sample_fps is not None else float(ckpt_cfg.get("fps", 2.0))
     beta = debias_beta if debias_beta is not None else float(ckpt_cfg.get("debias_beta", 0.5))
 
+    active_protos: np.ndarray | None = proto_embs
+    if active_protos is None and use_text_prototypes:
+        active_protos = build_stec_text_prototypes(model_id=mid, device=dev)
+
     grag = SurveillanceGraphRAG()
     with open(manifest_path, newline="", encoding="utf-8-sig") as f:
         rows = list(csv.DictReader(f))
@@ -252,6 +526,7 @@ def evaluate_datastec(
     per_category_scores: dict[str, list[float]] = defaultdict(list)
     pooled_feats: list[np.ndarray] = []
     mapped_labels: list[str] = []
+    unknown_folders: Counter[str] = Counter()
     flagged_count = 0
     skipped = 0
 
@@ -266,11 +541,18 @@ def evaluate_datastec(
         k = max(1, int(round(len(probs) * top_k_frac)))
         vid_score = float(np.sort(probs)[-k:].mean())
 
-        ev_label, is_anom = map_datastec_folder_to_event(r.get("split") or r.get("path", ""))
+        raw_folder = r.get("split") or r.get("path", "")
+        ev_label, is_anom = map_datastec_folder_to_event(raw_folder)
+        if ev_label == "Unknown":
+            unknown_folders[raw_folder] += 1
         video_scores.append(vid_score)
         video_is_anom.append(is_anom)
         per_category_scores[ev_label].append(vid_score)
-        pooled_feats.append(pool_video_embedding(embs))
+        feat = attention_pool_video_embedding(embs, probs)
+        if active_protos is not None:
+            pfeat = compute_prototype_features(embs, probs, active_protos)
+            feat = np.concatenate([feat, pfeat], axis=0).astype(np.float32)
+        pooled_feats.append(feat)
         mapped_labels.append(ev_label)
         if vid_score >= threshold:
             flagged_count += 1
@@ -294,9 +576,22 @@ def evaluate_datastec(
     head_res = None
     if train_head:
         feat_mat = np.stack(pooled_feats, axis=0)
-        head_res = train_datastec_multiclass_head(
-            feat_mat, mapped_labels, seed=seed, device=dev, save_path=head_out
-        )
+        head_labels = mapped_labels
+        if exclude_unknown:
+            keep_idx = [i for i, lbl in enumerate(mapped_labels) if lbl != "Unknown"]
+            feat_mat = feat_mat[keep_idx]
+            head_labels = [mapped_labels[i] for i in keep_idx]
+        if len(head_labels) == 0:
+            head_res = {"trained": False, "reason": "No labelled samples remaining after excluding Unknown"}
+        else:
+            head_res = train_datastec_multiclass_head(
+                feat_mat, head_labels, seed=seed, device=dev, save_path=head_out
+            )
+            if cv_folds >= 2:
+                cv_res = cross_validate_datastec_head(
+                    feat_mat, head_labels, n_splits=cv_folds, seed=seed, device=dev
+                )
+                head_res[f"cv_{cv_folds}fold"] = cv_res
 
     return {
         "dataset": "Data_stec",
@@ -308,8 +603,11 @@ def evaluate_datastec(
         "n_normal": int(len(video_is_anom) - sum(video_is_anom)),
         "zero_shot_video_auc": vid_auc,
         "threshold": threshold,
+        "use_text_prototypes": bool(active_protos is not None),
+        "exclude_unknown": bool(exclude_unknown),
         "flagged_above_threshold": flagged_count,
         "category_counts": dict(Counter(mapped_labels)),
+        "unknown_folder_breakdown": dict(unknown_folders.most_common(50)),
         "category_summary": category_summary,
         "multiclass_head": head_res,
         "elapsed_s": round(time.time() - t0, 2),
@@ -328,6 +626,13 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--debias-beta", type=float, default=None)
     p.add_argument("--threshold", type=float, default=0.5)
     p.add_argument("--train-head", action="store_true")
+    p.add_argument("--use-text-prototypes", action="store_true")
+    p.add_argument("--cv-folds", type=int, default=5, help="Stratified k-fold CV (0 disables CV)")
+    p.add_argument(
+        "--exclude-unknown",
+        action="store_true",
+        help="Exclude unlabelled Unknown videos when training/cross-validating the multi-class head",
+    )
     p.add_argument("--head-out", default="checkpoints/datastec_multiclass_head.pt")
     p.add_argument("--device", default=None)
     p.add_argument("--seed", type=int, default=42)
@@ -343,6 +648,9 @@ def main(argv: list[str] | None = None) -> int:
         threshold=args.threshold,
         train_head=args.train_head,
         head_out=Path(args.head_out) if args.train_head else None,
+        use_text_prototypes=args.use_text_prototypes,
+        cv_folds=args.cv_folds,
+        exclude_unknown=args.exclude_unknown,
         device=args.device,
         seed=args.seed,
     )

@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 
 import numpy as np
+import pytest
 import torch
 
 from scripts.eval_datastec import (
@@ -29,6 +30,57 @@ def test_map_datastec_folder_to_event_vi_and_en():
     assert map_datastec_folder_to_event("Security_guard_standing") == ("Normal", False)
     assert map_datastec_folder_to_event("Crowd") == ("Crowd_Surge", True)
     assert map_datastec_folder_to_event("Luggage") == ("Unattended_Luggage", True)
+
+
+def test_map_datastec_vietnamese_variants_and_unknown_breakdown(tmp_path: Path):
+    import unicodedata
+
+    assert map_datastec_folder_to_event("Trộm cắp tài sản") == ("Stealing", True)
+    assert map_datastec_folder_to_event("Đánh nhau gây rối") == ("Fighting", True)
+    assert map_datastec_folder_to_event("Người ngã bất tỉnh") == ("Fallen_Person", True)
+    assert map_datastec_folder_to_event("Bất tỉnh") == ("Fallen_Person", True)
+    assert map_datastec_folder_to_event("Té ngã") == ("Fallen_Person", True)
+    assert map_datastec_folder_to_event("Bảo vệ ngủ gật") == ("Sleeping_On_Duty", True)
+    assert map_datastec_folder_to_event("Trèo tường đột nhập") == ("Unauthorized_Access", True)
+    assert map_datastec_folder_to_event("Trèo_tường_đột_nhập") == ("Unauthorized_Access", True)
+    assert map_datastec_folder_to_event(unicodedata.normalize("NFD", "Đánh_nhau")) == ("Fighting", True)
+    assert map_datastec_folder_to_event("NHẢY") == ("Unauthorized_Access", True)
+    assert map_datastec_folder_to_event("Person_Approaching_a_Hazardous_Area") == ("Unauthorized_Access", True)
+    assert map_datastec_folder_to_event("Unauthorized_person") == ("Unauthorized_Access", True)
+    assert map_datastec_folder_to_event("Fire_and_Smoke") == ("Fire_Leak_Damage", True)
+    assert map_datastec_folder_to_event("SmartHome Bench LLM") == ("Unknown", True)
+
+    # Verify unknown_folder_breakdown is reported in evaluate_datastec() output
+    dim = 16
+    model = TemporalMILModel(in_dim=dim, hidden_dim=8, num_layers=1, num_heads=2, dropout=0.0)
+    ckpt = tmp_path / "mil.pt"
+    torch.save(
+        {
+            "state_dict": model.state_dict(),
+            "config": {
+                "in_dim": dim, "hidden_dim": 8, "num_layers": 1, "num_heads": 2, "dropout": 0.0,
+                "model_id": "fake/siglip2", "fps": 2.0, "debias_beta": 0.5,
+            },
+        },
+        ckpt,
+    )
+    cache_dir = tmp_path / "cache"
+    rng = np.random.default_rng(7)
+    rows = []
+    for i in range(2):
+        save_embeddings(rng.normal(size=(6, dim)).astype(np.float32), "fake/siglip2", f"unk_{i}", 2.0, cache_dir)
+        rows.append({"video_id": f"unk_{i}", "path": "SmartHome Bench LLM/v.mp4", "dataset": "data_stec", "split": "SmartHome Bench LLM", "n_frames": "", "fps": ""})
+    save_embeddings(rng.normal(size=(6, dim)).astype(np.float32), "fake/siglip2", "norm_0", 2.0, cache_dir)
+    rows.append({"video_id": "norm_0", "path": "Security_guard_standing/v.mp4", "dataset": "data_stec", "split": "Security_guard_standing", "n_frames": "", "fps": ""})
+
+    manifest = tmp_path / "stec_unk.csv"
+    with open(manifest, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=["video_id", "path", "dataset", "split", "n_frames", "fps"])
+        w.writeheader()
+        w.writerows(rows)
+
+    res = evaluate_datastec(manifest, ckpt, cache_dir=cache_dir, device="cpu")
+    assert res["unknown_folder_breakdown"] == {"SmartHome Bench LLM": 2}
 
 
 def test_evaluate_datastec_zeroshot_and_multiclass_head(tmp_path: Path):
@@ -82,3 +134,207 @@ def test_evaluate_datastec_zeroshot_and_multiclass_head(tmp_path: Path):
     assert payload["multiclass_head"]["trained"] is True
     assert payload["multiclass_head"]["val_accuracy"] >= 0.9
     assert head_ckpt.is_file()
+
+
+def test_attention_pool_and_prototype_features_focus_on_anomaly_peak():
+    from scripts.eval_datastec import (
+        STEC_CLASS_PROMPTS,
+        attention_pool_video_embedding,
+        compute_prototype_features,
+    )
+
+    assert len(STEC_CLASS_PROMPTS) >= 9
+    for cls_name, prompts in STEC_CLASS_PROMPTS.items():
+        assert len(prompts) >= 2, f"{cls_name} needs >= 2 prompts"
+
+    # 9 normal frames (unit vector on axis 0) + 1 stealing frame (unit vector on axis 1)
+    embs = np.zeros((10, 8), dtype=np.float32)
+    embs[:9, 0] = 1.0
+    embs[9, 1] = 1.0
+    probs = np.array([0.05] * 9 + [0.95], dtype=np.float32)
+
+    pooled = attention_pool_video_embedding(embs, probs, temperature=0.2)
+    assert pooled.shape == (24,)
+    assert np.isfinite(pooled).all()
+    attn_slice = pooled[16:]
+    # Attention-pooled slice must weight axis 1 much higher than global mean (0.1)
+    assert attn_slice[1] > 0.5
+
+    # Flat all-zero MIL probs must still be finite (no 0/0 NaN)
+    pooled_zero = attention_pool_video_embedding(embs, np.zeros(10, dtype=np.float32))
+    assert np.isfinite(pooled_zero).all()
+    assert np.linalg.norm(pooled_zero[16:]) > 0.0
+
+    # Prototype similarity feature shape = (2 * C,)
+    protos = np.eye(8, dtype=np.float32)[:3]  # 3 classes
+    pfeat = compute_prototype_features(embs, probs, protos)
+    assert pfeat.shape == (6,)
+    assert np.isfinite(pfeat).all()
+    assert pfeat[1] == pytest.approx(1.0, abs=1e-5)  # max sim to class 1
+    assert pfeat[4] > 0.5  # mil-weighted sim to class 1
+
+
+def test_cross_validate_datastec_head_handles_tiny_classes():
+    from scripts.eval_datastec import cross_validate_datastec_head
+
+    rng = np.random.default_rng(42)
+    # Class C has only 2 samples (< 5 folds)
+    x_a = rng.normal(loc=2.0, size=(20, 16)).astype(np.float32)
+    x_b = rng.normal(loc=-2.0, size=(15, 16)).astype(np.float32)
+    x_c = rng.normal(loc=0.0, size=(2, 16)).astype(np.float32)
+    feats = np.vstack([x_a, x_b, x_c])
+    labels = ["Stealing"] * 20 + ["Normal"] * 15 + ["Unauthorized_Access"] * 2
+
+    res = cross_validate_datastec_head(feats, labels, n_splits=5, epochs=15, seed=42, device="cpu")
+    assert res["n_splits"] == 5
+    assert res["n_evaluated"] == 37
+    assert set(res["oof_per_class"].keys()) == {"Stealing", "Normal", "Unauthorized_Access"}
+    assert res["oof_per_class"]["Unauthorized_Access"]["support"] == 2
+    assert res["oof_accuracy"] > 0.7
+
+    # Also handle a 1-sample class without crashing
+    feats_1 = np.vstack([feats, rng.normal(loc=5.0, size=(1, 16)).astype(np.float32)])
+    labels_1 = labels + ["Fire_Leak_Damage"]
+    res_1 = cross_validate_datastec_head(feats_1, labels_1, n_splits=5, epochs=10, seed=42, device="cpu")
+    assert res_1["n_evaluated"] == 38
+    assert res_1["oof_per_class"]["Fire_Leak_Damage"]["support"] == 1
+
+
+def test_map_datastec_avoids_substring_collisions_and_matches_falling():
+    assert map_datastec_folder_to_event("Abnormal") == ("Unknown", True)
+    assert map_datastec_folder_to_event("Person_falling") == ("Fallen_Person", True)
+    assert map_datastec_folder_to_event("Firefighter_smoke") == ("Fire_Leak_Damage", True)
+    assert map_datastec_folder_to_event("Stealing/person_walking_01.mp4") == ("Stealing", True)
+
+
+def test_cross_validate_datastec_head_staggers_singleton_classes():
+    from scripts.eval_datastec import cross_validate_datastec_head
+
+    rng = np.random.default_rng(7)
+    feats = rng.normal(size=(5, 12)).astype(np.float32)
+    labels = ["Stealing", "Fighting", "Normal", "Fallen_Person", "Unauthorized_Access"]
+    res = cross_validate_datastec_head(feats, labels, n_splits=5, epochs=5, seed=42, device="cpu")
+    assert res["n_evaluated"] == 5
+
+
+def test_evaluate_datastec_prototype_fusion_build_and_cv_flags(tmp_path: Path, monkeypatch):
+    from scripts.eval_datastec import STEC_CLASS_PROMPTS, build_stec_text_prototypes
+
+    # 1. Test build_stec_text_prototypes with mocked SigLIPEmbedder (no model download)
+    dim = 16
+    calls: list[list[str]] = []
+
+    class _FakeSigLIP:
+        def __init__(self, model_id: str, device: str | None = None, dtype: str = "float32"):
+            self.model_id = model_id
+            self.device = device
+            self.dtype = dtype
+
+        def embed_texts(self, texts: list[str]) -> np.ndarray:
+            calls.append(list(texts))
+            vec = np.zeros((len(texts), dim), dtype=np.float32)
+            vec[:, len(calls) % dim] = 1.0
+            return vec
+
+    import vad.embed.siglip as siglip_mod
+    monkeypatch.setattr(siglip_mod, "SigLIPEmbedder", _FakeSigLIP)
+
+    protos = build_stec_text_prototypes("fake/siglip2", device="cpu")
+    assert protos.shape == (len(STEC_CLASS_PROMPTS), dim)
+    assert protos.dtype == np.float32
+    norms = np.linalg.norm(protos, axis=-1)
+    assert np.allclose(norms, 1.0, atol=1e-5)
+
+    # 2. Test evaluate_datastec with synthetic proto_embs + cv_folds=5 and --cv-folds 0
+    model = TemporalMILModel(in_dim=dim, hidden_dim=8, num_layers=1, num_heads=2, dropout=0.0)
+    ckpt = tmp_path / "mil.pt"
+    torch.save(
+        {
+            "state_dict": model.state_dict(),
+            "config": {
+                "in_dim": dim, "hidden_dim": 8, "num_layers": 1, "num_heads": 2, "dropout": 0.0,
+                "model_id": "fake/siglip2", "fps": 2.0, "debias_beta": 0.5,
+            },
+        },
+        ckpt,
+    )
+    cache_dir = tmp_path / "cache"
+    rng = np.random.default_rng(99)
+    rows = []
+    for i in range(4):
+        save_embeddings(rng.normal(loc=2.0, scale=0.2, size=(8, dim)).astype(np.float32), "fake/siglip2", f"f_{i}", 2.0, cache_dir)
+        save_embeddings(rng.normal(loc=-2.0, scale=0.2, size=(8, dim)).astype(np.float32), "fake/siglip2", f"n_{i}", 2.0, cache_dir)
+        rows.append({"video_id": f"f_{i}", "path": "Đánh nhau/v.mp4", "dataset": "data_stec", "split": "Đánh nhau", "n_frames": "", "fps": ""})
+        rows.append({"video_id": f"n_{i}", "path": "Security_guard_standing/v.mp4", "dataset": "data_stec", "split": "Security_guard_standing", "n_frames": "", "fps": ""})
+
+    manifest = tmp_path / "stec_proto.csv"
+    with open(manifest, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=["video_id", "path", "dataset", "split", "n_frames", "fps"])
+        w.writeheader()
+        w.writerows(rows)
+
+    head_ckpt = tmp_path / "head_proto.pt"
+    res = evaluate_datastec(
+        manifest, ckpt, cache_dir=cache_dir, train_head=True, head_out=head_ckpt,
+        proto_embs=protos, cv_folds=5, device="cpu",
+    )
+    assert res["use_text_prototypes"] is True
+    assert "cv_5fold" in res["multiclass_head"]
+    assert res["multiclass_head"]["cv_5fold"]["n_evaluated"] == 8
+    saved = torch.load(head_ckpt, map_location="cpu", weights_only=True)
+    assert saved["feat_dim"] == 3 * dim + 2 * len(STEC_CLASS_PROMPTS)
+
+    # Verify --cv-folds 0 disables CV
+    out_nocv = tmp_path / "d1_nocv.json"
+    rc = main([
+        "--manifest", str(manifest), "--checkpoint", str(ckpt), "--cache-dir", str(cache_dir),
+        "--out", str(out_nocv), "--train-head", "--cv-folds", "0", "--device", "cpu",
+    ])
+    assert rc == 0
+    payload_nocv = json.loads(out_nocv.read_text(encoding="utf-8"))
+    assert not any(k.startswith("cv_") for k in payload_nocv["multiclass_head"])
+
+
+def test_evaluate_datastec_exclude_unknown_filters_multiclass_head(tmp_path: Path):
+    dim = 16
+    model = TemporalMILModel(in_dim=dim, hidden_dim=8, num_layers=1, num_heads=2, dropout=0.0)
+    ckpt = tmp_path / "mil.pt"
+    torch.save(
+        {
+            "state_dict": model.state_dict(),
+            "config": {
+                "in_dim": dim, "hidden_dim": 8, "num_layers": 1, "num_heads": 2, "dropout": 0.0,
+                "model_id": "fake/siglip2", "fps": 2.0, "debias_beta": 0.5,
+            },
+        },
+        ckpt,
+    )
+    cache_dir = tmp_path / "cache"
+    rng = np.random.default_rng(11)
+    rows = []
+    for i in range(4):
+        save_embeddings(rng.normal(loc=2.0, scale=0.2, size=(8, dim)).astype(np.float32), "fake/siglip2", f"s_{i}", 2.0, cache_dir)
+        save_embeddings(rng.normal(loc=-2.0, scale=0.2, size=(8, dim)).astype(np.float32), "fake/siglip2", f"n_{i}", 2.0, cache_dir)
+        save_embeddings(rng.normal(loc=2.0, scale=0.2, size=(8, dim)).astype(np.float32), "fake/siglip2", f"u_{i}", 2.0, cache_dir)
+        rows.append({"video_id": f"s_{i}", "path": "Ăn trộm/v.mp4", "dataset": "data_stec", "split": "Ăn trộm", "n_frames": "", "fps": ""})
+        rows.append({"video_id": f"n_{i}", "path": "Security_guard_standing/v.mp4", "dataset": "data_stec", "split": "Security_guard_standing", "n_frames": "", "fps": ""})
+        rows.append({"video_id": f"u_{i}", "path": "SmartHome Bench LLM/v.mp4", "dataset": "data_stec", "split": "SmartHome Bench LLM", "n_frames": "", "fps": ""})
+
+    manifest = tmp_path / "stec_ex.csv"
+    with open(manifest, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=["video_id", "path", "dataset", "split", "n_frames", "fps"])
+        w.writeheader()
+        w.writerows(rows)
+
+    out_json = tmp_path / "d1_ex.json"
+    rc = main([
+        "--manifest", str(manifest), "--checkpoint", str(ckpt), "--cache-dir", str(cache_dir),
+        "--out", str(out_json), "--train-head", "--exclude-unknown", "--cv-folds", "4", "--device", "cpu",
+    ])
+    assert rc == 0
+    payload = json.loads(out_json.read_text(encoding="utf-8"))
+    assert payload["exclude_unknown"] is True
+    assert payload["unknown_folder_breakdown"] == {"SmartHome Bench LLM": 4}
+    assert "Unknown" not in payload["multiclass_head"]["classes"]
+    assert payload["multiclass_head"]["cv_4fold"]["n_evaluated"] == 8
+    assert set(payload["multiclass_head"]["cv_4fold"]["oof_per_class"].keys()) == {"Stealing", "Normal"}

@@ -177,3 +177,19 @@ Two idle readings 10 minutes 26 seconds apart, both at 1% GPU utilization.
 | Verdict | **go** |
 
 First reading `2026-12-09T19:39:09+07:00` was `1%` util, `38 C`, `113 GiB` available, same PID `416877` at `395 MiB`. This go covers UCF-Crime test `SigLIP 2-SO400M` 2 fps embedding extraction (290 videos), RAG KB captioning, and C1/C2/C3 evaluations.
+
+## 2026-12-11 go
+
+The box was idle after XD-Violence `SigLIP 2-SO400M` 2 fps embedding extraction completed (`XD_EMBED_ALL_DONE`).
+
+| Field | Value |
+|---|---|
+| Timestamp | 2026-12-11T09:46:59+07:00, read from the box (`date -Iseconds`) |
+| Host | `aitopatom-d4ac`, reached as `gx10@100.104.163.47` port 22 |
+| GPU util | 0% |
+| Temperature | 60 C |
+| Memory | `[N/A]` (GB10 unified memory). Host `free -h`: 121 GiB total, 114 GiB available |
+| Resident PIDs | none. `nvidia-smi --query-compute-apps` returned no rows |
+| Verdict | **go** |
+
+Confirmed idle again before Tier-2 `C3` launches (`0%`, `44 C` before UCF-Crime `C3`; `0%`, `52 C` before XD-Violence `C3`). This go covered Tier-1 joint `TemporalMILModel` training/ablations, unified RAG KB mining, and locked `C1`/`C2`/`C3`/`D1` evaluations across UCF-Crime, XD-Violence, and `Data_stec`.
