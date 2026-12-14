@@ -1,11 +1,12 @@
-# Video Anomaly Detection & Surveillance Alerting (Zero-Shot → Weakly-Supervised MIL v3b + VLM)
+# Xây dựng hệ thống Vision-RAG và đồ thị tri thức ontology cho bài toán dự đoán, phân tích hành vi bất thường trên camera CCTV
 
-Hệ thống phát hiện bất thường trong video giám sát và điều phối cảnh báo có quy trình xử lý: bắt đầu từ
-mốc **không cần huấn luyện** (zero-shot / training-free: SigLIP 2 → prompt tổng quát → lọc thời gian →
-**Qwen2.5-VL-3B** kiểm chứng tầng 2 → Alert Policy Graph → dashboard Streamlit), và mở rộng sang nhánh
-**Weakly-Supervised Temporal MIL v3b** (`motion-delta` + `domain-FiLM` + đa thang `top-k`), **FAISS RAG**
-(`C2`), **hợp nhất mềm VLM** (`C3` với `Qwen3SoftVerifier`), huấn luyện liên miền trên **XD-Violence**
-và chuyển giao miền thương mại **Data\_stec** (`D1`, phân loại 6 lớp S-TEC).
+Hệ thống **Vision-RAG** kết hợp **đồ thị tri thức / ontology điều phối cảnh báo** (Alert Policy Graph)
+cho bài toán dự đoán và phân tích hành vi bất thường trên camera CCTV: bắt đầu từ mốc **không cần huấn
+luyện** (zero-shot / training-free: SigLIP 2 → prompt tổng quát → lọc thời gian → **Qwen2.5-VL-3B** kiểm
+chứng tầng 2 → Alert Policy Graph → dashboard Streamlit), và mở rộng sang nhánh **Weakly-Supervised
+Temporal MIL v3b** (`motion-delta` + `domain-FiLM` + đa thang `top-k`), **Vision-RAG với FAISS** (`C2`),
+**hợp nhất mềm VLM** (`C3` với `Qwen3SoftVerifier`), huấn luyện liên miền trên **XD-Violence** và chuyển
+giao miền thương mại **Data\_stec** (`D1`, phân loại 6 lớp S-TEC).
 
 > **Đọc đúng thuật ngữ:** SigLIP 2 là **dual-encoder**, không phải VLM sinh ngôn ngữ — nó chỉ xuất vector
 > nhúng cho từng khung hình. Phần suy luận/mô tả sự việc và kiểm chứng ngôn ngữ thị giác ở tầng 2 do
