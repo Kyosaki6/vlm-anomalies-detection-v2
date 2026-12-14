@@ -1,0 +1,59 @@
+# Chương 4c: Mở rộng Weakly-Supervised MIL v3b, Huấn luyện Liên miền XD-Violence và Chuyển giao `Data_stec`
+
+Chương này ghi nhận các kết quả nâng cấp sau mốc baseline zero-shot (`A4c` / `A6` ở Chương 4) và thử nghiệm RAFT (`04b-trained.md`), bao gồm: (1) kiến trúc `TemporalMILModel` v3b kết hợp đặc trưng chuyển động bậc nhất (`motion-delta`), điều chế `domain-FiLM`, đa thang `top-k` bắt sự kiện ngắn và lấy mẫu cân bằng theo lớp giữ nguyên tỷ lệ `50%` video bình thường; (2) hợp nhất mềm tầng 2 với `Qwen3SoftVerifier` (`C3`); (3) đánh giá đa nhãn trên XD-Violence (799 video); và (4) chuyển giao miền an ninh thương mại `Data_stec` (`D1`) kèm phân loại đa lớp và kiểm chứng chéo 5-fold OOF.
+
+Mọi con số dưới đây được trích trực tiếp từ các tệp JSON đã khóa trong `results/`, với khoảng tin cậy 95% (95% CI) tái lấy mẫu theo **video** (`n_bootstraps=1000`, `seed=42`) và kiểm tra rò rỉ dữ liệu bằng `python scripts/check_leakage.py --check-all` (`0 leakage`).
+
+---
+
+## 4c.1. Tiến trình hiệu năng trên UCF-Crime (290 video)
+
+| Cấu hình | Mô tả ngắn | Micro AUC (%) `[95% CI]` | Micro AP (%) | Macro VidAUC (%) | FA/hour | Incident Recall (%) | Window Precision (%) | Nguồn |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| `A4c` | Zero-shot Tier-1 (SigLIP 2 + memory) | 73.00 `[64.45, 81.15]` | — | 63.35 | 20.64 | 51.90 | 28.00 | `results/ablation_A4c.json` |
+| `A6` | Zero-shot Tier-2 (Qwen2.5-VL-3B lọc cứng) | 67.90 `[58.39, 77.49]` | — | — | **0.17** | 39.70 | 49.60 | `results/ablation_A6.json` |
+| `C1_joint_replay` | Temporal MIL liên miền (trước v3b) | 85.68 `[80.91, 89.96]` | 26.53 | 68.81 | 7.32 | 91.67 | 65.99 | `results/eval_C1_joint_replay_ucf.json` |
+| `C1_v3b_replay` | Temporal MIL v3b (`motion-delta` + `FiLM` + 80/20 replay) | 87.34 `[81.98, 91.37]` | 31.27 | 68.76 | 7.49 | **93.59** | **68.21** | `results/eval_C1_v3b_replay_ucf.json` |
+| **`C3_v3b_replay`** | **MIL v3b + `Qwen3SoftVerifier` hợp nhất mềm (`cctv`)** | **89.19** `[84.93, 92.52]` | **39.45** | **73.60** | 7.49 | **93.59** | 67.86 | `results/eval_C3_v3b_replay_ucf.json` |
+
+![Tiến trình AUC micro trên UCF-Crime từ Zero-Shot đến MIL v3b + Qwen3-VL](../results/figures/06_headline_progression.png){width=95%}
+
+So với mốc zero-shot `A4c` (73.00%), `C3_v3b_replay` nâng frame-level micro AUC lên **89.19%** (`+16.19` điểm phần trăm), vượt xa tham chiếu zero-shot LAVAD (80.3%) và tăng incident recall từ 51.9% lên **93.59%** với `7.49` FA/hour.
+
+---
+
+## 4c.2. Phân tích theo từng lớp sự cố (Per-Label Diagnostics)
+
+### UCF-Crime (`C1_v3b_replay` → `C3_v3b_replay`, 290 video)
+
+Hợp nhất mềm bằng `Qwen3SoftVerifier` cải thiện mạnh các lớp có tín hiệu thị giác rõ (`Fighting +28.11%`, `Explosion +16.31%`, `Stealing +13.60%`, `RoadAccidents +10.66%`), nhưng vẫn gây suy giảm cục bộ trên các lớp hành vi kín đáo hoặc ban đêm như `Burglary` (`-16.60%`), `Robbery` (`-15.01%`) và `Abuse` (`-7.32%`), trong khi `Shoplifting` còn thấp (`61.73%` VidAUC, `5.98%` PoolAP).
+
+![So sánh Video AUC theo lớp trên UCF-Crime giữa C1_v3b_replay và C3_v3b_replay](../results/figures/07_ucf_per_class_c1_vs_c3.png){width=95%}
+
+### XD-Violence (`C1_v3b_joint` → `C3_v3b_joint`, 799 video)
+
+Trên tập kiểm thử XD-Violence (799 video đa nhãn), `C1_v3b_joint` đạt **93.62%** micro AUC (`[92.48, 94.65]`), **75.68%** micro AP và **80.24%** macro VidAUC (`99.68%` incident recall). Tầng 2 `C3_v3b_joint` tăng mạnh Pooled AP cho `Abuse` (`+19.83%` → `67.10%`), `Explosion` (`+16.51%` → `66.94%`), `Riot` (`+4.87%` → `93.72%`), trong khi `RoadAccidents` là lớp yếu nhất (`65.78%` VidAUC, `47.25%` PoolAP).
+
+![So sánh Pooled AP theo lớp trên XD-Violence giữa C1_v3b_joint và C3_v3b_joint](../results/figures/08_xd_per_class_c1_vs_c3.png){width=95%}
+
+---
+
+## 4c.3. Chuyển giao miền thương mại `Data_stec` (`D1`) và Đánh giá 5-Fold OOF
+
+Kiểm toán `manifests/datastec_videos.csv` (548 video, 547 có embedding hợp lệ, 1 tệp lỗi `smartbench_0136`) cho thấy toàn bộ `406` video rơi vào nhãn `"Unknown"` trước đây đều nằm trong thư mục `SmartHome Bench LLM` không có tệp nhãn chuẩn trên đĩa (`unknown_folder_breakdown: {"SmartHome Bench LLM": 406}`). Vì `38/58` video lớp `Stealing` (`Ăn trộm/`) cũng là các đoạn `smartbench_*.mp4`, việc đưa `406` video chưa gán nhãn vào làm một lớp `"Unknown"` gây nhiễu nhãn trực tiếp lên `Stealing`.
+
+Sau khi nâng cấp `scripts/eval_datastec.py` với: (1) chuẩn hóa tên thư mục tiếng Việt/tiếng Anh (NFC/NFD, `đ`/`Đ`, phân cách hỗn hợp); (2) MIL-attention pooling (`3*D`) kết hợp đặc trưng cosine với prototype văn bản SigLIP 2 cho 9 lớp S-TEC (`2*C`); (3) kiểm chứng chéo phân tầng 5-fold OOF (`--cv-folds 5`); và (4) tùy chọn `--exclude-unknown` để huấn luyện/đánh giá bộ phân loại trên đúng `141` video có nhãn S-TEC chuẩn:
+
+| Lớp S-TEC (`Data_stec`) | Support | Baseline Val F1 | Overhaul + `Unknown` OOF F1 | Overhaul `--exclude-unknown` OOF Precision | Overhaul `--exclude-unknown` OOF Recall | Overhaul `--exclude-unknown` OOF F1 |
+|---|---:|---:|---:|---:|---:|---:|
+| `Normal` | 21 | 0.8889 | 0.9524 | 0.9545 | 1.0000 | **0.9767** |
+| `Stealing` | 58 | 0.3158 | 0.3621 | 0.9167 | 0.7586 | **0.8302** |
+| `Fighting` | 33 | 0.7059 | 0.6479 | 0.6757 | 0.7576 | **0.7143** |
+| `Sleeping_On_Duty` | 10 | 0.5000 | 0.5714 | 0.7500 | 0.6000 | **0.6667** |
+| `Fallen_Person` | 16 | 0.8571 | 0.6154 | 0.5500 | 0.6875 | **0.6111** |
+| `Unauthorized_Access` | 3 | 0.0000 | 0.0000 | 0.0000 | 0.0000 | 0.0000 |
+| **Tổng hợp** | **141** | 0.6026 | 0.5830 | — | 0.7589 acc | **0.6332** (5 lớp `n>=10`: **0.7598**) |
+
+Zero-shot video AUC trên `Data_stec` tăng từ **76.79%** lên **92.95%** (`+16.16%`), và F1 5-fold OOF của `Stealing` tăng từ **31.58%** lên **83.02%** (`+51.44%`). Lớp `Unauthorized_Access` chỉ có `n = 3` video nên chưa đủ mẫu cho đầu phân loại có giám sát.
+
+![So sánh F1 theo lớp trên Data_stec D1 trước và sau khi nâng cấp](../results/figures/09_datastec_d1_overhaul.png){width=95%}

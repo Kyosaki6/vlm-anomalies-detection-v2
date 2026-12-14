@@ -8,6 +8,7 @@
 2. **Loại bỏ rò rỉ nhãn và chuẩn hóa thực nghiệm:** Hệ thống tuân thủ nguyên tắc không sử dụng tên loại tội phạm trong prompt phát hiện, thực hiện hiệu chỉnh ngưỡng hoàn toàn trên tập video bình thường và tính khoảng tin cậy thống kê bằng phương pháp bootstrap trên cấp độ video.
 3. **Chuyển đổi từ điểm số sang hành động điều phối:** Alert Policy Graph ánh xạ loại sự kiện cùng ngữ cảnh không gian và thời gian sang các lực lượng ứng cứu và quy trình xử lý cụ thể, đồng thời cung cấp đường dẫn giải thích minh bạch cho người vận hành.
 4. **Trực quan hóa qua bảng điều khiển:** Giao diện Streamlit cho phép xem lại video kèm dòng thời gian điểm số, danh sách cảnh báo thời gian thực và mô tả chi tiết từ mô hình VLM.
+5. **Mở rộng Weakly-Supervised MIL v3b, đa tập dữ liệu và chuyển giao thương mại:** Nâng cấp `TemporalMILModel` v3b (`motion-delta`, `domain-FiLM`, đa thang `top-k`, lấy mẫu cân bằng giữ `50%` normal) kết hợp hợp nhất mềm `Qwen3SoftVerifier` đưa UCF-Crime micro AUC lên **89.19%** (`93.59%` incident recall), đạt **93.62%** micro AUC / **80.24%** macro VidAUC trên XD-Violence (799 video), và trên miền thương mại `Data_stec` (`D1`) đạt **92.95%** zero-shot AUC cùng **83.02%** 5-fold OOF F1 cho lớp `Stealing` (tăng từ 31.58%).
 
 ## 5.2. Hạn chế của hệ thống
 
@@ -18,6 +19,7 @@ Bên cạnh những kết quả đạt được, đồ án tồn tại một s�
 3. **Phạm vi kiểm thử theo giới hạn thời gian:** Do kế hoạch rút ngắn còn 6 ngày, tập dữ liệu ShanghaiTech được đưa vào diện mở rộng và chưa thể hoàn tất việc giải mã và tính nhúng toàn diện; hệ thống tập trung toàn lực vào tập chuẩn UCF-Crime test split (290 video).
 4. **Tầng 2 giảm báo động giả nhưng làm mất sự cố thật:** trên UCF-Crime test, VLM đưa FA/hour từ 20.64 xuống 0.17 và precision cửa sổ từ 28.0% lên 49.6%, nhưng 22 cửa sổ giao nhãn mặt đất bị loại, incident recall giảm từ 51.9% xuống 39.7% và AUC micro giảm từ 73.00 xuống 67.90 (hiệu cặp -5.10, CI 95% [-11.42, -0.25]). Kiểm tay 20 cửa sổ cho precision cửa sổ được xác nhận 6/10 (CI rộng) và chưa kiểm tra được bỏ sót. Luật gộp OR trên chunk làm cửa sổ dài dễ bị xác nhận thừa. Nhãn cảnh báo do bộ định danh zero-shot quyết định vì tính tất định, dù trên mẫu 62 cửa sổ VLM gọi tên đúng nhiều hơn (83.9% so với 24.2%).
 5. **Vận hành ở chế độ xem lại (Replay Mode):** Để bảo đảm tính ổn định khi trình diễn trên các thiết bị không có GPU, bảng điều khiển hiện đọc dữ liệu từ các tệp kết quả JSON tính sẵn thay vì kết nối trực tiếp với luồng camera RTSP thời gian thực.
+6. **Chênh lệch hiệu năng theo từng lớp sự cố (Per-Label Gaps):** Trên UCF-Crime, `Shoplifting` vẫn là lớp khó nhất (`61.73%` VidAUC) và hợp nhất mềm VLM còn gây tụt điểm ở `Burglary` (`-16.6%`) / `Robbery` (`-15.0%`); trên XD-Violence là `RoadAccidents` (`65.78%` VidAUC); còn trên `Data_stec`, `406` video trong `SmartHome Bench LLM` chưa có nhãn chuẩn và lớp `Unauthorized_Access` chỉ có `n = 3` mẫu.
 
 ## 5.3. Hướng phát triển tiếp theo
 
