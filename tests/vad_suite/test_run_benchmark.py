@@ -118,6 +118,17 @@ def test_perfect_scorer_gives_auc_one(world):
     assert res["config"]["model_id"] == CLIP and res["commit"] == "testcommit"
 
 
+def test_segment_ablation_reports_frame_auc_without_legacy_calib_stats(world):
+    from vad.embed.cache import load_embeddings
+    cfg = pl.ABLATIONS["S1"]
+    bank = load_embeddings(cfg.model_id, "V3", cfg.sample_fps, world["cache"])
+    res = rb.run_ablation("S1", cfg, world["rows"], world["ann"], world["cache"], world["prompts"],
+                          n_bootstraps=20, commit="testcommit", normal_bank=bank)
+    assert 0.0 <= res["auc_micro"] <= 1.0
+    assert res["config"]["tier1_mode"] == "segment"
+    assert res["config"]["model_id"] == SIGLIP and res["commit"] == "testcommit"
+
+
 def test_inverted_scorer_gives_auc_zero(world):
     normal, abnormal = world["prompts"]
     res = _run(world, pl.ABLATIONS["A0"], prompts=(abnormal, normal))

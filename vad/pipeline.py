@@ -11,12 +11,18 @@ Một dataclass `PipelineConfig` giữ MỌI công tắc ablation, nên A0..A5 c
     A4  + top-k pooling + làm mượt thời gian
     A5  + normal memory (fuse)
 
-Thứ tự thời gian (theo vad/temporal/ops.py): robust_normalize -> window_topk_pool -> ema | median_smooth.
+    S1  Segment-then-Score, checkerboard novelty
+    S2  Segment-then-Score, Kernel Temporal Segmentation (DP)
+
+Tier-1 có hai mode:
+    legacy  : robust_normalize -> window_topk_pool -> ema | median_smooth -> candidate_windows (A0..A5c)
+    segment : Segment-then-Score theo `report/slides/temporal_segment_direction.tex` (S1/S2, mặc định mới)
+
 Hàm thuần: cùng đầu vào + cùng config = cùng điểm (không random).
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -28,6 +34,8 @@ from vad.interfaces import Embedder
 from vad.results import RunResult, make_metadata
 from vad.score.text import DEFAULT_LOGIT_SCALE, memory_anomaly_scores, text_anomaly_scores
 from vad.temporal.ops import candidate_windows, ema, median_smooth, robust_normalize, window_topk_pool
+from vad.temporal.segment import (Segment, SegmentConfig, checkerboard_novelty, dp_boundaries, hysteresis_windows,
+                                  novelty_boundaries, remove_background, score_segments, scores_to_frames)
 from vad.types import Window
 
 DEFAULT_PROMPTS = Path(__file__).resolve().parents[1] / "configs" / "prompts.yaml"
@@ -36,11 +44,12 @@ CLIP_B32_ID = "openai/clip-vit-base-patch32"
 PROMPT_SETS = ("baseline", "ensemble")
 SMOOTHING = ("none", "ema", "median")
 NORM_REFS = ("video", "calib")
+TIER1_MODES = ("legacy", "segment")
 
 
 @dataclass(frozen=True)
 class PipelineConfig:
-    """Tất cả công tắc ablation. Mặc định = A1 (SigLIP 2, 2 prompt, điểm thô)."""
+    """Tất cả công tắc ablation. Mặc định = segment (checkerboard); preset A0..A5c ghim `tier1_mode='legacy'`."""
 
     model_id: str = SIGLIP2_ID
     sample_fps: float = 1.0
@@ -55,9 +64,11 @@ class PipelineConfig:
     median_kernel: int = 5
     use_memory: bool = False                 # fuse điểm memory (few-shot normal reference)
     memory_weight: float = 0.5               # trọng số memory trong fuse, (0, 1]
-    threshold: float | None = None           # None = không trích cửa sổ
+    threshold: float | None = None           # legacy: ngưỡng cắt; segment: tau_high của hysteresis
     min_len_s: float = 1.0
     merge_gap_s: float = 2.0
+    tier1_mode: str = "segment"              # 'legacy' (A0..A5c) | 'segment' (S1/S2, mặc định mới)
+    segment: SegmentConfig = field(default_factory=SegmentConfig)
 
     def __post_init__(self) -> None:
         if self.prompt_set not in PROMPT_SETS:
@@ -66,6 +77,8 @@ class PipelineConfig:
             raise ValueError(f"smoothing phải thuộc {SMOOTHING}, nhận {self.smoothing!r}")
         if self.norm_ref not in NORM_REFS:
             raise ValueError(f"norm_ref phải thuộc {NORM_REFS}, nhận {self.norm_ref!r}")
+        if self.tier1_mode not in TIER1_MODES:
+            raise ValueError(f"tier1_mode phải thuộc {TIER1_MODES}, nhận {self.tier1_mode!r}")
         if self.norm_ref == "calib" and not self.per_video_norm:
             raise ValueError("norm_ref='calib' chỉ có nghĩa khi per_video_norm=True (công tắc bật chuẩn hoá)")
         if not self.sample_fps > 0:
@@ -74,12 +87,13 @@ class PipelineConfig:
             raise ValueError("pool_window_s phải >= 0 và pool_k >= 1")
         if not 0.0 < self.memory_weight <= 1.0:
             raise ValueError(f"memory_weight phải trong (0, 1], nhận {self.memory_weight}")
-        if self.use_memory and not self.per_video_norm:
-            raise ValueError("use_memory=True cần per_video_norm=True: text (xác suất) và memory (1 - cosine) "
-                             "khác thang đo, chỉ fuse được sau khi chuẩn hoá")
+        if self.use_memory and not self.per_video_norm and self.tier1_mode == "legacy":
+            raise ValueError("use_memory=True cần per_video_norm=True ở legacy mode: text (xác suất) và memory "
+                             "(1 - cosine) khác thang đo, chỉ fuse được sau khi chuẩn hoá")
 
 
 def _preset(model_id: str, **kw: Any) -> PipelineConfig:
+    kw.setdefault("tier1_mode", "legacy")          # preset đã đo A0..A5c giữ nguyên tầng temporal cũ
     return PipelineConfig(model_id=model_id, **kw)
 
 
@@ -92,6 +106,11 @@ _A5 = dict(_A4, use_memory=True, memory_weight=0.5)
 _A3C = dict(_A3, norm_ref="calib")
 _A4C = dict(_A4, norm_ref="calib")
 _A5C = dict(_A5, norm_ref="calib")
+# Segment-then-Score: cùng backbone/prompt/calib với A4c, nhưng thay tầng temporal bằng TAS + segment scoring.
+_SEG1 = dict(_A4C, tier1_mode="segment", use_memory=True,
+             segment=SegmentConfig(tas_method="checkerboard"))
+_SEG2 = dict(_A4C, tier1_mode="segment", use_memory=True,
+             segment=SegmentConfig(tas_method="dp"))
 
 ABLATIONS: dict[str, PipelineConfig] = {
     "A0": _preset(CLIP_B32_ID),
@@ -103,6 +122,8 @@ ABLATIONS: dict[str, PipelineConfig] = {
     "A3c": _preset(SIGLIP2_ID, **_A3C),
     "A4c": _preset(SIGLIP2_ID, **_A4C),
     "A5c": _preset(SIGLIP2_ID, **_A5C),
+    "S1": _preset(SIGLIP2_ID, **_SEG1),
+    "S2": _preset(SIGLIP2_ID, **_SEG2),
 }
 
 
@@ -124,6 +145,7 @@ class Tier1Result:
     memory_scores: np.ndarray | None         # điểm memory thô (T,) hoặc None
     scores: np.ndarray                       # điểm cuối sau tầng thời gian (T,)
     windows: tuple[Window, ...]
+    segments: tuple[Segment, ...] = ()       # chỉ có ở tier1_mode='segment'
 
     def to_run_result(self, config: PipelineConfig, commit: str = "", **meta: Any) -> RunResult:
         """Đóng gói cho dashboard/tier-2 (chưa có verify/alerts: tier-2 chưa chạy)."""
@@ -164,7 +186,7 @@ def _validate_frames(frame_embs: np.ndarray) -> np.ndarray:
 
 
 def temporal_stage(scores: np.ndarray, config: PipelineConfig) -> np.ndarray:
-    """pool -> smooth (chuẩn hoá nằm ngoài, vì còn phải fuse memory trước khi pool)."""
+    """Legacy: pool -> smooth (chuẩn hoá nằm ngoài, vì còn phải fuse memory trước khi pool)."""
     out = np.asarray(scores, dtype=np.float64)
     if config.pool_window_s > 0:
         window = max(1, int(round(config.pool_window_s * config.sample_fps)))
@@ -212,6 +234,31 @@ def compute_calib_stats(frame_embs_per_video: Sequence[np.ndarray], normal_embs:
     return CalibStats(t_med, t_mad, m_med, m_mad)
 
 
+def segment_stage(frame_embs: np.ndarray, text_scores: np.ndarray, memory_scores: np.ndarray | None,
+                  normal_bank: np.ndarray | None, config: PipelineConfig,
+                  video_id: str = "") -> tuple[np.ndarray, tuple[Segment, ...], tuple[Window, ...]]:
+    """Segment-then-Score: TAS -> chấm điểm đoạn -> (nếu có threshold) hysteresis ra Window.
+
+    `config.threshold` đóng vai tau_high; tau_low = `config.segment.tau_low_ratio * tau_high`.
+    """
+    cfg = config.segment
+    tilde = remove_background(frame_embs)
+    min_samples = max(1, int(round(cfg.min_segment_s * config.sample_fps)))
+    if cfg.tas_method == "checkerboard":
+        window = max(1, int(round(cfg.novelty_window_s * config.sample_fps)))
+        novelty = checkerboard_novelty(tilde, window)
+        boundaries = novelty_boundaries(novelty, cfg.novelty_delta, min_samples)
+    else:
+        boundaries = dp_boundaries(tilde, cfg.dp_penalty, min_samples)
+    segments = score_segments(frame_embs, text_scores, memory_scores, normal_bank, boundaries, cfg)
+    scores = scores_to_frames(segments, frame_embs.shape[0])
+    windows: tuple[Window, ...] = ()
+    if config.threshold is not None:
+        windows = tuple(hysteresis_windows(frame_embs, segments, config.threshold, cfg.tau_low_ratio, cfg.gamma,
+                                           config.sample_fps, video_id=video_id))
+    return scores, segments, windows
+
+
 def run_tier1(frame_embs: np.ndarray, normal_embs: np.ndarray, abnormal_embs: np.ndarray,
               config: PipelineConfig, video_id: str = "", normal_bank: np.ndarray | None = None,
               calib_stats: CalibStats | None = None) -> Tier1Result:
@@ -224,6 +271,11 @@ def run_tier1(frame_embs: np.ndarray, normal_embs: np.ndarray, abnormal_embs: np
         if normal_bank is None:
             raise ValueError("use_memory=True nhưng không truyền normal_bank (không được lặng lẽ bỏ qua)")
         memory = memory_anomaly_scores(frames, normal_bank)
+
+    if config.tier1_mode == "segment":
+        scores, segments, windows = segment_stage(frames, text, memory, normal_bank, config, video_id=video_id)
+        return Tier1Result(video_id=video_id, sample_fps=config.sample_fps, text_scores=text,
+                           memory_scores=memory, scores=scores, windows=windows, segments=segments)
 
     fused = text
     if config.per_video_norm:

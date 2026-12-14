@@ -49,7 +49,7 @@ results/        committed JSON (fake=false). Not a code package.
 | Alert rules (zones, time bands, escalation) | `configs/policy.yaml` |
 | UCF-Crime annotation parsing | `vad/datasets/ucf_crime.py` |
 | ROC-AUC with ties, video bootstrap, FA/hour | `vad/eval/metrics.py` |
-| Tier-1 ablation switches A0..A5 | `vad/pipeline.py` `ABLATIONS` / `PipelineConfig` |
+| Tier-1 ablation switches A0..A5c + S1/S2 | `vad/pipeline.py` `ABLATIONS` / `PipelineConfig` |
 | RunResult schema the dashboard reads | `vad/results.py` |
 | Dashboard loader (no streamlit) | `app/data.py` |
 | Which CLI writes which path | `scripts/AGENTS.md` |
@@ -66,7 +66,7 @@ Python LSP not installed. Inventory from `ast` on `vad/**/*.py` (73 public top-l
 | `VerifyResult` | class | `vad/types.py:69` | 15 | VLM verdict; rejected windows never become alerts |
 | `Alert` | class | `vad/types.py:78` | 7 | policy output; cooldown keyed by camera |
 | `load_annotations` | func | `vad/datasets/ucf_crime.py:59` | 14 | UCF GT parser; inclusive frame ranges |
-| `PipelineConfig` | class | `vad/pipeline.py:42` | 6 | every ablation switch; A0..A5 differ only here |
+| `PipelineConfig` | class | `vad/pipeline.py:42` | 6 | every ablation switch; A0..A5c legacy + S1/S2 segment differ only here |
 | `SigLIPEmbedder` | class | `vad/embed/siglip.py:55` | 7 | real embedder, SigLIP 2 and CLIP-B/32, one class |
 | `VLMVerifier` | class | `vad/verify/vlm.py:104` | — | real tier-2; raises, never invents a verdict |
 | `GraphPolicy` | class | `vad/graph/policy.py:72` | 6 | YAML to NetworkX alert policy |

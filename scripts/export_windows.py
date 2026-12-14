@@ -27,6 +27,7 @@ import run_benchmark as rb  # noqa: E402
 from vad.embed.cache import DEFAULT_CACHE_DIR  # noqa: E402
 from vad.pipeline import ABLATIONS, DEFAULT_PROMPTS, CalibStats, PipelineConfig, score_cached_video, with_threshold  # noqa: E402
 from vad.results import DEFAULT_RESULTS_DIR, RunResult, make_metadata, windows_path  # noqa: E402
+from vad.temporal.segment import SegmentConfig  # noqa: E402
 
 INDEX_NAME = "_index.json"
 
@@ -35,12 +36,19 @@ class ExportError(ValueError):
     """File ngưỡng không khớp config / không hợp lệ."""
 
 
+def _config_with_legacy_defaults(raw: Any) -> dict[str, Any]:
+    """File ngưỡng cũ chưa có `tier1_mode`/`segment`: đọc là legacy (đúng hành vi lúc calib)."""
+    if not isinstance(raw, dict):
+        return {}
+    return {"tier1_mode": "legacy", "segment": asdict(SegmentConfig()), **raw}
+
+
 def load_threshold_file(path: str | Path, ablation: str, config: PipelineConfig) -> tuple[float, CalibStats | None]:
     with open(path, encoding="utf-8-sig") as f:
         d = json.load(f)
     if d.get("ablation") != ablation:
         raise ExportError(f"{path} là của ablation {d.get('ablation')!r}, không phải {ablation!r}")
-    if d.get("config") != asdict(config):
+    if _config_with_legacy_defaults(d.get("config")) != asdict(config):
         raise ExportError(f"config trong {path} khác ABLATIONS[{ablation!r}] hiện tại: ngưỡng cũ không dùng được, "
                           "chạy lại scripts/calibrate_threshold.py")
     thr = d["calibration"]["threshold"]

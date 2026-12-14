@@ -36,7 +36,7 @@ def world(tmp_path):
         embs = np.stack([_unit(ad if t in anom else nd) + 0.01 * rng.standard_normal(DIM) for t in range(40)])
         save_embeddings(embs.astype(np.float32), MODEL, vid, 1.0, cache)
         rows.append({"video_id": vid, "n_frames": 1200, "fps": 30.0})
-    cfg = pl.PipelineConfig(model_id=MODEL, sample_fps=1.0, logit_scale=4.0)
+    cfg = pl.PipelineConfig(model_id=MODEL, sample_fps=1.0, logit_scale=4.0, tier1_mode="legacy")
     return {"rows": rows, "cache": cache, "prompts": prompts, "cfg": cfg, "tmp": tmp_path}
 
 def _export(w, thr=0.6, out=None, stats=None):
@@ -78,10 +78,13 @@ def test_missing_cache_lists_every_missing_id(world):
 
 # --- load_threshold_file -------------------------------------------------------------------
 
-def _thr_file(tmp_path, ablation="A4c", config=None, thr=1.17, stats=None):
+def _thr_file(tmp_path, ablation="A4c", config=None, thr=1.17, stats=None, drop=()):
     cfg = config if config is not None else pl.ABLATIONS[ablation]
+    cfg_dict = asdict(cfg)
+    for key in drop:
+        cfg_dict.pop(key, None)
     p = tmp_path / "t.json"
-    p.write_text(json.dumps({"ablation": ablation, "config": asdict(cfg), "calib_stats": stats,
+    p.write_text(json.dumps({"ablation": ablation, "config": cfg_dict, "calib_stats": stats,
                              "calibration": {"threshold": thr}}), encoding="utf-8")
     return p
 
@@ -89,6 +92,16 @@ def test_load_threshold_file_ok_with_calib_stats(tmp_path):
     stats = {"text_median": 0.6, "text_mad": 0.17, "memory_median": None, "memory_mad": None}
     thr, cs = ew.load_threshold_file(_thr_file(tmp_path, stats=stats), "A4c", pl.ABLATIONS["A4c"])
     assert thr == 1.17 and cs == pl.CalibStats(0.6, 0.17)
+
+def test_threshold_file_without_new_tier1_fields_reads_as_legacy(tmp_path):
+    p = _thr_file(tmp_path, drop=("tier1_mode", "segment"))
+    thr, _ = ew.load_threshold_file(p, "A4c", pl.ABLATIONS["A4c"])
+    assert thr == 1.17
+
+def test_threshold_file_with_another_tier1_mode_is_rejected(tmp_path):
+    p = _thr_file(tmp_path, config=replace(pl.ABLATIONS["A4c"], tier1_mode="segment"))
+    with pytest.raises(ew.ExportError, match="calibrate_threshold"):
+        ew.load_threshold_file(p, "A4c", pl.ABLATIONS["A4c"])
 
 def test_stale_threshold_file_with_changed_config_is_rejected(tmp_path):
     p = _thr_file(tmp_path)

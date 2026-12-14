@@ -41,11 +41,12 @@ def clip(prompts):
 def _cfg(**kw) -> pl.PipelineConfig:
     # logit_scale nhỏ: với vector tổng hợp, scale 100 làm sigmoid bão hoà về 0/1 (MAD = 0, chuẩn hoá suy biến)
     kw.setdefault("logit_scale", 4.0)
+    kw.setdefault("tier1_mode", "legacy")   # các test cũ kiểm tra A0..A5c
     return pl.PipelineConfig(model_id="fake-embedder-v0", **kw)
 
 
 def test_presets_cover_a0_to_a5_and_use_the_right_model():
-    assert list(pl.ABLATIONS) == ["A0", "A1", "A2", "A3", "A4", "A5", "A3c", "A4c", "A5c"]
+    assert list(pl.ABLATIONS) == ["A0", "A1", "A2", "A3", "A4", "A5", "A3c", "A4c", "A5c", "S1", "S2"]
     assert pl.ABLATIONS["A0"].model_id == pl.CLIP_B32_ID
     assert all(c.model_id == pl.SIGLIP2_ID for k, c in pl.ABLATIONS.items() if k != "A0")
     a = pl.ABLATIONS
@@ -59,11 +60,16 @@ def test_presets_cover_a0_to_a5_and_use_the_right_model():
         c = a[k + "c"]
         assert c.norm_ref == "calib" and c.per_video_norm
         assert replace(c, norm_ref="video") == a[k]          # biến thể c chỉ khác đúng nguồn thống kê
+    for k in ("A0", "A1", "A2", "A3", "A4", "A5", "A3c", "A4c", "A5c"):
+        assert a[k].tier1_mode == "legacy"                    # preset đã đo không đổi tầng temporal
+    assert a["S1"].tier1_mode == "segment" and a["S1"].segment.tas_method == "checkerboard"
+    assert a["S2"].tier1_mode == "segment" and a["S2"].segment.tas_method == "dp"
+    assert a["S1"].use_memory and a["S2"].use_memory
 
 
 @pytest.mark.parametrize("kw", [dict(prompt_set="x"), dict(smoothing="gauss"), dict(sample_fps=0.0),
                                 dict(pool_k=0), dict(pool_window_s=-1.0), dict(memory_weight=0.0),
-                                dict(use_memory=True)])
+                                dict(use_memory=True), dict(tier1_mode="sideways")])
 def test_config_rejects_bad_options(kw):
     with pytest.raises(ValueError):
         _cfg(**kw)
@@ -117,6 +123,58 @@ def test_every_switch_changes_the_scores(prompts, clip):
     raw = pl.run_tier1(frames, *prompts, _cfg()).scores
     for other in (pooled, ema_, med, mem, raw):
         assert not np.allclose(base, other)
+
+
+def test_segment_mode_produces_segments_and_windows(prompts, clip):
+    frames, bank = clip
+    cfg = _cfg(tier1_mode="segment", use_memory=True, per_video_norm=True,
+               segment=pl.SegmentConfig(tas_method="checkerboard", min_segment_s=0.0,
+                                        w_memory=0.0, w_contrast=0.0, w_variation=1.0),
+               threshold=0.0)
+    r = pl.run_tier1(frames, *prompts, cfg, normal_bank=bank[None], video_id="v1")
+    assert len(r.scores) == len(frames) and r.segments
+    assert r.segments[0].start == 0 and r.segments[-1].end == len(frames)
+    assert all(0 <= s.start < s.end <= len(frames) for s in r.segments)
+    assert r.windows and r.windows[0].video_id == "v1"
+
+
+def test_segment_mode_requires_memory_and_bank_when_weights_positive(prompts, clip):
+    frames, bank = clip
+    with pytest.raises(ValueError, match="memory_scores"):
+        pl.run_tier1(frames, *prompts, _cfg(tier1_mode="segment", per_video_norm=True,
+                                            segment=pl.SegmentConfig(w_contrast=0.0)), normal_bank=None)
+    with pytest.raises(ValueError, match="normal_bank"):
+        pl.run_tier1(frames, *prompts, _cfg(tier1_mode="segment", per_video_norm=True, use_memory=True,
+                                            segment=pl.SegmentConfig(w_memory=0.0)), normal_bank=None)
+
+
+def test_segment_dp_mode_is_selectable(prompts, clip):
+    frames, _ = clip
+    cfg = _cfg(tier1_mode="segment", per_video_norm=True,
+               segment=pl.SegmentConfig(tas_method="dp", w_memory=0.0, w_contrast=0.0))
+    r = pl.run_tier1(frames, *prompts, cfg)
+    assert r.segments and len(r.scores) == len(frames)
+
+
+def test_segment_mode_can_use_memory_without_legacy_norm():
+    cfg = _cfg(tier1_mode="segment", use_memory=True, per_video_norm=False,
+               segment=pl.SegmentConfig(w_contrast=0.0))
+    assert cfg.use_memory and not cfg.per_video_norm
+
+
+def test_segment_contrast_can_run_without_memory_scores(prompts, clip):
+    frames, bank = clip
+    cfg = _cfg(tier1_mode="segment", use_memory=False,
+               segment=pl.SegmentConfig(w_text=0.0, w_memory=0.0, w_contrast=1.0, w_variation=0.0))
+    r = pl.run_tier1(frames, *prompts, cfg, normal_bank=bank[None])
+    assert r.segments and r.memory_scores is None
+
+
+@pytest.mark.parametrize("aid", ["S1", "S2"])
+def test_segment_presets_run_without_legacy_calib_stats(aid, prompts, clip):
+    frames, bank = clip
+    r = pl.run_tier1(frames, *prompts, pl.ABLATIONS[aid], normal_bank=bank[None], video_id=aid)
+    assert r.segments and len(r.scores) == len(frames)
 
 
 def test_per_video_norm_is_robust_zscore(prompts, clip):

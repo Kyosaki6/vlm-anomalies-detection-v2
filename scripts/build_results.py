@@ -111,7 +111,7 @@ def _join_notes(*parts: str) -> str:
 
 
 def infer_ablation(config: PipelineConfig) -> str:
-    """Config -> tên preset ('A0'..'A5'), khớp sau khi bỏ qua `threshold`. Không khớp preset nào -> ''.
+    """Config -> tên preset ('A0'..'A5', 'S1'/'S2'), khớp sau khi bỏ qua `threshold`. Không khớp preset nào -> ''.
 
     Để file kết quả ghi được "A3" thay vì bắt người đọc so 16 trường config, và để một config tự chế
     không bị dán nhầm tên preset.
@@ -703,7 +703,7 @@ def main(argv: list[str] | None = None) -> int:
                                                       args.cache_dir) for r in calib_rows],
                                      max_frames=args.bank_max_frames)
         stats = None
-        if config.per_video_norm and config.norm_ref == "calib":
+        if config.tier1_mode == "legacy" and config.per_video_norm and config.norm_ref == "calib":
             if not args.calib_manifest:
                 p.error(f"{args.ablation} chuẩn hoá theo calib_normal: cần --calib-manifest manifests/ucf_calib_normal.csv")
             stats = build_calib_stats(args.calib_manifest, config, args.cache_dir, (normal_embs, abnormal_embs),

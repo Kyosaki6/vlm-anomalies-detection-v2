@@ -11,12 +11,12 @@ Each script is one stage. They share a manifest CSV and the embedding cache. The
 | `download_ucf_crime.py` | UCF test + calib-normal videos | treat as a test dependency |
 | `build_manifest.py` | `manifests/*.csv` | emit absolute paths unless `--allow-absolute` |
 | `precompute_embeddings.py` | `cache/` `.npy` per `--model` | mix fps/model across shards |
-| `run_benchmark.py` | `results/ablation_A*.json` | calibrate τ here; it only scores |
-| `calibrate_threshold.py` | threshold JSON from `calib_normal` | fit τ on the test split |
+| `run_benchmark.py` | `results/ablation_A*.json` | calibrate τ here; it only scores. S1/S2 run segment mode (frame AUC) |
+| `calibrate_threshold.py` | threshold JSON from `calib_normal` | fit τ on the test split; refuses `tier1_mode="segment"` |
 | `export_windows.py` | `results/windows/<id>.json` + `_index.json` | hand-edit windows after export |
 | `run_verify.py` | `results/verify/<id>/window_<i>.json` | point `--fake` at `results/verify` |
 | `build_results.py` | `results/run_A4c/<id>.json` + alerts | let a rejected window become an alert |
-| `eval_tier2.py` | tier-2 metrics JSON | drop `--no-paired` and still quote a delta |
+| `eval_tier2.py` | tier-2 metrics JSON | drop `--no-paired` and still quote a delta; refuses segment mode |
 | `eval_vlm_typing.py` | typing accuracy on confirmed∩GT windows | quote 83.9% as all-event accuracy |
 | `eval_typer.py` | zero-shot typer accuracy | compare against a gallery that contains the query |
 | `make_figures.py` | `results/figures/` | pick frames by eye; selection is rule-based |
@@ -42,6 +42,7 @@ Each script is one stage. They share a manifest CSV and the embedding cache. The
 - Do not default `--out-dir` to a path that already holds `fake=false` results.
 - `run_verify.py --fake` refuses `--out-dir results/verify`. `eval_tier2.py --allow-fake` writes `ablation: "A6-fake"` and refuses the default `results/ablation_A6.json`. Keep both guards.
 - `calibrate_threshold.py` rejects `norm_ref == "video"` (A3/A4/A5). A per-video median of 0 makes one global τ meaningless.
+- `calibrate_threshold.py` and `eval_tier2.py` reject `tier1_mode="segment"`: no calibrated `tau_high`/`tau_low`/`gamma` protocol yet. Do not reuse an A4c threshold file for S1/S2.
 - `eval_tier2.py` follows `notes/a6-protocol.md`. Do not change the metric after reading verdicts.
 - `run_benchmark.py --label-shift` / `--logit-scale` require `--tag`, so a diagnostic run cannot overwrite `ablation_A*.json`.
 - Do not document a flag that the argparse block does not have. The flag list is the contract tests lock.

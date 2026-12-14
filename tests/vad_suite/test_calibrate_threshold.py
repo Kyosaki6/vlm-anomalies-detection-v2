@@ -59,6 +59,11 @@ def test_uncalibratable_configs_refused(aid):
 def test_calibratable_configs_accepted(aid):
     ct.check_calibratable(pl.ABLATIONS[aid])
 
+@pytest.mark.parametrize("aid", ["S1", "S2"])
+def test_segment_mode_is_refused_until_it_has_a_protocol(aid):
+    with pytest.raises(ct.CalibrationError, match="segment"):
+        ct.check_calibratable(pl.ABLATIONS[aid])
+
 # --- operating_point ----------------------------------------------------------------------
 
 def _row(vid, n_frames, fps=30.0):
@@ -124,7 +129,7 @@ def test_no_normal_video_in_test_is_an_error_not_division_by_zero():
 
 def test_score_videos_rejects_length_mismatch(tmp_path):
     from vad.embed.cache import save_embeddings
-    cfg = pl.PipelineConfig(model_id="m", sample_fps=1.0)
+    cfg = pl.PipelineConfig(model_id="m", sample_fps=1.0, tier1_mode="legacy")
     save_embeddings(np.ones((5, 4), dtype=np.float32), "m", "V", 1.0, tmp_path)
     prompts = (np.ones((1, 4), np.float32), np.ones((1, 4), np.float32))
     with pytest.raises(rb.BenchmarkInputError, match="V"):

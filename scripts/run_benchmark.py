@@ -276,7 +276,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--manifest", required=True)
     p.add_argument("--annotations", default=str(DEFAULT_ANNOTATIONS))
     p.add_argument("--ablation", action="append", default=[], help=f"một trong {sorted(ABLATIONS)}; lặp lại được")
-    p.add_argument("--all", action="store_true", help="chạy mọi ablation (A0..A5, A3c..A5c)")
+    p.add_argument("--all", action="store_true", help="chạy mọi ablation (A0..A5c + S1/S2)")
     p.add_argument("--limit", type=int, default=None, help="chỉ chạy N video cách đều (chạy thử)")
     p.add_argument("--out-dir", default=str(DEFAULT_RESULTS))
     p.add_argument("--n-bootstraps", type=int, default=1000)
@@ -317,7 +317,7 @@ def main(argv: list[str] | None = None) -> int:
                 p.error(f"{aid} dùng normal memory: cần --calib-manifest manifests/ucf_calib_normal.csv")
             bank = build_bank(args.calib_manifest, config, args.cache_dir, args.bank_max_frames)
         stats = None
-        if config.per_video_norm and config.norm_ref == "calib":
+        if config.tier1_mode == "legacy" and config.per_video_norm and config.norm_ref == "calib":
             if not args.calib_manifest:
                 p.error(f"{aid} chuẩn hoá theo calib_normal: cần --calib-manifest manifests/ucf_calib_normal.csv")
             stats = build_calib_stats(args.calib_manifest, config, args.cache_dir, prompts, args.bank_max_frames)

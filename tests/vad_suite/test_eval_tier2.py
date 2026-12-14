@@ -18,7 +18,7 @@ from vad.temporal.ops import candidate_windows, expand_to_frames  # noqa: E402
 from vad.types import EventType, VerifyResult, Window  # noqa: E402
 
 TAU = 1.0
-CFG = replace(PipelineConfig(model_id="m"), sample_fps=1.0)
+CFG = replace(PipelineConfig(model_id="m", tier1_mode="legacy"), sample_fps=1.0)
 DUR = 100                                   # giây mỗi video, fps 30
 FPS = 30.0
 

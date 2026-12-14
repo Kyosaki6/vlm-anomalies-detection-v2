@@ -455,6 +455,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.allow_fake and out_path.resolve() == DEFAULT_OUT.resolve():
         p.error("--allow-fake không được ghi vào results/ablation_A6.json; dùng --out khác")
     config = ABLATIONS[args.ablation]
+    if config.tier1_mode != "legacy":
+        p.error("eval_tier2 hiện chỉ hỗ trợ tier1_mode='legacy': window của segment mode do hysteresis sinh ra, "
+                "không phải candidate_windows; cần protocol đánh giá riêng.")
     tau, stats = ew.load_threshold_file(args.threshold_file, args.ablation, config)
     proto = protocol_fingerprint()
     rows = rb.read_benchmark_manifest(args.manifest)

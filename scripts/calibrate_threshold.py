@@ -43,6 +43,9 @@ class CalibrationError(ValueError):
 
 
 def check_calibratable(config: PipelineConfig) -> None:
+    if config.tier1_mode == "segment":
+        raise CalibrationError("config tier1_mode='segment': hysteresis cần tau_high/tau_low/gamma, script này chưa "
+                               "hỗ trợ. Dùng run_benchmark cho frame AUC, hoặc thêm protocol calibrate riêng.")
     if config.per_video_norm and config.norm_ref == "video":
         raise CalibrationError("config chuẩn hoá theo video: median mỗi video = 0 nên ngưỡng cố định không có nghĩa "
                                "giữa các video. Dùng biến thể 'c' (A3c/A4c) hoặc config không chuẩn hoá.")
