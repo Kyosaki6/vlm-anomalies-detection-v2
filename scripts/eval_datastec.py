@@ -15,6 +15,7 @@ import csv
 import json
 import math
 import os
+import re
 import sys
 import time
 import unicodedata
@@ -39,10 +40,11 @@ DEFAULT_OUT = ROOT / "results" / "eval_D1_datastec.json"
 
 
 def _norm_key(text: str) -> str:
-    """Fold Unicode accents and lowercase for robust Vietnamese/English folder matching."""
+    """Fold Unicode accents, lowercase, and normalize separators for Vietnamese/English folder matching."""
     nfd = unicodedata.normalize("NFD", text.strip().lower())
     stripped = "".join(ch for ch in nfd if unicodedata.category(ch) != "Mn")
-    return stripped.replace("đ", "d")
+    folded = stripped.replace("đ", "d")
+    return re.sub(r"[\s_\-/\\]+", " ", folded).strip()
 
 
 def map_datastec_folder_to_event(split_or_path: str) -> tuple[str, bool]:
@@ -51,17 +53,30 @@ def map_datastec_folder_to_event(split_or_path: str) -> tuple[str, bool]:
     Returns ("Normal", False) for benign baseline folders, or (EventType, True) for incident folders.
     """
     k = _norm_key(split_or_path)
-    if any(tok in k for tok in ("normal", "benign", "patrol_normal", "standing", "walking")):
+    if any(tok in k for tok in ("normal", "benign", "patrol normal", "standing", "walking")):
         return "Normal", False
     if any(tok in k for tok in ("an trom", "trom cap", "steal", "theft", "shoplift")):
         return "Stealing", True
-    if any(tok in k for tok in ("danh nhau", "fight", "assault", "violence")):
+    if any(tok in k for tok in ("danh nhau", "gay roi", "fight", "assault", "violence")):
         return "Fighting", True
-    if any(tok in k for tok in ("nga", "fallen", "fall_")):
+    if any(tok in k for tok in ("te nga", "bat tinh", "fallen")) or re.search(r"\b(nga|fall)\b", k):
         return "Fallen_Person", True
-    if any(tok in k for tok in ("ngu", "sleep")):
+    if any(tok in k for tok in ("ngu gat", "sleep")) or re.search(r"\bngu\b", k):
         return "Sleeping_On_Duty", True
-    if any(tok in k for tok in ("nhay", "jump", "climb", "trespass", "unauthorized")):
+    if any(
+        tok in k
+        for tok in (
+            "nhay",
+            "treo tuong",
+            "dot nhap",
+            "jump",
+            "climb",
+            "trespass",
+            "unauthorized",
+            "hazardous area",
+            "restricted",
+        )
+    ):
         return "Unauthorized_Access", True
     if "crowd" in k:
         return "Crowd_Surge", True
@@ -69,7 +84,7 @@ def map_datastec_folder_to_event(split_or_path: str) -> tuple[str, bool]:
         return "Unattended_Luggage", True
     if any(tok in k for tok in ("fire", "smoke", "arson", "leak")):
         return "Fire_Leak_Damage", True
-    if "security_guard" in k:
+    if "security guard" in k:
         # Non-sleeping guard activity folders without explicit anomaly cue default to Normal
         if any(tok in k for tok in ("phone", "absent", "leaving")):
             return "Sleeping_On_Duty", True
@@ -252,6 +267,7 @@ def evaluate_datastec(
     per_category_scores: dict[str, list[float]] = defaultdict(list)
     pooled_feats: list[np.ndarray] = []
     mapped_labels: list[str] = []
+    unknown_folders: Counter[str] = Counter()
     flagged_count = 0
     skipped = 0
 
@@ -266,7 +282,10 @@ def evaluate_datastec(
         k = max(1, int(round(len(probs) * top_k_frac)))
         vid_score = float(np.sort(probs)[-k:].mean())
 
-        ev_label, is_anom = map_datastec_folder_to_event(r.get("split") or r.get("path", ""))
+        raw_folder = r.get("split") or r.get("path", "")
+        ev_label, is_anom = map_datastec_folder_to_event(raw_folder)
+        if ev_label == "Unknown":
+            unknown_folders[raw_folder] += 1
         video_scores.append(vid_score)
         video_is_anom.append(is_anom)
         per_category_scores[ev_label].append(vid_score)
@@ -310,6 +329,7 @@ def evaluate_datastec(
         "threshold": threshold,
         "flagged_above_threshold": flagged_count,
         "category_counts": dict(Counter(mapped_labels)),
+        "unknown_folder_breakdown": dict(unknown_folders.most_common(50)),
         "category_summary": category_summary,
         "multiclass_head": head_res,
         "elapsed_s": round(time.time() - t0, 2),

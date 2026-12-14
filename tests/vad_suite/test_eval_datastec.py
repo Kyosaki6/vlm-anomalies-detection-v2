@@ -31,6 +31,57 @@ def test_map_datastec_folder_to_event_vi_and_en():
     assert map_datastec_folder_to_event("Luggage") == ("Unattended_Luggage", True)
 
 
+def test_map_datastec_vietnamese_variants_and_unknown_breakdown(tmp_path: Path):
+    import unicodedata
+
+    assert map_datastec_folder_to_event("Trộm cắp tài sản") == ("Stealing", True)
+    assert map_datastec_folder_to_event("Đánh nhau gây rối") == ("Fighting", True)
+    assert map_datastec_folder_to_event("Người ngã bất tỉnh") == ("Fallen_Person", True)
+    assert map_datastec_folder_to_event("Bất tỉnh") == ("Fallen_Person", True)
+    assert map_datastec_folder_to_event("Té ngã") == ("Fallen_Person", True)
+    assert map_datastec_folder_to_event("Bảo vệ ngủ gật") == ("Sleeping_On_Duty", True)
+    assert map_datastec_folder_to_event("Trèo tường đột nhập") == ("Unauthorized_Access", True)
+    assert map_datastec_folder_to_event("Trèo_tường_đột_nhập") == ("Unauthorized_Access", True)
+    assert map_datastec_folder_to_event(unicodedata.normalize("NFD", "Đánh_nhau")) == ("Fighting", True)
+    assert map_datastec_folder_to_event("NHẢY") == ("Unauthorized_Access", True)
+    assert map_datastec_folder_to_event("Person_Approaching_a_Hazardous_Area") == ("Unauthorized_Access", True)
+    assert map_datastec_folder_to_event("Unauthorized_person") == ("Unauthorized_Access", True)
+    assert map_datastec_folder_to_event("Fire_and_Smoke") == ("Fire_Leak_Damage", True)
+    assert map_datastec_folder_to_event("SmartHome Bench LLM") == ("Unknown", True)
+
+    # Verify unknown_folder_breakdown is reported in evaluate_datastec() output
+    dim = 16
+    model = TemporalMILModel(in_dim=dim, hidden_dim=8, num_layers=1, num_heads=2, dropout=0.0)
+    ckpt = tmp_path / "mil.pt"
+    torch.save(
+        {
+            "state_dict": model.state_dict(),
+            "config": {
+                "in_dim": dim, "hidden_dim": 8, "num_layers": 1, "num_heads": 2, "dropout": 0.0,
+                "model_id": "fake/siglip2", "fps": 2.0, "debias_beta": 0.5,
+            },
+        },
+        ckpt,
+    )
+    cache_dir = tmp_path / "cache"
+    rng = np.random.default_rng(7)
+    rows = []
+    for i in range(2):
+        save_embeddings(rng.normal(size=(6, dim)).astype(np.float32), "fake/siglip2", f"unk_{i}", 2.0, cache_dir)
+        rows.append({"video_id": f"unk_{i}", "path": "SmartHome Bench LLM/v.mp4", "dataset": "data_stec", "split": "SmartHome Bench LLM", "n_frames": "", "fps": ""})
+    save_embeddings(rng.normal(size=(6, dim)).astype(np.float32), "fake/siglip2", "norm_0", 2.0, cache_dir)
+    rows.append({"video_id": "norm_0", "path": "Security_guard_standing/v.mp4", "dataset": "data_stec", "split": "Security_guard_standing", "n_frames": "", "fps": ""})
+
+    manifest = tmp_path / "stec_unk.csv"
+    with open(manifest, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=["video_id", "path", "dataset", "split", "n_frames", "fps"])
+        w.writeheader()
+        w.writerows(rows)
+
+    res = evaluate_datastec(manifest, ckpt, cache_dir=cache_dir, device="cpu")
+    assert res["unknown_folder_breakdown"] == {"SmartHome Bench LLM": 2}
+
+
 def test_evaluate_datastec_zeroshot_and_multiclass_head(tmp_path: Path):
     dim = 16
     model = TemporalMILModel(in_dim=dim, hidden_dim=8, num_layers=1, num_heads=2, dropout=0.0)
