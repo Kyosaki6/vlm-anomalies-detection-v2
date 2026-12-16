@@ -13,14 +13,15 @@ REAL_GATE_NOTE = REPO / "notes" / "gb10-gate.md"
 
 
 def test_real_gate_note_returns_false_for_stale_dates():
-    # Mục cuối là go 2026-12-11. Mọi ngày khác, kể cả no-go 2026-12-06 và go cũ 2026-12-09, từ chối.
+    # Mục cuối là override-go 2026-12-14 (không phải literal **go**). Mọi ngày cũ lẫn 2026-12-14 đều từ chối.
     assert not gate_is_go(REAL_GATE_NOTE, "2026-11-20")
     assert not gate_is_go(REAL_GATE_NOTE, "2026-11-21")
     assert not gate_is_go(REAL_GATE_NOTE, "2026-11-25")
     assert not gate_is_go(REAL_GATE_NOTE, "2026-12-06")
     assert not gate_is_go(REAL_GATE_NOTE, "2026-12-07")
     assert not gate_is_go(REAL_GATE_NOTE, "2026-12-09")
-    assert gate_is_go(REAL_GATE_NOTE, "2026-12-11")
+    assert not gate_is_go(REAL_GATE_NOTE, "2026-12-11")
+    assert not gate_is_go(REAL_GATE_NOTE, "2026-12-14")
 
 
 def test_synthetic_go_note_returns_true(tmp_path: Path):
