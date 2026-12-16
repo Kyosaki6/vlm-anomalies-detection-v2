@@ -189,6 +189,7 @@ def evaluate_c3_soft_vlm(
     allowed_sources: list[str] | None = None,
     domain_id: int | None = None,
     max_peaks: int = 1,
+    adaptive_clip_zoom: bool = False,
 ) -> dict[str, Any]:
     """Run C3 continuous soft VLM verification + 3-way fusion evaluation."""
     t0 = time.time()
@@ -239,7 +240,8 @@ def evaluate_c3_soft_vlm(
 
         for w in wins:
             plans = plan_peak_centered_clips(
-                w, s_c2, sample_fps=sample_fps, video_duration_s=dur_s, max_peaks=max_peaks
+                w, s_c2, sample_fps=sample_fps, video_duration_s=dur_s, max_peaks=max_peaks,
+                adaptive_zoom=adaptive_clip_zoom,
             )
             for plan in plans:
                 total_clips_scored += 1
@@ -350,6 +352,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--allowed-sources", default=None, help="Comma-separated RAG source filter")
     p.add_argument("--prompt-domain", default="cctv", choices=list(PROMPT_DOMAINS))
     p.add_argument("--max-peaks", type=int, default=1, help="Max peak-centered clips per short candidate window")
+    p.add_argument("--adaptive-clip-zoom", action="store_true", help="Use tighter 4-6s higher-fps clips on short <=6s candidate windows")
     p.add_argument("--cache-dir", default=str(DEFAULT_CACHE_DIR))
     p.add_argument("--verdict-cache", default="results/c3_soft_verdicts.jsonl")
     p.add_argument(
@@ -446,6 +449,7 @@ def main(argv: list[str] | None = None) -> int:
         allowed_sources=allowed,
         domain_id=domain_id,
         max_peaks=args.max_peaks,
+        adaptive_clip_zoom=args.adaptive_clip_zoom,
     )
     res["commit"] = _git_commit()
     res["timestamp"] = datetime.now(timezone.utc).isoformat(timespec="seconds")

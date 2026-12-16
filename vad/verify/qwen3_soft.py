@@ -27,7 +27,7 @@ from vad.graph.graphrag import GraphRAGContextPacket
 from vad.types import EventType, Window
 
 DEFAULT_QWEN3_MODEL_ID = "Qwen/Qwen3-VL-8B-Instruct"
-PROMPT_DOMAINS = ("cctv", "cctv_subtle", "general")
+PROMPT_DOMAINS = ("cctv", "cctv_subtle", "cctv_subtle_v2", "general")
 
 # Injectable runners for CPU unit tests (real model is lazy-loaded only when runners are None)
 LogitRunner = Callable[[str, str, Sequence[Any]], tuple[float, float]]
@@ -102,6 +102,7 @@ def plan_peak_centered_clips(
     min_frames: int = 8,
     max_frames: int = 16,
     max_peaks: int = 1,
+    adaptive_zoom: bool = False,
 ) -> list[ClipPlan]:
     """Plan dense 8-12s peak-centered clips (or sliding 12s sub-windows if window > 20s)."""
     if sample_fps <= 0 or video_duration_s <= 0:
@@ -143,13 +144,18 @@ def plan_peak_centered_clips(
 
     plans: list[ClipPlan] = []
     if (w_end - w_start) <= long_window_s:
+        eff_clip_s = clip_s
+        eff_clip_fps = clip_fps
+        if adaptive_zoom and (w_end - w_start) <= 6.0:
+            eff_clip_s = max(4.0, min(clip_s, (w_end - w_start) + 2.0))
+            eff_clip_fps = max(clip_fps, 2.5)
         peak_times = [_peak_in(w_start, w_end)] if max_peaks == 1 else _multi_peaks_in(w_start, w_end, max_peaks)
-        half = clip_s / 2.0
+        half = eff_clip_s / 2.0
         seen_spans: set[tuple[float, float]] = set()
         for peak_s in peak_times:
             c_start = max(0.0, peak_s - half)
-            c_end = min(video_duration_s, c_start + clip_s)
-            c_start = max(0.0, c_end - clip_s)
+            c_end = min(video_duration_s, c_start + eff_clip_s)
+            c_start = max(0.0, c_end - eff_clip_s)
             span = (round(c_start, 3), round(c_end, 3))
             if span in seen_spans:
                 continue
@@ -160,7 +166,7 @@ def plan_peak_centered_clips(
                     start_s=span[0],
                     end_s=span[1],
                     peak_s=round(peak_s, 3),
-                    timestamps_s=sample_clip_timestamps(c_start, c_end, clip_fps, min_frames, max_frames),
+                    timestamps_s=sample_clip_timestamps(c_start, c_end, eff_clip_fps, min_frames, max_frames),
                 )
             )
         return plans
@@ -451,6 +457,15 @@ class Qwen3SoftVerifier:
         "Check the CONFUSED_WITH false-alarm differentiators before deciding. "
         "Answer with a single word: Yes if a real security/safety anomaly is occurring, or No if normal."
     )
+    SYSTEM_SOFT_SUBTLE_V2 = (
+        "You are a precision CCTV surveillance anomaly verifier specializing in subtle, low-light, and burst incidents. "
+        "Carefully inspect the sequence of frames and the GraphRAG historical context, paying close attention to "
+        "subtle retail merchandise concealment into bags or clothing, low-light forced entry, perimeter/door/lock tampering, "
+        "or flashlight-lit after-hours intrusion, small or distant flames, ignition, or rising smoke plumes (arson/fire), "
+        "coercive counter confrontation, and sudden brief vehicle collisions, swerves, or pedestrian impacts. "
+        "Check the CONFUSED_WITH false-alarm differentiators before deciding. "
+        "Answer with a single word: Yes if a real security/safety anomaly is occurring, or No if normal."
+    )
     SYSTEM_SOFT_GENERAL = (
         "You are a precision video violence and anomaly verifier. "
         "Carefully inspect the sequence of video frames and the GraphRAG historical context. "
@@ -559,6 +574,14 @@ class Qwen3SoftVerifier:
             user = (
                 f"{ctx}\n\nQuestion: Is a real security or safety anomaly occurring in these CCTV frames "
                 "(including subtle item concealment, low-light forced entry, or sudden vehicle collision/impact)? "
+                "Reply Yes or No."
+            )
+        elif self.prompt_domain == "cctv_subtle_v2":
+            sys_prompt = self.SYSTEM_SOFT_SUBTLE_V2
+            user = (
+                f"{ctx}\n\nQuestion: Is a real security or safety anomaly occurring in these CCTV frames "
+                "(including subtle item concealment, low-light forced entry/intrusion, small or distant flames/smoke/arson, "
+                "or sudden brief vehicle collision/impact)? "
                 "Reply Yes or No."
             )
         else:

@@ -46,6 +46,27 @@ def test_qwen3_soft_verifier_prompt_domain_cctv_subtle():
     assert "vehicle" in subtle_text or "collision" in subtle_text
 
 
+def test_qwen3_soft_verifier_prompt_domain_cctv_subtle_v2():
+    assert "cctv_subtle_v2" in PROMPT_DOMAINS
+    seen = {}
+
+    def make_runner(key):
+        def _runner(sys_prompt, user_prompt, frames):
+            seen[key] = (sys_prompt, user_prompt)
+            return 1.5, 0.5
+        return _runner
+
+    Qwen3SoftVerifier(logit_runner=make_runner("cctv_subtle"), prompt_domain="cctv_subtle").score_clip(frames=["f1"])
+    Qwen3SoftVerifier(logit_runner=make_runner("cctv_subtle_v2"), prompt_domain="cctv_subtle_v2").score_clip(frames=["f1"])
+
+    v2_text = (seen["cctv_subtle_v2"][0] + "\n" + seen["cctv_subtle_v2"][1]).lower()
+    assert seen["cctv_subtle_v2"] != seen["cctv_subtle"]
+    assert "fire" in v2_text or "flame" in v2_text or "smoke" in v2_text
+    assert "conceal" in v2_text
+    assert "low-light" in v2_text or "forced entry" in v2_text
+    assert "vehicle" in v2_text or "collision" in v2_text
+
+
 def test_caption_rag_kb_auto_domain_switches_between_xd_and_ucf():
     from scripts.caption_rag_kb import CAPTION_SYSTEM, CAPTION_SYSTEM_GENERAL, resolve_caption_system_prompt
 

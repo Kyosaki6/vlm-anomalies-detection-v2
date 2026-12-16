@@ -202,6 +202,23 @@ def test_plan_peak_centered_clips_multi_peak():
         plan_peak_centered_clips(win, scores, sample_fps=2.0, video_duration_s=30.0, max_peaks=0)
 
 
+def test_plan_peak_centered_clips_adaptive_zoom_short_burst():
+    # 60s video at 2 fps; 1.5s burst collision around t=20s
+    scores = np.zeros(120, dtype=np.float64)
+    scores[40:43] = 0.95
+    burst_win = Window(video_id="V1", start_s=19.5, end_s=21.0, score=0.95)
+
+    legacy = plan_peak_centered_clips(burst_win, scores, sample_fps=2.0, video_duration_s=60.0, adaptive_zoom=False)
+    zoomed = plan_peak_centered_clips(burst_win, scores, sample_fps=2.0, video_duration_s=60.0, adaptive_zoom=True)
+
+    assert len(legacy) == 1 and len(zoomed) == 1
+    assert abs((legacy[0].end_s - legacy[0].start_s) - 10.0) < 1e-3
+    assert (zoomed[0].end_s - zoomed[0].start_s) <= 5.0
+    assert 8 <= len(zoomed[0].timestamps_s) <= 16
+    # Peak must remain inside zoomed clip
+    assert zoomed[0].start_s <= zoomed[0].peak_s <= zoomed[0].end_s
+
+
 def test_yes_no_probability_monotonic_and_stable():
     assert abs(yes_no_probability(0.0, 0.0) - 0.5) < 1e-9
     assert yes_no_probability(5.0, 0.0) > 0.99
