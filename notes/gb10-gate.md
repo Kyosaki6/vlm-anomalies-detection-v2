@@ -221,3 +221,19 @@ Task 4 Step 3 (`cctv_subtle` GPU VLM re-scoring) stays blocked until a same-day 
 | Memory | `[N/A]` (GB10 unified memory). Host `free -h`: 121 GiB total, 77 GiB available |
 | Resident PIDs | 1024567 `VLLM::EngineCore` 36851 MiB (idle at 0% util) |
 | Verdict | **override-go** (explicit user approval to run `--prompt-domain cctv_subtle` ~18 GiB bf16 alongside idle vLLM) |
+
+## 2026-12-16 no-go
+
+Read-only check before Phase B/C GPU runs in `docs/superpowers/plans/2026-12-16-improve-weak-labels-v4.md`.
+
+| Field | Value |
+|---|---|
+| Timestamp | 2026-12-16T07:42:49+07:00, read from the box (`date -Iseconds`) |
+| Host | `aitopatom-d4ac`, reached as `gx10@100.104.163.47` port 22 |
+| GPU util | 96% |
+| Temperature | 68 C |
+| Memory | `[N/A]` (GB10 unified memory). Host `free -h`: 121 GiB total, 63 GiB available |
+| Resident PIDs | 1610083 `VLLM::EngineCore` 51571 MiB |
+| Verdict | **no-go** (for GPU launches; CPU-only `CUDA_VISIBLE_DEVICES=""` Phase A steps proceed) |
+
+Phase B (`TemporalMILModel` v4 training) and Phase C (`cctv_subtle_v2` / `Data_stec` Qwen3-VL scoring) stay blocked until a same-day reading shows util under 10% and zero foreign compute PIDs. Nobody kills `VLLM::EngineCore`.

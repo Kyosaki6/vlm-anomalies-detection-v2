@@ -22,6 +22,7 @@ def test_real_gate_note_returns_false_for_stale_dates():
     assert not gate_is_go(REAL_GATE_NOTE, "2026-12-09")
     assert not gate_is_go(REAL_GATE_NOTE, "2026-12-11")
     assert not gate_is_go(REAL_GATE_NOTE, "2026-12-14")
+    assert not gate_is_go(REAL_GATE_NOTE, "2026-12-16")
 
 
 def test_synthetic_go_note_returns_true(tmp_path: Path):

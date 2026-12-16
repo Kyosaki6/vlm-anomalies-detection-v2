@@ -89,15 +89,15 @@
     - *Why this beats raw `high_conf_floor`:* A normal video with a flat high Tier-1 FP (`base ≈ 0.80`, `med ≈ 0.70`, `c = 0.10`) still gets full VLM suppression (`atten = 1.0`), preserving Micro AUC/AP. An anomalous dark burglary video with a localized Tier-1 peak (`base = 0.85`, `med = 0.05`, `c = 0.80`) is protected from peak-inversion!
 - Wire `--adaptive-decay` (`action="store_true"`) and `--contrast-gate-margin` (`type=float, default=None`) into `scripts/eval_c3_soft_vlm.py` and record both in the output JSON `weights` / `fusion` metadata.
 
-- [ ] **Step 1: Write failing tests in `tests/vad_suite/test_qwen3_soft.py`**
+- [x] **Step 1: Write failing tests in `tests/vad_suite/test_qwen3_soft.py`**
   - Verify default call (`adaptive_decay=False, contrast_gate_margin=None`) is byte-identical to previous formula.
   - Verify `adaptive_decay=True` decays a 2 s clip verdict faster than a 12 s clip verdict at `dist = 4 s`.
   - Verify `contrast_gate_margin=0.25` preserves within-video ranking (`AUC = 1.0`) when a localized peak (`base=0.85`, `med=0.05`) receives `p_vlm=0.02`, while still suppressing a flat normal-video FP (`base=0.80`, `med=0.75`).
   - Verify invalid `contrast_gate_margin` (`< 0`, `>= 1`, `NaN`) raises `ValueError`.
-- [ ] **Step 2: Run test to verify RED**
+- [x] **Step 2: Run test to verify RED**
   - `python -m pytest tests/vad_suite/test_qwen3_soft.py -k "adaptive_decay or contrast_gate" -v`
-- [ ] **Step 3: Implement in `vad/verify/qwen3_soft.py` and wire CLI flags in `scripts/eval_c3_soft_vlm.py`**
-- [ ] **Step 4: Run tests to verify GREEN and commit**
+- [x] **Step 3: Implement in `vad/verify/qwen3_soft.py` and wire CLI flags in `scripts/eval_c3_soft_vlm.py`**
+- [x] **Step 4: Run tests to verify GREEN and commit**
   - `python -m pytest tests/vad_suite/test_qwen3_soft.py tests/vad_suite/test_eval_xd_pipeline.py -v`
   - Commit: `feat(vlm): add adaptive verdict decay and within-video contrast suppression gating`
 
@@ -121,14 +121,14 @@
   - For a 1.5 s `RoadAccidents` burst, this samples a 4.0 s window at ~3 fps (10–12 frames) instead of a 10.0 s window where 85% of frames are normal traffic.
 - Update `configs/graphrag_sop.yaml` `events` entries for `Arson`, `Burglary`, `Shoplifting`, and `RoadAccidents` to add crisp visual differentiators (e.g., `Arson`: flickering orange/white flame glow, rising smoke column, person pouring/igniting near building or vehicle vs headlight glare/streetlights; `Burglary`: flashlight beam in dark room, prying door/window frame, rummaging behind counter after hours vs normal night cleaning).
 
-- [ ] **Step 1: Write failing tests in `tests/vad_suite/test_prompt_domain.py` and `tests/vad_suite/test_qwen3_soft.py`**
+- [x] **Step 1: Write failing tests in `tests/vad_suite/test_prompt_domain.py` and `tests/vad_suite/test_qwen3_soft.py`**
   - Verify `"cctv_subtle_v2"` is in `PROMPT_DOMAINS` and its system prompt mentions fire/smoke/arson alongside shoplifting, burglary, and vehicle collisions.
   - Verify `plan_peak_centered_clips(..., adaptive_zoom=True)` produces a `<= 5.0 s` clip with `>= 8` frames for a `1.5 s` window, while `adaptive_zoom=False` produces the exact legacy `10.0 s` clip.
   - Verify `configs/graphrag_sop.yaml` loads cleanly with `SurveillanceGraphRAG.from_yaml(...)`.
-- [ ] **Step 2: Run test to verify RED**
+- [x] **Step 2: Run test to verify RED**
   - `python -m pytest tests/vad_suite/test_prompt_domain.py tests/vad_suite/test_qwen3_soft.py -k "subtle_v2 or adaptive_zoom" -v`
-- [ ] **Step 3: Implement `cctv_subtle_v2`, `adaptive_zoom`, GraphRAG SOP cues, and wire `--adaptive-clip-zoom` in `scripts/eval_c3_soft_vlm.py`**
-- [ ] **Step 4: Run tests to verify GREEN and commit**
+- [x] **Step 3: Implement `cctv_subtle_v2`, `adaptive_zoom`, GraphRAG SOP cues, and wire `--adaptive-clip-zoom` in `scripts/eval_c3_soft_vlm.py`**
+- [x] **Step 4: Run tests to verify GREEN and commit**
   - `python -m pytest tests/vad_suite/test_prompt_domain.py tests/vad_suite/test_qwen3_soft.py tests/vad_suite/test_graphrag.py -v`
   - Commit: `feat(vlm): add cctv_subtle_v2 arson/burglary prompt, GraphRAG cues, and short-window zoom`
 
@@ -151,13 +151,13 @@
     3. Verdicts from `wins_low` are fused **strictly boost-only** (`vlm_weight_down = 0.0`): if Qwen3-VL confirms a missed subtle shoplifting/arson clip (`p_cal > s_c2`), it lifts the score; if Qwen3-VL says `"No"`, it leaves `s_c2` untouched (zero risk of hurting normal videos or inverting rankings).
     4. Respects the same resumable JSONL verdict cache (`--verdict-cache`).
 
-- [ ] **Step 1: Write failing tests in `tests/vad_suite/test_c3_routing.py`**
+- [x] **Step 1: Write failing tests in `tests/vad_suite/test_c3_routing.py`**
   - Verify a window peaking at `0.35` (below `trigger_threshold=0.50`) is skipped when `boost_trigger_threshold=None`, scored and lifted when `boost_trigger_threshold=0.25` and `p_vlm=0.95`, and never lowered when `p_vlm=0.05`.
   - Verify `boost_trigger_threshold >= trigger_threshold` or `<= 0` raises `ValueError`.
-- [ ] **Step 2: Run test to verify RED**
+- [x] **Step 2: Run test to verify RED**
   - `python -m pytest tests/vad_suite/test_c3_routing.py -v`
-- [ ] **Step 3: Implement dual-band boost-only routing in `scripts/eval_c3_soft_vlm.py`**
-- [ ] **Step 4: Run tests to verify GREEN and commit**
+- [x] **Step 3: Implement dual-band boost-only routing in `scripts/eval_c3_soft_vlm.py`**
+- [x] **Step 4: Run tests to verify GREEN and commit**
   - `python -m pytest tests/vad_suite/test_c3_routing.py tests/vad_suite/test_eval_xd_pipeline.py -v`
   - Commit: `feat(vlm): add uncertainty-band boost-only VLM routing for subtle Tier-1 misses`
 
@@ -194,14 +194,14 @@
   - `--balance-classes --class-balance-power 0.75` (with `normal_share=0.5` locked in `train_temporal_mil.py` from `v3b`).
 - Checkpoint backward compatibility: `load_mil_checkpoint` defaults `use_bg_delta = bool(cfg.get("use_bg_delta", False))` so all `v2`/`v3`/`v3b` checkpoints load cleanly.
 
-- [ ] **Step 1: Write failing tests in `tests/vad_suite/test_temporal_mil.py`**
+- [x] **Step 1: Write failing tests in `tests/vad_suite/test_temporal_mil.py`**
   - Test `TemporalMILModel(use_bg_delta=True)` forward pass with and without `mask` (verify padded positions do not alter valid-token `bg` mean!).
   - Test gradient flows to `bg_proj` and `bg_gate`.
   - Test legacy checkpoint dict (missing `use_bg_delta` key) loads cleanly via `load_mil_checkpoint`.
-- [ ] **Step 2: Run test to verify RED**
+- [x] **Step 2: Run test to verify RED**
   - `python -m pytest tests/vad_suite/test_temporal_mil.py -k "bg_delta" -v`
-- [ ] **Step 3: Implement `use_bg_delta` in `vad/models/temporal_mil.py`, `scripts/train_temporal_mil.py`, and `scripts/eval_temporal_mil.py`**
-- [ ] **Step 4: Run tests to verify GREEN and commit**
+- [x] **Step 3: Implement `use_bg_delta` in `vad/models/temporal_mil.py`, `scripts/train_temporal_mil.py`, and `scripts/eval_temporal_mil.py`**
+- [x] **Step 4: Run tests to verify GREEN and commit**
   - `python -m pytest tests/vad_suite/test_temporal_mil.py tests/vad_suite/test_train_temporal_mil.py -v`
   - Commit: `feat(mil): add masked video-background deviation branch (use_bg_delta) for subtle anomalies`
 
@@ -227,14 +227,14 @@
   - Concatenate the 6-D motion vector to the pooled video embedding (+ optional prototype features) **after** z-scoring strictly on each fold's `tr_idx` (`(x - tr_mean) / (tr_std + 1e-6)`).
   - Save `motion_mean` and `motion_std` inside the checkpoint dict when `--head-out` is written.
 
-- [ ] **Step 1: Write failing tests in `tests/vad_suite/test_eval_datastec.py`**
+- [x] **Step 1: Write failing tests in `tests/vad_suite/test_eval_datastec.py`**
   - Test `compute_temporal_motion_features` distinguishes a completely static video (`still_frac == 1.0`, `mean_delta == 0.0`), a fall-then-still video (`second_half_still_ratio < 0`), and a continuously moving video (`still_frac == 0.0`).
   - Test `T == 1` single-frame edge case returns finite 6-D vector without NaN/Inf.
   - Test `cross_validate_datastec_head(..., use_motion_features=True)` runs cleanly with zero fold leakage and improves/maintains OOF metrics on synthetic static-vs-dynamic data.
-- [ ] **Step 2: Run test to verify RED**
+- [x] **Step 2: Run test to verify RED**
   - `python -m pytest tests/vad_suite/test_eval_datastec.py -k "motion_features" -v`
-- [ ] **Step 3: Implement `compute_temporal_motion_features` and wire `--use-motion-features` in `scripts/eval_datastec.py`**
-- [ ] **Step 4: Run tests to verify GREEN and commit**
+- [x] **Step 3: Implement `compute_temporal_motion_features` and wire `--use-motion-features` in `scripts/eval_datastec.py`**
+- [x] **Step 4: Run tests to verify GREEN and commit**
   - `python -m pytest tests/vad_suite/test_eval_datastec.py -v`
   - Commit: `feat(datastec): add fold-standardized temporal motion and stillness features for multiclass head`
 
@@ -260,14 +260,14 @@
 - In `scripts/eval_datastec.py`:
   - Add `--vlm-fallback-preds` (optional JSONL path) + `--vlm-fallback-conf` (float, default `0.70`): inside `cross_validate_datastec_head`, if the VLM predicts a low-shot class (`train_counts[c] < low_shot_threshold`) with `confidence >= vlm_fallback_conf`, emit that class instead of letting the MLP collapse it to a majority class.
 
-- [ ] **Step 1: Write failing tests in `tests/vad_suite/test_classify_datastec_vlm.py`**
+- [x] **Step 1: Write failing tests in `tests/vad_suite/test_classify_datastec_vlm.py`**
   - Test strict JSON parsing of 7-class VLM output (valid JSON, fenced JSON, unknown label rejected, NaN confidence rejected).
   - Test resumable JSONL cache skips already-classified `video_id`s.
   - Test `--vlm-fallback-preds` rescues a 3-sample `Unauthorized_Access` class in `cross_validate_datastec_head` when VLM confidence >= 0.70 without altering high-support classes.
-- [ ] **Step 2: Run test to verify RED**
+- [x] **Step 2: Run test to verify RED**
   - `python -m pytest tests/vad_suite/test_classify_datastec_vlm.py -v`
-- [ ] **Step 3: Implement `scripts/classify_datastec_vlm.py` and wire `--vlm-fallback-preds` in `scripts/eval_datastec.py`**
-- [ ] **Step 4: Run tests to verify GREEN and commit**
+- [x] **Step 3: Implement `scripts/classify_datastec_vlm.py` and wire `--vlm-fallback-preds` in `scripts/eval_datastec.py`**
+- [x] **Step 4: Run tests to verify GREEN and commit**
   - `python -m pytest tests/vad_suite/test_classify_datastec_vlm.py tests/vad_suite/test_eval_datastec.py -v`
   - Commit: `feat(datastec): add Qwen3-VL 6-class clip classifier and low-shot fallback`
 
@@ -278,7 +278,7 @@
 All GB10 commands run on `gx10@aitopatom-d4ac`. Run `python scripts/check_leakage.py --check-all` before Phase B/C.
 
 #### Phase A — Zero-GPU / CPU-Only Verification (Run Immediately After Tasks 1 & 5)
-- [ ] **Step A1: Test Adaptive Decay + Contrast-Gated Fusion on existing UCF cached verdicts (`cctv` + `cctv_subtle`)**
+- [x] **Step A1: Test Adaptive Decay + Contrast-Gated Fusion on existing UCF cached verdicts (`cctv` + `cctv_subtle`)**
   Pre-registered, zero-sweep structural setting: `--adaptive-decay --contrast-gate-margin 0.25 --verdict-merge max`:
   ```bash
   CUDA_VISIBLE_DEVICES="" ~/vlm-lora-venv/bin/python scripts/eval_c3_soft_vlm.py \
@@ -294,7 +294,7 @@ All GB10 commands run on `gx10@aitopatom-d4ac`. Run `python scripts/check_leakag
     --adaptive-decay --contrast-gate-margin 0.25 \
     --out results/eval_C3_v3b_ens_max_contrast_ucf.json --device cpu
   ```
-- [ ] **Step A2: Test `Data_stec` temporal-motion features on CPU**
+- [x] **Step A2: Test `Data_stec` temporal-motion features on CPU**
   ```bash
   CUDA_VISIBLE_DEVICES="" ~/vlm-lora-venv/bin/python scripts/eval_datastec.py \
     --manifest manifests/datastec_videos.csv \
