@@ -59,12 +59,14 @@ class TemporalMILModel(nn.Module):
         num_heads: int = 4,
         dropout: float = 0.5,
         use_motion_delta: bool = False,
+        use_bg_delta: bool = False,
         num_domains: int = 0,
     ):
         super().__init__()
         self.in_dim = in_dim
         self.hidden_dim = hidden_dim
         self.use_motion_delta = bool(use_motion_delta)
+        self.use_bg_delta = bool(use_bg_delta)
         self.num_domains = int(num_domains)
 
         self.in_proj = nn.Sequential(
@@ -84,6 +86,18 @@ class TemporalMILModel(nn.Module):
         else:
             self.delta_proj = None
             self.delta_gate = None
+
+        if self.use_bg_delta:
+            self.bg_proj = nn.Sequential(
+                nn.Linear(in_dim, hidden_dim),
+                nn.LayerNorm(hidden_dim),
+                nn.GELU(),
+                nn.Dropout(dropout),
+            )
+            self.bg_gate = nn.Parameter(torch.tensor(0.2))
+        else:
+            self.bg_proj = None
+            self.bg_gate = None
 
         self.blocks = nn.ModuleList(
             [LocalGlobalTemporalBlock(hidden_dim, num_heads=num_heads, dropout=dropout) for _ in range(num_layers)]
@@ -134,6 +148,16 @@ class TemporalMILModel(nn.Module):
             if x.shape[1] > 1:
                 delta[:, 1:] = x[:, 1:] - x[:, :-1]
             h = h + self.delta_gate * self.delta_proj(delta)
+        if self.use_bg_delta and self.bg_proj is not None and self.bg_gate is not None:
+            if mask is not None:
+                w = mask.unsqueeze(-1).to(dtype=x.dtype)
+                bg = (x * w).sum(dim=1, keepdim=True) / w.sum(dim=1, keepdim=True).clamp_min(1.0)
+                bg_diff = (x - bg) * w
+                h = (h + self.bg_gate * self.bg_proj(bg_diff)) * w
+            else:
+                bg = x.mean(dim=1, keepdim=True)
+                bg_diff = x - bg
+                h = h + self.bg_gate * self.bg_proj(bg_diff)
         for blk in self.blocks:
             h = blk(h, key_padding_mask=key_padding_mask)
         h_cls = h
