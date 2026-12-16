@@ -202,6 +202,46 @@ def attention_pool_video_embedding(
     return np.concatenate([mean_v, max_v, attn_v], axis=0).astype(np.float32)
 
 
+def compute_temporal_motion_features(
+    embs: np.ndarray,
+    mil_probs: np.ndarray,
+    still_thresh: float = 0.05,
+) -> np.ndarray:
+    """Compute 6-D temporal motion & stillness summary vector for one video.
+
+    Features:
+      0: mean_delta — mean consecutive L2 embedding velocity ||e_t - e_{t-1}||
+      1: std_delta  — std of consecutive velocity
+      2: max_delta  — peak velocity
+      3: still_frac — fraction of steps with velocity < still_thresh
+      4: second_half_still_ratio — log1p(mean_2nd) - log1p(mean_1st)
+      5: mil_peak_score — max(mil_probs)
+    """
+    arr = np.asarray(embs, dtype=np.float32)
+    probs = np.asarray(mil_probs, dtype=np.float32).reshape(-1)
+    if arr.ndim != 2 or arr.shape[0] == 0 or probs.size == 0:
+        raise ValueError("embs must be non-empty 2-D and mil_probs non-empty 1-D")
+    if not (np.isfinite(arr).all() and np.isfinite(probs).all()):
+        raise ValueError("embs and mil_probs must be finite")
+
+    norms = np.linalg.norm(arr, axis=-1, keepdims=True)
+    unit = arr / np.maximum(norms, 1e-8)
+    mil_peak = float(np.max(probs))
+    if unit.shape[0] <= 1:
+        return np.array([0.0, 0.0, 0.0, 1.0, 0.0, mil_peak], dtype=np.float32)
+
+    diffs = np.linalg.norm(unit[1:] - unit[:-1], axis=-1)
+    mean_d = float(np.mean(diffs))
+    std_d = float(np.std(diffs))
+    max_d = float(np.max(diffs))
+    still_f = float(np.mean(diffs < still_thresh))
+    mid = max(1, len(diffs) // 2)
+    m1 = float(np.mean(diffs[:mid]))
+    m2 = float(np.mean(diffs[mid:])) if mid < len(diffs) else m1
+    half_ratio = float(math.log1p(m2) - math.log1p(m1))
+    return np.array([mean_d, std_d, max_d, still_f, half_ratio, mil_peak], dtype=np.float32)
+
+
 def compute_prototype_features(
     embs: np.ndarray,
     mil_probs: np.ndarray,
@@ -361,6 +401,7 @@ def train_datastec_multiclass_head(
     seed: int = 42,
     device: torch.device | str = "cpu",
     save_path: Path | None = None,
+    motion_features: np.ndarray | None = None,
 ) -> dict[str, Any]:
     """Train a lightweight multi-class head on pooled Data_stec embeddings (trains in < 2 min)."""
     classes = sorted(set(labels))
@@ -385,12 +426,27 @@ def train_datastec_multiclass_head(
 
     torch.manual_seed(seed)
     dev = torch.device(device)
-    x_tr = torch.from_numpy(features[train_idx]).to(dev)
+    x_tr_np = np.asarray(features[train_idx], dtype=np.float32)
+    x_va_np = np.asarray(features[val_idx], dtype=np.float32)
+    motion_mean: np.ndarray | None = None
+    motion_std: np.ndarray | None = None
+    if motion_features is not None:
+        m_all = np.asarray(motion_features, dtype=np.float32)
+        if m_all.ndim != 2 or m_all.shape[0] != len(labels):
+            raise ValueError(f"motion_features shape {m_all.shape} incompatible with {len(labels)} labels")
+        motion_mean = m_all[train_idx].mean(axis=0)
+        motion_std = m_all[train_idx].std(axis=0) + 1e-6
+        m_tr = (m_all[train_idx] - motion_mean) / motion_std
+        m_va = (m_all[val_idx] - motion_mean) / motion_std
+        x_tr_np = np.concatenate([x_tr_np, m_tr], axis=1).astype(np.float32)
+        x_va_np = np.concatenate([x_va_np, m_va], axis=1).astype(np.float32)
+
+    x_tr = torch.from_numpy(x_tr_np).to(dev)
     y_tr = torch.from_numpy(y_all[train_idx]).to(dev)
-    x_va = torch.from_numpy(features[val_idx]).to(dev)
+    x_va = torch.from_numpy(x_va_np).to(dev)
     y_va = torch.from_numpy(y_all[val_idx]).to(dev)
 
-    feat_dim = int(features.shape[1])
+    feat_dim = int(x_tr_np.shape[1])
     head = DataStecMultiClassHead(feat_dim=feat_dim, num_classes=len(classes)).to(dev)
     opt = torch.optim.AdamW(head.parameters(), lr=lr, weight_decay=1e-2)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs))
@@ -455,7 +511,11 @@ def train_datastec_multiclass_head(
 
     if save_path is not None and best_state is not None:
         save_path.parent.mkdir(parents=True, exist_ok=True)
-        torch.save({"state_dict": best_state, "classes": classes, "feat_dim": feat_dim}, save_path)
+        ckpt_payload: dict[str, Any] = {"state_dict": best_state, "classes": classes, "feat_dim": feat_dim}
+        if motion_mean is not None and motion_std is not None:
+            ckpt_payload["motion_mean"] = motion_mean.tolist()
+            ckpt_payload["motion_std"] = motion_std.tolist()
+        torch.save(ckpt_payload, save_path)
 
     return {
         "trained": True,
@@ -483,6 +543,7 @@ def cross_validate_datastec_head(
     low_shot_proto_alpha: float = 0.0,
     proto_temp: float = 0.07,
     proto_norm: str = "raw",
+    motion_features: np.ndarray | None = None,
 ) -> dict[str, Any]:
     """Stratified k-fold out-of-fold evaluation for DataStecMultiClassHead.
 
@@ -510,7 +571,12 @@ def cross_validate_datastec_head(
     cls_to_idx = {c: i for i, c in enumerate(classes)}
     y_all = np.array([cls_to_idx[c] for c in labels], dtype=np.int64)
     n_samples = len(labels)
-    feat_dim = int(feats.shape[1])
+    m_all: np.ndarray | None = None
+    if motion_features is not None:
+        m_all = np.asarray(motion_features, dtype=np.float32)
+        if m_all.ndim != 2 or m_all.shape[0] != n_samples:
+            raise ValueError(f"motion_features shape {m_all.shape} incompatible with {n_samples} labels")
+    feat_dim = int(feats.shape[1]) + (int(m_all.shape[1]) if m_all is not None else 0)
 
     aligned_proto_sims: np.ndarray | None = None
     if proto_sims is not None and low_shot_proto_alpha > 0.0:
@@ -550,9 +616,18 @@ def cross_validate_datastec_head(
             continue
 
         torch.manual_seed(seed + fold_id)
-        x_tr = torch.from_numpy(feats[tr_idx]).to(dev)
+        x_tr_np = feats[tr_idx]
+        x_va_np = feats[val_idx]
+        if m_all is not None:
+            m_mean = m_all[tr_idx].mean(axis=0)
+            m_std = m_all[tr_idx].std(axis=0) + 1e-6
+            m_tr = (m_all[tr_idx] - m_mean) / m_std
+            m_va = (m_all[val_idx] - m_mean) / m_std
+            x_tr_np = np.concatenate([x_tr_np, m_tr], axis=1).astype(np.float32)
+            x_va_np = np.concatenate([x_va_np, m_va], axis=1).astype(np.float32)
+        x_tr = torch.from_numpy(x_tr_np).to(dev)
         y_tr = torch.from_numpy(y_all[tr_idx]).to(dev)
-        x_va = torch.from_numpy(feats[val_idx]).to(dev)
+        x_va = torch.from_numpy(x_va_np).to(dev)
 
         head = DataStecMultiClassHead(feat_dim=feat_dim, num_classes=len(classes)).to(dev)
         opt = torch.optim.AdamW(head.parameters(), lr=lr, weight_decay=1e-2)
@@ -636,6 +711,7 @@ def evaluate_datastec(
     train_head: bool = False,
     head_out: Path | None = None,
     use_text_prototypes: bool = False,
+    use_motion_features: bool = False,
     proto_embs: np.ndarray | None = None,
     cv_folds: int = 5,
     exclude_unknown: bool = False,
@@ -674,6 +750,7 @@ def evaluate_datastec(
     video_is_anom: list[bool] = []
     per_category_scores: dict[str, list[float]] = defaultdict(list)
     pooled_feats: list[np.ndarray] = []
+    motion_feats_list: list[np.ndarray] = []
     proto_attn_sims: list[np.ndarray] = []
     mapped_labels: list[str] = []
     unknown_folders: Counter[str] = Counter()
@@ -710,6 +787,8 @@ def evaluate_datastec(
             feat = np.concatenate([feat, pfeat], axis=0).astype(np.float32)
             proto_attn_sims.append(pfeat[len(proto_names):])
         pooled_feats.append(feat)
+        if use_motion_features:
+            motion_feats_list.append(compute_temporal_motion_features(embs, probs))
         mapped_labels.append(ev_label)
         if vid_score >= threshold:
             flagged_count += 1
@@ -733,11 +812,14 @@ def evaluate_datastec(
     head_res = None
     if train_head:
         feat_mat = np.stack(pooled_feats, axis=0)
+        motion_mat = np.stack(motion_feats_list, axis=0) if motion_feats_list else None
         proto_mat = np.stack(proto_attn_sims, axis=0) if proto_attn_sims else None
         head_labels = mapped_labels
         if exclude_unknown:
             keep_idx = [i for i, lbl in enumerate(mapped_labels) if lbl != "Unknown"]
             feat_mat = feat_mat[keep_idx]
+            if motion_mat is not None:
+                motion_mat = motion_mat[keep_idx]
             if proto_mat is not None:
                 proto_mat = proto_mat[keep_idx]
             head_labels = [mapped_labels[i] for i in keep_idx]
@@ -745,7 +827,8 @@ def evaluate_datastec(
             head_res = {"trained": False, "reason": "No labelled samples remaining after excluding Unknown"}
         else:
             head_res = train_datastec_multiclass_head(
-                feat_mat, head_labels, seed=seed, device=dev, save_path=head_out
+                feat_mat, head_labels, seed=seed, device=dev, save_path=head_out,
+                motion_features=motion_mat,
             )
             if cv_folds >= 2:
                 cv_res = cross_validate_datastec_head(
@@ -760,6 +843,7 @@ def evaluate_datastec(
                     low_shot_proto_alpha=low_shot_proto_alpha,
                     proto_temp=proto_temp,
                     proto_norm=proto_norm,
+                    motion_features=motion_mat,
                 )
                 head_res[f"cv_{cv_folds}fold"] = cv_res
 
@@ -774,6 +858,7 @@ def evaluate_datastec(
         "zero_shot_video_auc": vid_auc,
         "threshold": threshold,
         "use_text_prototypes": bool(active_protos is not None),
+        "use_motion_features": bool(use_motion_features),
         "exclude_unknown": bool(exclude_unknown),
         "external_labels_applied": external_labels_applied,
         "low_shot_proto_alpha": float(low_shot_proto_alpha),
@@ -801,6 +886,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--threshold", type=float, default=0.5)
     p.add_argument("--train-head", action="store_true")
     p.add_argument("--use-text-prototypes", action="store_true")
+    p.add_argument("--use-motion-features", action="store_true", help="Append fold-standardized 6-D temporal motion & stillness features")
     p.add_argument("--cv-folds", type=int, default=5, help="Stratified k-fold CV (0 disables CV)")
     p.add_argument(
         "--exclude-unknown",
@@ -846,6 +932,7 @@ def main(argv: list[str] | None = None) -> int:
         train_head=args.train_head,
         head_out=Path(args.head_out) if args.train_head else None,
         use_text_prototypes=args.use_text_prototypes,
+        use_motion_features=args.use_motion_features,
         cv_folds=args.cv_folds,
         exclude_unknown=args.exclude_unknown,
         external_labels_path=args.external_labels,
