@@ -304,16 +304,23 @@ def fuse_vlm_residual(
     decay_tau_s: float = 6.0,
     vlm_weight_down: float | None = None,
     high_conf_floor: float = 0.75,
+    adaptive_decay: bool = False,
+    contrast_gate_margin: float | None = None,
 ) -> np.ndarray:
     """Proximity-gated residual fusion with temperature-scaled VLM probabilities.
 
     Outside VLM-evaluated windows, influence m(t) decays smoothly to 0 so un-evaluated
     normal frames retain their exact Tier-1 score s_base(t) instead of drifting to a flat prior.
 
-    When ``vlm_weight_down is None`` (default), uses symmetric blending with ``vlm_weight``.
+    When ``vlm_weight_down is None`` (default) and ``contrast_gate_margin is None``, uses symmetric
+    blending with ``vlm_weight``.
     When ``vlm_weight_down`` is provided, boosts (``p_cal >= s_base``) use ``vlm_weight`` while
     suppressions (``p_cal < s_base``) use ``vlm_weight_down`` and are further attenuated for
     high-confidence Tier-1 detections (``s_base >= high_conf_floor``).
+    When ``adaptive_decay=True``, each verdict uses ``min(decay_tau_s, max(1.0, 0.5 * dur_s))``.
+    When ``contrast_gate_margin`` is set in ``[0, 1)``, suppression on localized peaks
+    (``s_base - median(s_base) >= margin``) is smoothly attenuated while flat high-baseline
+    false positives retain full suppression.
     """
     base = np.asarray(s_base, dtype=np.float64)
     if base.ndim != 1:
@@ -326,6 +333,10 @@ def fuse_vlm_residual(
         raise ValueError(f"vlm_weight_down must be in [0, 1], got {vlm_weight_down}")
     if not (math.isfinite(high_conf_floor) and 0.0 <= high_conf_floor <= 1.0):
         raise ValueError(f"high_conf_floor must be in [0, 1], got {high_conf_floor}")
+    if contrast_gate_margin is not None and not (
+        math.isfinite(contrast_gate_margin) and 0.0 <= contrast_gate_margin < 1.0
+    ):
+        raise ValueError(f"contrast_gate_margin must be in [0, 1), got {contrast_gate_margin}")
     if not np.isfinite(base).all():
         raise ValueError("s_base contains NaN or Inf")
     w_down_val = vlm_weight if vlm_weight_down is None else float(vlm_weight_down)
@@ -346,20 +357,43 @@ def fuse_vlm_residual(
             v.start_s - times,
             np.where(times > v.end_s, times - v.end_s, 0.0),
         )
-        m = (dist == 0.0).astype(np.float64) if decay_tau_s <= 0.0 else np.exp(-dist / decay_tau_s)
+        if decay_tau_s <= 0.0:
+            m = (dist == 0.0).astype(np.float64)
+        else:
+            tau_eff = (
+                min(decay_tau_s, max(1.0, 0.5 * max(0.0, float(v.end_s) - float(v.start_s))))
+                if adaptive_decay
+                else decay_tau_s
+            )
+            m = np.exp(-dist / tau_eff)
         take = (m > best_m + 1e-9) | ((np.abs(m - best_m) <= 1e-9) & (p_cal > best_p))
         best_p = np.where(take, p_cal, best_p)
         best_m = np.where(take, m, best_m)
 
-    if vlm_weight_down is None:
+    if vlm_weight_down is None and contrast_gate_margin is None:
         eff_w = vlm_weight * best_m
     else:
         w_up = vlm_weight * best_m
-        atten = np.where(
-            base >= high_conf_floor,
-            np.clip((1.0 - base) / max(1.0 - high_conf_floor, 1e-6), 0.0, 1.0),
-            1.0,
-        )
+        atten = np.ones(base.size, dtype=np.float64)
+        if vlm_weight_down is not None:
+            atten = atten * np.where(
+                base >= high_conf_floor,
+                np.clip((1.0 - base) / max(1.0 - high_conf_floor, 1e-6), 0.0, 1.0),
+                1.0,
+            )
+        if contrast_gate_margin is not None:
+            med = float(np.median(base))
+            contrast = np.clip(base - med, 0.0, 1.0)
+            c_atten = np.where(
+                contrast >= contrast_gate_margin,
+                np.clip(
+                    1.0 - (contrast - contrast_gate_margin) / max(1.0 - contrast_gate_margin, 1e-6),
+                    0.0,
+                    1.0,
+                ),
+                1.0,
+            )
+            atten = atten * c_atten
         w_down = w_down_val * best_m * atten
         eff_w = np.where(best_p >= base, w_up, w_down)
     return (1.0 - eff_w) * base + eff_w * best_p

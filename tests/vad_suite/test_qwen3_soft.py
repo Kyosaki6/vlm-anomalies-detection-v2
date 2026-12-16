@@ -110,6 +110,60 @@ def test_fuse_vlm_residual_asymmetric_invalid_params():
         fuse_vlm_residual(base, sample_fps=2.0, verdicts=verdicts, vlm_weight_down=0.05, high_conf_floor=1.2)
 
 
+def test_fuse_vlm_residual_adaptive_decay_short_vs_long_clip():
+    # 40 samples at 2 fps = 20s; verdict inside [8, 10] (2s) vs [8, 20] (12s)
+    base = np.full(40, 0.2, dtype=np.float64)
+    short_v = [SoftClipVerdict(video_id="V1", start_s=8.0, end_s=10.0, p_vlm=0.98)]
+    long_v = [SoftClipVerdict(video_id="V1", start_s=8.0, end_s=20.0, p_vlm=0.98)]
+
+    fused_short_fixed = fuse_vlm_residual(
+        base, sample_fps=2.0, verdicts=short_v, vlm_weight=0.2, decay_tau_s=6.0, adaptive_decay=False
+    )
+    fused_short_adapt = fuse_vlm_residual(
+        base, sample_fps=2.0, verdicts=short_v, vlm_weight=0.2, decay_tau_s=6.0, adaptive_decay=True
+    )
+    fused_long_adapt = fuse_vlm_residual(
+        base, sample_fps=2.0, verdicts=long_v, vlm_weight=0.2, decay_tau_s=6.0, adaptive_decay=True
+    )
+    # At t = 4.25s (index 8, dist = 3.75s before start_s=8.0), adaptive short clip decays much faster
+    assert fused_short_adapt[8] < fused_short_fixed[8]
+    assert fused_short_adapt[8] < fused_long_adapt[8]
+    # Inside the clip (index 17, t=8.75s), both have m=1.0 so identical
+    assert fused_short_adapt[17] == pytest.approx(fused_short_fixed[17], abs=1e-12)
+
+
+def test_fuse_vlm_residual_contrast_gate_protects_peak_and_suppresses_flat_fp():
+    # Localized anomalous peak (e.g. dark burglary): med=0.05, peak=0.85 -> contrast=0.80
+    anom_base = np.full(20, 0.05, dtype=np.float64)
+    anom_base[8:12] = 0.85
+    # Flat normal-video FP: med=0.75, region=0.80 -> contrast=0.05
+    fp_base = np.full(20, 0.75, dtype=np.float64)
+    fp_base[8:12] = 0.80
+    verdicts = [SoftClipVerdict(video_id="V1", start_s=4.0, end_s=6.0, p_vlm=0.02)]
+
+    anom_sym = fuse_vlm_residual(
+        anom_base, sample_fps=2.0, verdicts=verdicts, vlm_weight=0.15, decay_tau_s=0.0
+    )
+    anom_gated = fuse_vlm_residual(
+        anom_base, sample_fps=2.0, verdicts=verdicts, vlm_weight=0.15, decay_tau_s=0.0, contrast_gate_margin=0.25
+    )
+    fp_sym = fuse_vlm_residual(
+        fp_base, sample_fps=2.0, verdicts=verdicts, vlm_weight=0.15, decay_tau_s=0.0
+    )
+    fp_gated = fuse_vlm_residual(
+        fp_base, sample_fps=2.0, verdicts=verdicts, vlm_weight=0.15, decay_tau_s=0.0, contrast_gate_margin=0.25
+    )
+
+    # Localized peak loses far less score under contrast gating than symmetric suppression
+    assert (anom_base[9] - anom_gated[9]) < 0.35 * (anom_base[9] - anom_sym[9])
+    # Flat FP (contrast 0.05 < 0.25) gets full suppression identical to symmetric
+    assert np.allclose(fp_gated, fp_sym)
+    # Invalid margins rejected
+    for bad in (-0.01, 1.0, 1.5, float("nan")):
+        with pytest.raises(ValueError, match="contrast_gate_margin"):
+            fuse_vlm_residual(anom_base, sample_fps=2.0, verdicts=verdicts, contrast_gate_margin=bad)
+
+
 def test_plan_peak_centered_clips_short_and_long_windows():
     # 60s video at 2 fps -> 120 samples
     scores = np.zeros(120, dtype=np.float64)

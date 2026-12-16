@@ -176,6 +176,8 @@ def evaluate_c3_soft_vlm(
     vlm_temp: float = 3.0,
     vlm_weight_down: float | None = None,
     high_conf_floor: float = 0.75,
+    adaptive_decay: bool = False,
+    contrast_gate_margin: float | None = None,
     fusion_mode: str = "residual",
     op_threshold: float = 0.5,
     debias_beta: float = 0.5,
@@ -264,6 +266,7 @@ def evaluate_c3_soft_vlm(
                 s_c2, sample_fps=sample_fps, verdicts=verdicts,
                 vlm_weight=w3, vlm_temp=vlm_temp, decay_tau_s=decay_tau_s,
                 vlm_weight_down=vlm_weight_down, high_conf_floor=high_conf_floor,
+                adaptive_decay=adaptive_decay, contrast_gate_margin=contrast_gate_margin,
             )
         else:
             s_vlm = project_vlm_scores_with_decay(
@@ -323,6 +326,8 @@ def evaluate_c3_soft_vlm(
             "w3_vlm": w3,
             "vlm_weight_down": vlm_weight_down,
             "high_conf_floor": high_conf_floor,
+            "adaptive_decay": bool(adaptive_decay),
+            "contrast_gate_margin": contrast_gate_margin,
             "verdict_merge": verdict_merge if extra_verdict_caches else None,
             "n_verdict_caches": len(all_cache_paths),
         },
@@ -369,6 +374,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--vlm-temp", type=float, default=3.0, help="Logit temperature for soft VLM calibration")
     p.add_argument("--vlm-weight-down", type=float, default=None, help="Asymmetric VLM suppression weight when p_cal < s_base")
     p.add_argument("--high-conf-floor", type=float, default=0.75, help="Tier-1 score floor above which VLM suppression is attenuated")
+    p.add_argument("--adaptive-decay", action="store_true", help="Scale per-verdict decay tau to clip duration")
+    p.add_argument("--contrast-gate-margin", type=float, default=None, help="Attenuate VLM suppression on localized peaks (s_base - median >= margin)")
     p.add_argument("--fusion-mode", default="residual", choices=["residual", "three_way"])
     p.add_argument("--n-bootstraps", type=int, default=1000)
     p.add_argument("--seed", type=int, default=42)
@@ -427,6 +434,8 @@ def main(argv: list[str] | None = None) -> int:
         vlm_temp=args.vlm_temp,
         vlm_weight_down=args.vlm_weight_down,
         high_conf_floor=args.high_conf_floor,
+        adaptive_decay=args.adaptive_decay,
+        contrast_gate_margin=args.contrast_gate_margin,
         fusion_mode=args.fusion_mode,
         op_threshold=args.op_threshold,
         debias_beta=beta,
