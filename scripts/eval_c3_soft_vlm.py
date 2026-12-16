@@ -171,6 +171,7 @@ def evaluate_c3_soft_vlm(
     rag_alpha: float = 1.0,
     rag_k: int = 5,
     trigger_threshold: float = 0.5,
+    boost_trigger_threshold: float | None = None,
     prior: float = 0.5,
     decay_tau_s: float = 6.0,
     vlm_temp: float = 3.0,
@@ -207,6 +208,13 @@ def evaluate_c3_soft_vlm(
     if unannotated:
         raise EvalInputError(f"{len(unannotated)} test videos missing from annotations: {unannotated[:10]}")
 
+    if boost_trigger_threshold is not None and not (
+        math.isfinite(boost_trigger_threshold) and 0.0 < boost_trigger_threshold < trigger_threshold
+    ):
+        raise ValueError(
+            f"boost_trigger_threshold must be in (0, trigger_threshold={trigger_threshold}), got {boost_trigger_threshold}"
+        )
+
     all_cache_paths = [verdict_cache_path, *extra_verdict_caches]
     cached = (
         merge_verdict_caches(all_cache_paths, mode=verdict_merge)
@@ -236,32 +244,45 @@ def evaluate_c3_soft_vlm(
 
         wins = candidate_windows(s_c2, sample_fps=sample_fps, threshold=trigger_threshold, video_id=vid)
         dur_s = r["n_frames"] / r["fps"]
-        verdicts: list[SoftClipVerdict] = []
 
-        for w in wins:
-            plans = plan_peak_centered_clips(
-                w, s_c2, sample_fps=sample_fps, video_duration_s=dur_s, max_peaks=max_peaks,
-                adaptive_zoom=adaptive_clip_zoom,
-            )
-            for plan in plans:
-                total_clips_scored += 1
-                key = f"{vid}:{plan.start_s:.3f}:{plan.end_s:.3f}"
-                if key in cached:
-                    verdicts.append(cached[key])
-                    continue
-                vpath = video_paths.get(vid)
-                if not vpath:
-                    raise EvalInputError(f"Missing video path for {vid} needed to decode VLM frames")
-                frames = loader(vpath, plan.timestamps_s)
-                peak_idx = min(len(aligned) - 1, max(0, int(round(plan.peak_s * sample_fps))))
-                matches = rag_store.retrieve_precedents(aligned[peak_idx], top_k=5, allowed_sources=allowed_sources)
-                pkt = graphrag.build_context_packet(matches)
-                p_vlm = verifier.score_clip(frames, context_packet=pkt)
-                v = SoftClipVerdict(video_id=vid, start_s=plan.start_s, end_s=plan.end_s, p_vlm=p_vlm)
-                cached[key] = v
-                append_verdict_cache(verdict_cache_path, v)
-                verdicts.append(v)
-                newly_scored += 1
+        def _score_windows(win_list) -> list[SoftClipVerdict]:
+            nonlocal total_clips_scored, newly_scored
+            out_v: list[SoftClipVerdict] = []
+            for w in win_list:
+                plans = plan_peak_centered_clips(
+                    w, s_c2, sample_fps=sample_fps, video_duration_s=dur_s, max_peaks=max_peaks,
+                    adaptive_zoom=adaptive_clip_zoom,
+                )
+                for plan in plans:
+                    total_clips_scored += 1
+                    key = f"{vid}:{plan.start_s:.3f}:{plan.end_s:.3f}"
+                    if key in cached:
+                        out_v.append(cached[key])
+                        continue
+                    vpath = video_paths.get(vid)
+                    if not vpath:
+                        raise EvalInputError(f"Missing video path for {vid} needed to decode VLM frames")
+                    frames = loader(vpath, plan.timestamps_s)
+                    peak_idx = min(len(aligned) - 1, max(0, int(round(plan.peak_s * sample_fps))))
+                    matches = rag_store.retrieve_precedents(aligned[peak_idx], top_k=5, allowed_sources=allowed_sources)
+                    pkt = graphrag.build_context_packet(matches)
+                    p_vlm = verifier.score_clip(frames, context_packet=pkt)
+                    v = SoftClipVerdict(video_id=vid, start_s=plan.start_s, end_s=plan.end_s, p_vlm=p_vlm)
+                    cached[key] = v
+                    append_verdict_cache(verdict_cache_path, v)
+                    out_v.append(v)
+                    newly_scored += 1
+            return out_v
+
+        verdicts = _score_windows(wins)
+        boost_verdicts: list[SoftClipVerdict] = []
+        if boost_trigger_threshold is not None:
+            wins_low = [
+                w
+                for w in candidate_windows(s_c2, sample_fps=sample_fps, threshold=boost_trigger_threshold, video_id=vid)
+                if w.score < trigger_threshold
+            ]
+            boost_verdicts = _score_windows(wins_low)
 
         if fusion_mode == "residual":
             s_final = fuse_vlm_residual(
@@ -270,9 +291,15 @@ def evaluate_c3_soft_vlm(
                 vlm_weight_down=vlm_weight_down, high_conf_floor=high_conf_floor,
                 adaptive_decay=adaptive_decay, contrast_gate_margin=contrast_gate_margin,
             )
+            if boost_verdicts:
+                s_final = fuse_vlm_residual(
+                    s_final, sample_fps=sample_fps, verdicts=boost_verdicts,
+                    vlm_weight=w3, vlm_temp=vlm_temp, decay_tau_s=decay_tau_s,
+                    vlm_weight_down=0.0, adaptive_decay=adaptive_decay,
+                )
         else:
             s_vlm = project_vlm_scores_with_decay(
-                len(s_temp), sample_fps=sample_fps, verdicts=verdicts, prior=prior, decay_tau_s=decay_tau_s
+                len(s_temp), sample_fps=sample_fps, verdicts=verdicts + boost_verdicts, prior=prior, decay_tau_s=decay_tau_s
             )
             s_final = fuse_three_way(s_temp, s_rag, s_vlm, w1=w1, w2=w2, w3=w3)
         snippet_scores_pv.append(s_final)
@@ -330,6 +357,7 @@ def evaluate_c3_soft_vlm(
             "high_conf_floor": high_conf_floor,
             "adaptive_decay": bool(adaptive_decay),
             "contrast_gate_margin": contrast_gate_margin,
+            "boost_trigger_threshold": boost_trigger_threshold,
             "verdict_merge": verdict_merge if extra_verdict_caches else None,
             "n_verdict_caches": len(all_cache_paths),
         },
@@ -371,6 +399,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--weights", default="0.5,0.2,0.3", help="Comma-separated w1,w2,w3 tuned on val_tune")
     p.add_argument("--rag-alpha", type=float, default=1.0)
     p.add_argument("--trigger-threshold", type=float, default=0.5)
+    p.add_argument("--boost-trigger-threshold", type=float, default=None, help="Lower threshold for boost-only uncertainty-band VLM routing")
     p.add_argument("--op-threshold", type=float, default=0.5)
     p.add_argument("--prior", type=float, default=0.5)
     p.add_argument("--decay-tau-s", type=float, default=6.0)
@@ -432,6 +461,7 @@ def main(argv: list[str] | None = None) -> int:
         weights=weights,
         rag_alpha=args.rag_alpha,
         trigger_threshold=args.trigger_threshold,
+        boost_trigger_threshold=args.boost_trigger_threshold,
         prior=args.prior,
         decay_tau_s=args.decay_tau_s,
         vlm_temp=args.vlm_temp,
