@@ -24,7 +24,7 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 import numpy as np
 import torch
@@ -107,6 +107,35 @@ def load_verdict_cache(path: Path) -> dict[str, SoftClipVerdict]:
     return out
 
 
+VERDICT_MERGE_MODES = ("max", "mean", "min")
+
+
+def merge_verdict_caches(paths: Sequence[Path], mode: str = "max") -> dict[str, SoftClipVerdict]:
+    """Load and merge multiple clip verdict JSONL caches by clip key using max/mean/min."""
+    if mode not in VERDICT_MERGE_MODES:
+        raise ValueError(f"verdict_merge must be one of {VERDICT_MERGE_MODES}, got {mode!r}")
+    grouped: dict[str, list[SoftClipVerdict]] = {}
+    for p in paths:
+        for k, v in load_verdict_cache(p).items():
+            if not (math.isfinite(v.p_vlm) and 0.0 <= v.p_vlm <= 1.0):
+                raise ValueError(f"Invalid p_vlm={v.p_vlm} for key={k} in {p}")
+            grouped.setdefault(k, []).append(v)
+    merged: dict[str, SoftClipVerdict] = {}
+    for k, vals in grouped.items():
+        ps = [v.p_vlm for v in vals]
+        if mode == "max":
+            p_merged = max(ps)
+        elif mode == "min":
+            p_merged = min(ps)
+        else:
+            p_merged = float(sum(ps) / len(ps))
+        ref = vals[0]
+        merged[k] = SoftClipVerdict(
+            video_id=ref.video_id, start_s=ref.start_s, end_s=ref.end_s, p_vlm=p_merged
+        )
+    return merged
+
+
 def append_verdict_cache(path: Path, verdict: SoftClipVerdict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "a", encoding="utf-8") as f:
@@ -136,6 +165,8 @@ def evaluate_c3_soft_vlm(
     sample_fps: float,
     cache_dir: str | Path,
     verdict_cache_path: Path,
+    extra_verdict_caches: Sequence[Path] = (),
+    verdict_merge: str = "max",
     weights: tuple[float, float, float] = (0.5, 0.2, 0.3),
     rag_alpha: float = 1.0,
     rag_k: int = 5,
@@ -173,7 +204,12 @@ def evaluate_c3_soft_vlm(
     if unannotated:
         raise EvalInputError(f"{len(unannotated)} test videos missing from annotations: {unannotated[:10]}")
 
-    cached = load_verdict_cache(verdict_cache_path)
+    all_cache_paths = [verdict_cache_path, *extra_verdict_caches]
+    cached = (
+        merge_verdict_caches(all_cache_paths, mode=verdict_merge)
+        if extra_verdict_caches
+        else load_verdict_cache(verdict_cache_path)
+    )
     loader = clip_loader or _default_clip_loader
 
     w1, w2, w3 = weights
@@ -287,6 +323,8 @@ def evaluate_c3_soft_vlm(
             "w3_vlm": w3,
             "vlm_weight_down": vlm_weight_down,
             "high_conf_floor": high_conf_floor,
+            "verdict_merge": verdict_merge if extra_verdict_caches else None,
+            "n_verdict_caches": len(all_cache_paths),
         },
         "operating_point": op,
         "elapsed_s": round(time.time() - t0, 2),
@@ -309,6 +347,18 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--max-peaks", type=int, default=1, help="Max peak-centered clips per short candidate window")
     p.add_argument("--cache-dir", default=str(DEFAULT_CACHE_DIR))
     p.add_argument("--verdict-cache", default="results/c3_soft_verdicts.jsonl")
+    p.add_argument(
+        "--verdict-cache-extra",
+        action="append",
+        default=None,
+        help="Additional verdict JSONL cache(s) to merge with --verdict-cache (e.g. cctv + cctv_subtle)",
+    )
+    p.add_argument(
+        "--verdict-merge",
+        default="max",
+        choices=list(VERDICT_MERGE_MODES),
+        help="Merge operator across multiple verdict caches (max, mean, min)",
+    )
     p.add_argument("--out", default=str(DEFAULT_OUT))
     p.add_argument("--weights", default="0.5,0.2,0.3", help="Comma-separated w1,w2,w3 tuned on val_tune")
     p.add_argument("--rag-alpha", type=float, default=1.0)
@@ -367,6 +417,8 @@ def main(argv: list[str] | None = None) -> int:
         sample_fps=fps,
         cache_dir=args.cache_dir,
         verdict_cache_path=Path(args.verdict_cache),
+        extra_verdict_caches=[Path(x) for x in (args.verdict_cache_extra or ())],
+        verdict_merge=args.verdict_merge,
         weights=weights,
         rag_alpha=args.rag_alpha,
         trigger_threshold=args.trigger_threshold,

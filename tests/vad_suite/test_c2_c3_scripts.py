@@ -188,3 +188,44 @@ def test_eval_c3_soft_vlm_caches_verdicts_and_fuses(tmp_path: Path):
         clip_loader=lambda p, ts: ["f1", "f2"],
     )
     assert res2["clips_newly_scored"] == 0
+
+
+def test_merge_verdict_caches_modes_and_validation(tmp_path: Path):
+    import json
+    import pytest
+    from scripts.eval_c3_soft_vlm import merge_verdict_caches
+
+    c1 = tmp_path / "cctv.jsonl"
+    c2 = tmp_path / "subtle.jsonl"
+    c1.write_text(
+        json.dumps({"video_id": "v1", "start_s": 0.0, "end_s": 10.0, "p_vlm": 0.2}) + "\n"
+        + json.dumps({"video_id": "v2", "start_s": 5.0, "end_s": 15.0, "p_vlm": 0.9}) + "\n",
+        encoding="utf-8",
+    )
+    c2.write_text(
+        json.dumps({"video_id": "v1", "start_s": 0.0, "end_s": 10.0, "p_vlm": 0.8}) + "\n"
+        + json.dumps({"video_id": "v3", "start_s": 2.0, "end_s": 12.0, "p_vlm": 0.6}) + "\n",
+        encoding="utf-8",
+    )
+
+    m_max = merge_verdict_caches([c1, c2], mode="max")
+    assert set(m_max.keys()) == {"v1:0.000:10.000", "v2:5.000:15.000", "v3:2.000:12.000"}
+    assert m_max["v1:0.000:10.000"].p_vlm == pytest.approx(0.8)
+    assert m_max["v2:5.000:15.000"].p_vlm == pytest.approx(0.9)
+
+    m_mean = merge_verdict_caches([c1, c2], mode="mean")
+    assert m_mean["v1:0.000:10.000"].p_vlm == pytest.approx(0.5)
+
+    m_min = merge_verdict_caches([c1, c2], mode="min")
+    assert m_min["v1:0.000:10.000"].p_vlm == pytest.approx(0.2)
+
+    with pytest.raises(ValueError, match="verdict_merge"):
+        merge_verdict_caches([c1, c2], mode="median")
+
+    bad = tmp_path / "bad.jsonl"
+    bad.write_text(
+        json.dumps({"video_id": "v1", "start_s": 0.0, "end_s": 10.0, "p_vlm": 1.5}) + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Invalid p_vlm"):
+        merge_verdict_caches([c1, bad], mode="max")

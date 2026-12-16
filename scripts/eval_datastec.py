@@ -280,6 +280,9 @@ def _softmax_rows(logits: np.ndarray) -> np.ndarray:
     return exps / np.sum(exps, axis=-1, keepdims=True)
 
 
+PROTO_NORM_MODES = ("raw", "sample_zscore", "train_zscore")
+
+
 def predict_with_prototype_shrinkage(
     mlp_logits: np.ndarray,
     proto_sim: np.ndarray,
@@ -287,11 +290,18 @@ def predict_with_prototype_shrinkage(
     low_shot_threshold: int = 5,
     proto_alpha: float = 0.7,
     proto_temp: float = 0.07,
+    proto_norm: str = "raw",
+    train_proto_sim: np.ndarray | None = None,
 ) -> np.ndarray:
     """Blend MLP softmax probabilities with temperature-scaled prototype scores for low-shot classes.
 
     Only classes with strictly fewer than ``low_shot_threshold`` training samples are shrunk
     toward their SigLIP 2 text prototype probability; high-support classes keep pure MLP scores.
+
+    ``proto_norm`` controls prototype similarity normalization before ``softmax(sim / proto_temp)``:
+      - ``"raw"``: raw cosine similarities (legacy default)
+      - ``"sample_zscore"``: per-sample z-score across classes
+      - ``"train_zscore"``: per-class z-score fit strictly on ``train_proto_sim`` (removes prompt bias)
     """
     logits = np.asarray(mlp_logits, dtype=np.float64)
     psim = np.asarray(proto_sim, dtype=np.float64)
@@ -308,6 +318,8 @@ def predict_with_prototype_shrinkage(
         raise ValueError(f"proto_alpha must be in [0, 1], got {proto_alpha}")
     if not (math.isfinite(proto_temp) and proto_temp > 0.0):
         raise ValueError(f"proto_temp must be > 0, got {proto_temp}")
+    if proto_norm not in PROTO_NORM_MODES:
+        raise ValueError(f"proto_norm must be one of {PROTO_NORM_MODES}, got {proto_norm!r}")
 
     if logits.shape[0] == 0:
         return np.empty(0, dtype=np.int64)
@@ -315,8 +327,26 @@ def predict_with_prototype_shrinkage(
     if proto_alpha == 0.0 or not low_mask.any():
         return np.argmax(logits, axis=-1).astype(np.int64)
 
+    if proto_norm == "sample_zscore":
+        row_mean = psim.mean(axis=-1, keepdims=True)
+        row_std = np.maximum(psim.std(axis=-1, keepdims=True), 1e-6)
+        norm_psim = (psim - row_mean) / row_std
+    elif proto_norm == "train_zscore":
+        if train_proto_sim is None:
+            raise ValueError("proto_norm='train_zscore' requires train_proto_sim")
+        tps = np.asarray(train_proto_sim, dtype=np.float64)
+        if tps.ndim != 2 or tps.shape[0] == 0 or tps.shape[1] != logits.shape[1]:
+            raise ValueError(f"train_proto_sim shape {tps.shape} incompatible with num_classes={logits.shape[1]}")
+        if not np.isfinite(tps).all():
+            raise ValueError("train_proto_sim must be finite")
+        col_mean = tps.mean(axis=0, keepdims=True)
+        col_std = np.maximum(tps.std(axis=0, keepdims=True), 1e-6)
+        norm_psim = (psim - col_mean) / col_std
+    else:
+        norm_psim = psim
+
     p_mlp = _softmax_rows(logits)
-    p_proto = _softmax_rows(psim / proto_temp)
+    p_proto = _softmax_rows(norm_psim / proto_temp)
     blended = p_mlp.copy()
     blended[:, low_mask] = (1.0 - proto_alpha) * p_mlp[:, low_mask] + proto_alpha * p_proto[:, low_mask]
     return np.argmax(blended, axis=-1).astype(np.int64)
@@ -452,6 +482,7 @@ def cross_validate_datastec_head(
     low_shot_threshold: int = 5,
     low_shot_proto_alpha: float = 0.0,
     proto_temp: float = 0.07,
+    proto_norm: str = "raw",
 ) -> dict[str, Any]:
     """Stratified k-fold out-of-fold evaluation for DataStecMultiClassHead.
 
@@ -551,6 +582,8 @@ def cross_validate_datastec_head(
                 low_shot_threshold=low_shot_threshold,
                 proto_alpha=low_shot_proto_alpha,
                 proto_temp=proto_temp,
+                proto_norm=proto_norm,
+                train_proto_sim=aligned_proto_sims[tr_idx] if proto_norm == "train_zscore" else None,
             )
         else:
             preds_np = np.argmax(logits_np, axis=-1)
@@ -610,6 +643,7 @@ def evaluate_datastec(
     low_shot_proto_alpha: float = 0.0,
     low_shot_threshold: int = 5,
     proto_temp: float = 0.07,
+    proto_norm: str = "raw",
     device: str | None = None,
     seed: int = 42,
 ) -> dict[str, Any]:
@@ -725,6 +759,7 @@ def evaluate_datastec(
                     low_shot_threshold=low_shot_threshold,
                     low_shot_proto_alpha=low_shot_proto_alpha,
                     proto_temp=proto_temp,
+                    proto_norm=proto_norm,
                 )
                 head_res[f"cv_{cv_folds}fold"] = cv_res
 
@@ -742,6 +777,8 @@ def evaluate_datastec(
         "exclude_unknown": bool(exclude_unknown),
         "external_labels_applied": external_labels_applied,
         "low_shot_proto_alpha": float(low_shot_proto_alpha),
+        "proto_temp": float(proto_temp),
+        "proto_norm": str(proto_norm),
         "flagged_above_threshold": flagged_count,
         "category_counts": dict(Counter(mapped_labels)),
         "unknown_folder_breakdown": dict(unknown_folders.most_common(50)),
@@ -781,6 +818,18 @@ def main(argv: list[str] | None = None) -> int:
         default=0.0,
         help="Prototype shrinkage weight in [0, 1] for ultra-low-shot classes (<5 train samples per fold)",
     )
+    p.add_argument(
+        "--proto-temp",
+        type=float,
+        default=0.07,
+        help="Softmax temperature for text-prototype similarity scaling",
+    )
+    p.add_argument(
+        "--proto-norm",
+        default="raw",
+        choices=list(PROTO_NORM_MODES),
+        help="Normalization applied to prototype similarities before softmax (raw, sample_zscore, train_zscore)",
+    )
     p.add_argument("--head-out", default="checkpoints/datastec_multiclass_head.pt")
     p.add_argument("--device", default=None)
     p.add_argument("--seed", type=int, default=42)
@@ -801,6 +850,8 @@ def main(argv: list[str] | None = None) -> int:
         exclude_unknown=args.exclude_unknown,
         external_labels_path=args.external_labels,
         low_shot_proto_alpha=args.low_shot_proto_alpha,
+        proto_temp=args.proto_temp,
+        proto_norm=args.proto_norm,
         device=args.device,
         seed=args.seed,
     )

@@ -97,3 +97,31 @@ Artifact: `results/eval_D1_v2_lowshot_datastec.json` (`--use-text-prototypes --t
 | XD overall micro AP | `>= 75.5%` | **`75.68%`** (boost-only) | **PASS** |
 | `Data_stec` `Unauthorized_Access` OOF F1 | `>= 0.50` | `0.00` (`n = 3`, `alpha = 0.7, T = 0.07`) | **MISS** (see §3.3 diagnosis) |
 | `Data_stec` `Stealing` OOF F1 | `>= 0.80` | **`0.8333`** | **PASS** |
+
+---
+
+## 5. Follow-Up Phase 2 (CPU-Only, Zero New GPU Inference)
+
+### 5.1 UCF-Crime Dual-Prompt Verdict Ensemble (`cctv` + `cctv_subtle`)
+
+Added `--verdict-cache-extra` and `--verdict-merge {max,mean,min}` to `scripts/eval_c3_soft_vlm.py` and evaluated both pre-registered merge operators (`mean`, `max`) over the cached `c3_joint_ucf_verdicts.jsonl` (`cctv`) and `c3_soft_verdicts_v3b_subtle.jsonl` (`cctv_subtle`) verdicts (`0` new VLM calls):
+
+| Run | Micro AUC `[95% CI]` | Micro AP `[95% CI]` | Mean Class VidAUC | Per-Video Macro AUC | Artifact |
+|---|---:|---:|---:|---:|---|
+| `C3_v3b_replay` (`cctv`) | 89.19% `[84.93, 92.52]` | 39.45% `[29.73, 49.93]` | 74.52% | 73.60% | `results/eval_C3_v3b_replay_ucf.json` |
+| `C3_v3b_subtle` (`cctv_subtle`) | 89.60% `[84.92, 93.01]` | **42.08%** `[31.23, 53.41]` | 76.77% | **75.09%** | `results/eval_C3_v3b_subtle_ucf.json` |
+| `C3_v3b_ens_mean` (`mean`) | 89.62% `[85.17, 92.88]` | 40.74% `[30.96, 51.51]` | 76.94% | 75.08% | `results/eval_C3_v3b_ens_mean_ucf.json` |
+| **`C3_v3b_ens_max` (`max`)** | **89.72%** `[85.14, 93.07]` | 41.97% `[31.73, 52.44]` | **77.59%** | 74.74% | `results/eval_C3_v3b_ens_max_ucf.json` |
+
+**Per-class impact (`C3_v3b_ens_max` vs `cctv_subtle`):** `max` fusion recovers almost all overt/property regressions from `cctv_subtle` (`Vandalism +7.26% -> 80.59%`, `Stealing +3.61% -> 80.80%`, `Arson +2.11% -> 63.86%`, `Fighting +2.05% -> 88.51%`, `Shooting +0.99% -> 79.96%`) while preserving or extending the subtle-class gains (`Assault +1.11% -> 81.96%`, `Robbery +0.32% -> 86.66%`, `Burglary +0.12% -> 67.79%`, `Abuse 88.66%`), lifting **mean-class VidAUC to `77.59%`** (`+3.07%` over `cctv`, `+7.03%` over Tier-1) and **micro AUC to `89.72%`**.
+
+### 5.2 `Data_stec` Z-Scored Prototype Diagnostic (`train_zscore` / `sample_zscore`)
+
+Added `--proto-norm {raw,sample_zscore,train_zscore}` and `--proto-temp` to `scripts/eval_datastec.py` (with `train_zscore` fit strictly inside each CV training fold) and evaluated `results/eval_D1_v2_lowshot_tz_datastec.json` (`train_zscore`, `T=1.0`, `alpha=0.7`) and `results/eval_D1_v2_lowshot_sz_datastec.json` (`sample_zscore`, `T=0.5`, `alpha=0.7`). Both reproduced the exact `0.6320` 6-class OOF Macro F1 and `0.00` F1 on `Unauthorized_Access` (`n = 3`).
+
+Direct inspection of the SigLIP 2 text-prototype cosine similarities on the 3 `Unauthorized_Access` (`NHẢY`) videos explains why:
+- `stec_NH_Y__1_092_1_f5a42c5a`: raw `Unauthorized_Access` sim `0.0480` (`z = +0.17`), top-raw `Normal`, top-z `Fallen_Person` (`+0.58`).
+- `stec_NH_Y__2_089_1_469b1bf8`: raw `-0.0144` (`z = -1.60`), top-raw `Fallen_Person`, top-z `Sleeping_On_Duty`.
+- `stec_NH_Y__3_100_1_a9fe6fcc`: raw `-0.0222` (`z = -1.83`), top-raw `Fallen_Person`, top-z `Sleeping_On_Duty`.
+
+Because `0/3` `Unauthorized_Access` videos rank `Unauthorized_Access` first even after per-class z-scoring (while all 8 videos where `Unauthorized_Access` ranks #1 by z-score are actually `Stealing` clips), static SigLIP 2 text-prototype shrinkage cannot rescue `n = 3` `Unauthorized_Access` regardless of temperature or normalization. Resolving it requires either additional labelled examples via `--external-labels` (from the 406 `SmartHome Bench LLM` videos) or temporal VLM zero-shot classification (Qwen3-VL over motion clips).

@@ -1,0 +1,182 @@
+{
+  "dataset": "Data_stec",
+  "manifest": "manifests/datastec_videos.csv",
+  "checkpoint": "checkpoints/temporal_mil_so400m_v2.pt",
+  "n_evaluated": 547,
+  "n_skipped": 1,
+  "n_anomalous": 526,
+  "n_normal": 21,
+  "zero_shot_video_auc": 0.9295,
+  "threshold": 0.5,
+  "use_text_prototypes": true,
+  "exclude_unknown": true,
+  "external_labels_applied": 0,
+  "low_shot_proto_alpha": 0.7,
+  "proto_temp": 1.0,
+  "proto_norm": "train_zscore",
+  "flagged_above_threshold": 424,
+  "category_counts": {
+    "Fallen_Person": 16,
+    "Sleeping_On_Duty": 10,
+    "Unauthorized_Access": 3,
+    "Normal": 21,
+    "Unknown": 406,
+    "Stealing": 58,
+    "Fighting": 33
+  },
+  "unknown_folder_breakdown": {
+    "SmartHome Bench LLM": 406
+  },
+  "category_summary": {
+    "Fallen_Person": {
+      "count": 16,
+      "mean_mil_score": 0.5339,
+      "pct_above_threshold": 0.5625,
+      "graphrag_sop_mapped": true
+    },
+    "Fighting": {
+      "count": 33,
+      "mean_mil_score": 0.1425,
+      "pct_above_threshold": 0.1515,
+      "graphrag_sop_mapped": true
+    },
+    "Normal": {
+      "count": 21,
+      "mean_mil_score": 0.0192,
+      "pct_above_threshold": 0.0,
+      "graphrag_sop_mapped": true
+    },
+    "Sleeping_On_Duty": {
+      "count": 10,
+      "mean_mil_score": 0.0005,
+      "pct_above_threshold": 0.0,
+      "graphrag_sop_mapped": true
+    },
+    "Stealing": {
+      "count": 58,
+      "mean_mil_score": 0.6494,
+      "pct_above_threshold": 0.6552,
+      "graphrag_sop_mapped": true
+    },
+    "Unauthorized_Access": {
+      "count": 3,
+      "mean_mil_score": 0.121,
+      "pct_above_threshold": 0.0,
+      "graphrag_sop_mapped": true
+    },
+    "Unknown": {
+      "count": 406,
+      "mean_mil_score": 0.9095,
+      "pct_above_threshold": 0.9163,
+      "graphrag_sop_mapped": true
+    }
+  },
+  "multiclass_head": {
+    "trained": true,
+    "n_train": 112,
+    "n_val": 29,
+    "classes": [
+      "Fallen_Person",
+      "Fighting",
+      "Normal",
+      "Sleeping_On_Duty",
+      "Stealing",
+      "Unauthorized_Access"
+    ],
+    "val_accuracy": 0.6897,
+    "val_macro_f1": 0.6155,
+    "per_class": {
+      "Fallen_Person": {
+        "support": 3,
+        "precision": 0.2,
+        "recall": 0.3333,
+        "f1": 0.25
+      },
+      "Fighting": {
+        "support": 7,
+        "precision": 0.6,
+        "recall": 0.8571,
+        "f1": 0.7059
+      },
+      "Normal": {
+        "support": 4,
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1": 1.0
+      },
+      "Sleeping_On_Duty": {
+        "support": 2,
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1": 1.0
+      },
+      "Stealing": {
+        "support": 12,
+        "precision": 1.0,
+        "recall": 0.5833,
+        "f1": 0.7368
+      },
+      "Unauthorized_Access": {
+        "support": 1,
+        "precision": 0.0,
+        "recall": 0.0,
+        "f1": 0.0
+      }
+    },
+    "checkpoint": "checkpoints/datastec_multiclass_head.pt",
+    "cv_5fold": {
+      "n_splits": 5,
+      "n_evaluated": 141,
+      "classes": [
+        "Fallen_Person",
+        "Fighting",
+        "Normal",
+        "Sleeping_On_Duty",
+        "Stealing",
+        "Unauthorized_Access"
+      ],
+      "oof_accuracy": 0.766,
+      "oof_macro_f1": 0.632,
+      "oof_per_class": {
+        "Fallen_Person": {
+          "support": 16,
+          "precision": 0.55,
+          "recall": 0.6875,
+          "f1": 0.6111
+        },
+        "Fighting": {
+          "support": 33,
+          "precision": 0.6579,
+          "recall": 0.7576,
+          "f1": 0.7042
+        },
+        "Normal": {
+          "support": 21,
+          "precision": 0.9545,
+          "recall": 1.0,
+          "f1": 0.9767
+        },
+        "Sleeping_On_Duty": {
+          "support": 10,
+          "precision": 0.75,
+          "recall": 0.6,
+          "f1": 0.6667
+        },
+        "Stealing": {
+          "support": 58,
+          "precision": 0.9,
+          "recall": 0.7759,
+          "f1": 0.8333
+        },
+        "Unauthorized_Access": {
+          "support": 3,
+          "precision": 0.0,
+          "recall": 0.0,
+          "f1": 0.0
+        }
+      }
+    }
+  },
+  "elapsed_s": 90.76,
+  "timestamp": "2026-12-14T14:08:05+00:00"
+}

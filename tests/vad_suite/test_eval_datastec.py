@@ -471,3 +471,78 @@ def test_load_external_labels_overrides_unknown_and_rejects_conflicts(tmp_path: 
     assert res["category_counts"] == {"Stealing": 1, "Normal": 1}
     assert res["n_normal"] == 1
     assert res["n_anomalous"] == 1
+
+
+def test_predict_with_prototype_shrinkage_zscore_modes_and_validation():
+    from scripts.eval_datastec import predict_with_prototype_shrinkage
+
+    train_counts = np.array([25, 20, 2], dtype=np.int64)
+    # Realistic SigLIP2 tight spread (0.02-0.04) + prompt bias: class 2 has lower baseline cosine
+    mlp_logits = np.array(
+        [
+            [1.6, 0.2, -1.0],  # confident MLP on class 0, but actually low-shot class 2
+            [1.6, 0.2, -1.0],  # genuine class 0 sample
+        ],
+        dtype=np.float32,
+    )
+    train_proto = np.array(
+        [
+            [0.14, 0.12, 0.05],
+            [0.15, 0.11, 0.055],
+            [0.13, 0.13, 0.045],
+            [0.14, 0.12, 0.05],
+        ],
+        dtype=np.float32,
+    )
+    # Sample 0 is +6 sigma above class-2 baseline (0.08 vs 0.05) even though raw 0.08 < 0.14!
+    # Sample 1 is near baseline on class 2 (0.05) and high on class 0 (0.16)
+    val_proto = np.array(
+        [
+            [0.14, 0.12, 0.08],
+            [0.16, 0.11, 0.05],
+        ],
+        dtype=np.float32,
+    )
+
+    # Raw mode fails on sample 0 because class 2's raw cosine (0.08) < class 0 (0.14)
+    raw_preds = predict_with_prototype_shrinkage(
+        mlp_logits, val_proto, train_counts, proto_alpha=0.9, proto_temp=0.07, proto_norm="raw"
+    )
+    assert raw_preds.tolist() == [0, 0]
+
+    # train_zscore removes prompt bias and rescues sample 0 without disturbing sample 1
+    tz_preds = predict_with_prototype_shrinkage(
+        mlp_logits,
+        val_proto,
+        train_counts,
+        proto_alpha=0.9,
+        proto_temp=1.0,
+        proto_norm="train_zscore",
+        train_proto_sim=train_proto,
+    )
+    assert tz_preds.tolist() == [2, 0]
+
+    # sample_zscore works when class 2 has the highest raw cosine in a tight 0.02 band
+    tight_proto = np.array(
+        [
+            [0.10, 0.10, 0.12],
+            [0.12, 0.10, 0.09],
+        ],
+        dtype=np.float32,
+    )
+    sz_preds = predict_with_prototype_shrinkage(
+        mlp_logits, tight_proto, train_counts, proto_alpha=0.9, proto_temp=0.5, proto_norm="sample_zscore"
+    )
+    assert sz_preds.tolist() == [2, 0]
+
+    # Validation checks
+    with pytest.raises(ValueError, match="proto_norm"):
+        predict_with_prototype_shrinkage(mlp_logits, val_proto, train_counts, proto_norm="bogus")
+    with pytest.raises(ValueError, match="train_proto_sim"):
+        predict_with_prototype_shrinkage(mlp_logits, val_proto, train_counts, proto_norm="train_zscore")
+    bad_train = train_proto.copy()
+    bad_train[0, 0] = np.nan
+    with pytest.raises(ValueError, match="finite"):
+        predict_with_prototype_shrinkage(
+            mlp_logits, val_proto, train_counts, proto_norm="train_zscore", train_proto_sim=bad_train
+        )
