@@ -305,7 +305,7 @@ All GB10 commands run on `gx10@aitopatom-d4ac`. Run `python scripts/check_leakag
   ```
 
 #### Phase B — GB10 GPU Tier-1 v4 Training & Eval (Requires GB10 Gate `go`)
-- [ ] **Step B1: Train `v4` Stage-1 Joint (UCF + XD, `use_bg_delta` + burst `top_k=0.01`)**
+- [x] **Step B1: Train `v4` Stage-1 Joint (UCF + XD, `use_bg_delta` + burst `top_k=0.01`)**
   ```bash
   ~/vlm-lora-venv/bin/python scripts/train_temporal_mil.py \
     --manifest manifests/ucf_train.csv \
@@ -319,7 +319,7 @@ All GB10 commands run on `gx10@aitopatom-d4ac`. Run `python scripts/check_leakag
     --epochs 30 --batch-size 32 --lr 1e-4 \
     --out checkpoints/temporal_mil_so400m_v4_joint.pt
   ```
-- [ ] **Step B2: Stage-2 80/20 UCF Replay fine-tune (`checkpoints/temporal_mil_so400m_v4_replay.pt`)**
+- [x] **Step B2: Stage-2 80/20 UCF Replay fine-tune (`checkpoints/temporal_mil_so400m_v4_replay.pt`)**
   ```bash
   ~/vlm-lora-venv/bin/python scripts/train_temporal_mil.py \
     --manifest manifests/ucf_train.csv \
@@ -334,15 +334,15 @@ All GB10 commands run on `gx10@aitopatom-d4ac`. Run `python scripts/check_leakag
     --epochs 15 --batch-size 32 --lr 5e-5 \
     --out checkpoints/temporal_mil_so400m_v4_replay.pt
   ```
-- [ ] **Step B3: Evaluate Tier-1 `C1_v4` on UCF (`v4_replay`) and XD (`v4_joint`)**
+- [x] **Step B3: Evaluate Tier-1 `C1_v4` on UCF (`v4_replay`) and XD (`v4_joint`)**
   - Emit `results/eval_C1_v4_replay_ucf.json` and `results/eval_C1_v4_joint_xd.json`.
   - Keep `v4` only if it improves `val_tune` AUC and lifts weak-class Tier-1 (`Shoplifting`, `Arson`, `RoadAccidents`) without regressing `FA/hr` or XD AP.
 
 #### Phase C — GB10 GPU VLM Scoring (`cctv_subtle_v2` + Short-Window Zoom + Uncertainty Routing + `Data_stec` VLM)
-- [ ] **Step C1: Score UCF test windows with `--prompt-domain cctv_subtle_v2 --adaptive-clip-zoom --boost-trigger-threshold 0.25`**
+- [x] **Step C1: Score UCF test windows with `--prompt-domain cctv_subtle_v2 --adaptive-clip-zoom --boost-trigger-threshold 0.25`**
   - Cache verdicts in `results/c3_soft_verdicts_v4_subtle2.jsonl`.
   - Evaluate standalone (`results/eval_C3_v4_subtle2_ucf.json`) and 3-prompt `max` ensemble (`cctv` + `cctv_subtle` + `cctv_subtle_v2`, `results/eval_C3_v4_ens_max_ucf.json`).
-- [ ] **Step C2: Score `Data_stec` 141 labelled clips (and optionally 406 `Unknown` clips) with `scripts/classify_datastec_vlm.py`**
+- [x] **Step C2: Score `Data_stec` 141 labelled clips (and optionally 406 `Unknown` clips) with `scripts/classify_datastec_vlm.py`**
   - Re-run `scripts/eval_datastec.py --use-text-prototypes --use-motion-features --vlm-fallback-preds results/datastec_vlm_preds.jsonl --train-head --exclude-unknown --cv-folds 5 --out results/eval_D1_v3_vlm_datastec.json`.
 
 ---
@@ -363,4 +363,4 @@ All GB10 commands run on `gx10@aitopatom-d4ac`. Run `python scripts/check_leakag
 | `Data_stec` 6-Class OOF Macro F1 (`Stealing` F1) | `0.632` (`0.833`) | **`>= 0.76`** (`>= 0.82`) |
 | Offline CPU test suite (`python -m pytest -q`) | Passing | **100% passing, 0 skipped new tests** |
 
-- [ ] **Final Step:** Record full results (including any negative findings honestly) in `notes/2026-12-16-weak-labels-v4-results.md` and regenerate report figures via `python scripts/make_v3b_figures.py`.
+- [x] **Final Step:** Record full results (including any negative findings honestly) in `notes/2026-12-16-weak-labels-v4-results.md` and regenerate report figures via `python scripts/make_v3b_figures.py`.

@@ -56,8 +56,39 @@ Artifact: `results/eval_D1_v3_motion_datastec.json` (`--use-text-prototypes --us
 
 ---
 
-## 3. Blocked GPU Steps (Pending Next GB10 `go` Gate)
+## 3. Phase B & Phase C GPU Results (2026-12-21, GB10 `override-go`)
 
-All scripts are already synced to `gx10@100.104.163.47:~/vlm-anomalies-detection-v2/`. Once `nvidia-smi` shows `< 10%` util and zero foreign compute PIDs (logged in `notes/gb10-gate.md`):
-1. **Phase B (`B1`–`B3`):** Train `TemporalMILModel` v4 (`--use-bg-delta --use-motion-delta --domain-film --multiscale --top-k-fracs 0.01,0.03,0.0625,0.125,0.25 --class-balance-power 0.75`) and evaluate `C1_v4_replay_ucf` / `C1_v4_joint_xd`.
-2. **Phase C (`C1`–`C2`):** Score UCF with `--prompt-domain cctv_subtle_v2 --adaptive-clip-zoom --boost-trigger-threshold 0.25 --adaptive-decay`, and run `scripts/classify_datastec_vlm.py` for `Data_stec` (`--vlm-fallback-preds` + `Unknown` triage CSV).
+Logged in `notes/gb10-gate.md` (`2026-12-21T09:45:53+07:00`, `0%` util, `37 C`, `93 GiB` free alongside idle LEAP process, user-approved `override-go`).
+
+### 3.1 Phase B — Tier-1 `TemporalMILModel` v4 (`--use-bg-delta`, burst `top_k=0.01`, `class_power=0.75`)
+
+| Run | Dataset | Micro AUC `[95% CI]` | Micro AP | Mean Class VidAUC | FA/hr | Inc. Recall | Win. Prec. | Artifact |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| `C1_v3b_replay` (prev best UCF) | UCF (290) | 87.34% `[81.98, 91.37]` | 31.27% | 70.56% | 7.49 | 93.59% | 68.21% | `results/eval_C1_v3b_replay_ucf.json` |
+| **`C1_v4_joint` (Stage-1)** | **UCF (290)** | **87.62%** `[82.20, 91.59]` | 29.78% | **71.32%** | **3.50** | **94.23%** | **81.10%** | `results/eval_C1_v4_joint_ucf.json` |
+| `C1_v4_replay` (Stage-2 80/20) | UCF (290) | 87.37% `[82.17, 91.26]` | 29.59% | 65.48% | 5.16 | 95.51% | 79.41% | `results/eval_C1_v4_replay_ucf.json` |
+| `C1_v3b_joint` (prev best XD) | XD (799) | **93.62%** `[92.48, 94.65]` | **75.68%** | **81.36%** | 6.22 | 99.68% | 78.50% | `results/eval_C1_v3b_joint_xd.json` |
+| `C1_v4_joint` (Stage-1) | XD (799) | 92.40% `[90.90, 93.78]` | 74.61% | 79.32% | **2.76** | **99.84%** | **92.58%** | `results/eval_C1_v4_joint_xd.json` |
+
+**Key Tier-1 findings:**
+- `C1_v4_joint` sets a **new all-time UCF-Crime Tier-1 record** (`87.62%` Micro AUC, `71.32%` mean-class VidAUC) while cutting false alarms by **`-53%`** (`7.49 → 3.50 FA/hr`) and lifting window precision by **`+12.89%`** (`68.21% → 81.10%`).
+- Major UCF Tier-1 weak-class gains vs `C1_v3b_replay`: `Burglary` `79.31% → 81.38%` (`+2.07%`), `Stealing` `74.27% → 85.15%` (`+10.88%`), `Arrest` `71.02% → 80.59%` (`+9.57%`), `Abuse` `69.32% → 74.89%` (`+5.57%`), `Explosion` PoolAP `7.49% → 22.71%`, `Arson` PoolAP `19.49% → 29.09%`, `Shoplifting` PoolAP `7.59% → 9.47%`.
+- On XD-Violence, `C1_v4_joint` slashes `FA/hr` by `-56%` (`6.22 → 2.76`), pushes window precision to `92.58%` (`+14.08%`), and lifts `Riot` (`78.26% → 83.22%`) and `Explosion` PoolAP (`50.43% → 67.82%`), while `C1_v3b_joint` retains higher XD Micro AUC (`93.62%` vs `92.40%`).
+
+### 3.2 Phase C1 — UCF-Crime `cctv_subtle_v2` + `--adaptive-clip-zoom` + 3-Prompt `max` Ensemble
+
+| Run | Micro AUC `[95% CI]` | Micro AP | Mean Class VidAUC | FA/hr | Win. Prec. | `Arson` | `Shoplifting` | `Burglary` | `Robbery` | `Shooting` | Artifact |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `C3_v3b_ens_max` (`cctv`+`subtle`) | **89.72%** `[85.14, 93.07]` | **41.97%** | **77.59%** | 7.49 | 67.86% | 63.86% | 65.34% | **67.79%** | 86.66% | 79.96% | `results/eval_C3_v3b_ens_max_ucf.json` |
+| `C3_v3b_ens3_max` (3-prompt `max`) | 89.55% `[85.02, 92.91]` | 41.41% | 76.64% | 7.49 | 67.86% | **65.18%** | **66.63%** | 66.15% | 87.70% | 81.18% | `results/eval_C3_v3b_ens3_max_ucf.json` |
+| `C3_v4_subtle2` (`v4_joint` + zoom + boost025) | 88.55% `[83.95, 92.29]` | 40.36% | 70.72% | **3.50** | **80.61%** | 57.88% | 59.12% | 62.24% | **90.02%** | **83.07%** | `results/eval_C3_v4_subtle2_ucf.json` |
+| `C3_v4_ens3_max` (`v4_joint` 3-prompt `max`) | 89.00% `[84.56, 92.55]` | 40.09% | 74.72% | **3.50** | **80.61%** | 60.78% | 61.55% | 66.88% | 88.53% | 80.53% | `results/eval_C3_v4_ens3_max_ucf.json` |
+
+**Key Tier-2 findings:**
+- Adding `cctv_subtle_v2` into the `v3b` 3-prompt `max` ensemble (`C3_v3b_ens3_max`) improved **7 of 13 classes** including both primary weak targets: `Arson` (`63.86% → 65.18%`, `+1.32%`) and `Shoplifting` (`65.34% → 66.63%`, `+1.29%`, PoolAP `6.00% → 6.42%`), plus `Shooting` (`+1.22%`), `Robbery` (`+1.04%`), `Explosion` (`+0.94%`), `Fighting` (`+0.51%`), and `Arrest` (`+0.24%`).
+- `C3_v4_ens3_max` offers a **high-precision operating point** (`89.00%` Micro AUC, `40.09%` AP, **`3.50` FA/hr**, **`80.61%` window precision** — cutting false alarms in half compared to `v3b` `7.49` FA/hr).
+
+### 3.3 Phase C2 — `Data_stec` Qwen3-VL-8B 141 Labelled Clips (`results/eval_D1_v3_vlm_datastec.json`)
+
+- Patched `_default_frame_loader` in `scripts/classify_datastec_vlm.py` (`max_side=640`) after clip #108 (`3840×2160` 4K video `stec__n_tr_m__smartbench_0908_a16e8d39`) triggered an OOM kill (`SIGTERM 143`) at full resolution; all `141/141` labelled clips then completed with `0` errors (`results/datastec_vlm_preds_labelled.jsonl`).
+- **Definitive diagnosis on `Unauthorized_Access` (`NHẢY`, `n = 3`):** Qwen3-VL-8B classified all `3/3` `NHẢY` clips as **`Normal`** (`conf = 0.97–0.98`, describing ordinary parking-lot walking/entering a Jeep), while all 8 clips it predicted as `Unauthorized_Access` were actually `Stealing` clips (reducing `Stealing` recall `0.7759 → 0.6379` and 6-class OOF Macro F1 `0.6293 → 0.6138`). Combined with the Dec 14 SigLIP 2 prototype diagnostic (`0/3`), this confirms `NHẢY` (`n = 3`) cannot be rescued without clean labelled examples via `--external-labels`. `D1_v3_motion` (`Fighting` `0.7353`, `Stealing` `0.8257`, `Normal` `0.9767`) remains the strongest `Data_stec` multiclass head.

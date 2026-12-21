@@ -61,7 +61,7 @@ USER_STEC_CLASSIFY = (
 FrameLoader = Callable[[str, int], list[Any]]
 
 
-def _default_frame_loader(video_path: str, n_frames: int = 12) -> list[Any]:
+def _default_frame_loader(video_path: str, n_frames: int = 12, max_side: int = 640) -> list[Any]:
     import cv2
     from PIL import Image
 
@@ -78,7 +78,10 @@ def _default_frame_loader(video_path: str, n_frames: int = 12) -> list[Any]:
         cap.set(cv2.CAP_PROP_POS_FRAMES, int(idx))
         ok, bgr = cap.read()
         if ok and bgr is not None:
-            frames.append(Image.fromarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)))
+            img = Image.fromarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+            if max_side > 0 and max(img.size) > max_side:
+                img.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+            frames.append(img)
     cap.release()
     if not frames:
         raise RuntimeError(f"Decoded 0 frames from {video_path}")
