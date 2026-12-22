@@ -293,3 +293,44 @@ def test_qwen3_soft_verifier_with_graphrag_context_and_retry():
     assert expl.event_type == EventType.ARSON
     assert expl.matched_past_events == ("Arson001_p0",)
     assert expl.esoac["alert_tier"] == "Red Alert"
+
+
+def test_qwen3_soft_verifier_vera_decomposed_max_and_noisy_or():
+    responses = iter([(3.0, -1.0), (-3.0, 3.0), (-3.0, 3.0)])
+    seen_users: list[str] = []
+
+    def mock_logits(system: str, user: str, frames):
+        seen_users.append(user)
+        return next(responses)
+
+    verifier = Qwen3SoftVerifier(
+        logit_runner=mock_logits,
+        prompt_domain="vera_decomposed",
+        vera_top_k_questions=3,
+        vera_agg="max",
+    )
+    p_max = verifier.score_clip(frames=["f1", "f2"])
+    assert len(seen_users) == 3
+    assert p_max > 0.90
+
+    # noisy_or on three moderate 0.5 probabilities -> 1 - 0.5^3 = 0.875
+    def mock_half(system: str, user: str, frames):
+        return (0.0, 0.0)
+
+    v_or = Qwen3SoftVerifier(
+        logit_runner=mock_half,
+        prompt_domain="vera_decomposed",
+        vera_top_k_questions=3,
+        vera_agg="noisy_or",
+    )
+    assert v_or.score_clip(frames=["f1"]) == pytest.approx(0.875, abs=1e-6)
+
+    # Validation on invalid agg / top_k
+    with pytest.raises(ValueError, match="vera_agg|agg"):
+        Qwen3SoftVerifier(logit_runner=mock_half, prompt_domain="vera_decomposed", vera_agg="bad")
+    with pytest.raises(ValueError, match="top_k"):
+        Qwen3SoftVerifier(logit_runner=mock_half, prompt_domain="vera_decomposed", vera_top_k_questions=0)
+    with pytest.raises(ValueError, match="agg"):
+        v_or.score_clip_decomposed(frames=["f1"], top_k=3, agg="invalid")
+    with pytest.raises(ValueError, match="top_k"):
+        v_or.score_clip_decomposed(frames=["f1"], top_k=0, agg="max")

@@ -78,3 +78,51 @@ def test_caption_rag_kb_auto_domain_switches_between_xd_and_ucf():
     assert resolve_caption_system_prompt(None, default_domain="cctv") == CAPTION_SYSTEM
     with pytest.raises(ValueError):
         resolve_caption_system_prompt("bad_domain", default_domain="cctv")
+
+
+def test_vera_decomposed_prompt_domain_and_graphrag_routing():
+    from vad.graph.graphrag import GraphRAGContextPacket
+    from vad.verify.qwen3_soft import build_graphrag_guiding_questions
+
+    assert "vera_decomposed" in PROMPT_DOMAINS
+
+    burglary_pkt = GraphRAGContextPacket(
+        top_event_types=("Burglary",),
+        precedents=(),
+        visual_cues=("prying_forcing_door_window_or_shutter", "flashlight_beam_sweeping_dark_interior_or_closed_shop"),
+        confused_with_checks=({"normal_activity": "Authorized_After_Hours_Maintenance", "differentiator": "Burglary exhibits forced entry without badge."},),
+        escalation_warnings=(),
+        severity="high",
+        protocol="P-THEFT",
+        responders=("police",),
+        handling_sop_en=(),
+        handling_sop_vi=(),
+    )
+    q_burg = build_graphrag_guiding_questions(burglary_pkt, top_k=3)
+    assert len(q_burg) == 3
+    assert "door/window/lock" in q_burg[0].lower() or "flashlight" in q_burg[0].lower()
+    joined_burg = " ".join(q_burg).lower()
+    assert "prying forcing door" in joined_burg or "flashlight beam" in joined_burg
+
+    arson_pkt = GraphRAGContextPacket(
+        top_event_types=("Arson",),
+        precedents=(),
+        visual_cues=("deliberate_ignition_with_lighter_or_torch", "sudden_bright_flame_flare_and_smoke_plume"),
+        confused_with_checks=(),
+        escalation_warnings=(),
+        severity="critical",
+        protocol="P-FIRE",
+        responders=("fire_dept",),
+        handling_sop_en=(),
+        handling_sop_vi=(),
+    )
+    q_arson = build_graphrag_guiding_questions(arson_pkt, top_k=3)
+    assert len(q_arson) == 3
+    assert "flame" in q_arson[0].lower() or "ignition" in q_arson[0].lower()
+
+    # None context_packet still returns top_k unique base questions
+    q_none = build_graphrag_guiding_questions(None, top_k=3)
+    assert len(q_none) == 3 and len(set(q_none)) == 3
+
+    with pytest.raises(ValueError):
+        build_graphrag_guiding_questions(None, top_k=0)

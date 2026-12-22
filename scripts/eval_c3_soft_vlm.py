@@ -57,6 +57,7 @@ from vad.rag.store import MultimodalRAGStore, fuse_temp_rag, l2_normalize  # noq
 from vad.temporal.ops import candidate_windows, expand_to_frames  # noqa: E402
 from vad.verify.qwen3_soft import (  # noqa: E402
     PROMPT_DOMAINS,
+    VERA_AGG_MODES,
     Qwen3SoftVerifier,
     SoftClipVerdict,
     fuse_three_way,
@@ -379,6 +380,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--dataset", default="ucf_crime", choices=["ucf_crime", "xd_violence"])
     p.add_argument("--allowed-sources", default=None, help="Comma-separated RAG source filter")
     p.add_argument("--prompt-domain", default="cctv", choices=list(PROMPT_DOMAINS))
+    p.add_argument("--vera-top-k-questions", type=int, default=3, help="Number of VERA guiding questions when --prompt-domain vera_decomposed")
+    p.add_argument("--vera-agg", default="max", choices=list(VERA_AGG_MODES), help="VERA guiding-question aggregation operator (max or noisy_or)")
     p.add_argument("--max-peaks", type=int, default=1, help="Max peak-centered clips per short candidate window")
     p.add_argument("--adaptive-clip-zoom", action="store_true", help="Use tighter 4-6s higher-fps clips on short <=6s candidate windows")
     p.add_argument("--cache-dir", default=str(DEFAULT_CACHE_DIR))
@@ -435,6 +438,8 @@ def main(argv: list[str] | None = None) -> int:
     verifier = Qwen3SoftVerifier(
         device="cuda:0" if dev.type == "cuda" else str(dev),
         prompt_domain=args.prompt_domain,
+        vera_top_k_questions=args.vera_top_k_questions,
+        vera_agg=args.vera_agg,
     )
 
     test_rows = read_eval_manifest(args.test_manifest)

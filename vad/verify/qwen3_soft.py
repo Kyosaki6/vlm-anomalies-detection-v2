@@ -27,7 +27,90 @@ from vad.graph.graphrag import GraphRAGContextPacket
 from vad.types import EventType, Window
 
 DEFAULT_QWEN3_MODEL_ID = "Qwen/Qwen3-VL-8B-Instruct"
-PROMPT_DOMAINS = ("cctv", "cctv_subtle", "cctv_subtle_v2", "general")
+PROMPT_DOMAINS = ("cctv", "cctv_subtle", "cctv_subtle_v2", "vera_decomposed", "general")
+VERA_AGG_MODES = ("max", "noisy_or")
+
+VERA_BASE_QUESTIONS: dict[str, str] = {
+    "property_stealth": (
+        "Is a person concealing merchandise into clothing/bags, bypassing checkout, "
+        "or stealthily taking property without permission?"
+    ),
+    "intrusion_night": (
+        "Is a person forcing a door/window/lock, climbing a fence/barrier, "
+        "sweeping a flashlight in a dark closed space, or rummaging after hours?"
+    ),
+    "fire_explosion": (
+        "Are visible flames, deliberate ignition, an explosion flash, or a rising smoke plume "
+        "occurring (not static streetlights or headlights)?"
+    ),
+    "traffic_impact": (
+        "Is a sudden vehicle collision, sharp swerve/rollover, or pedestrian/rider being "
+        "struck or knocked down occurring?"
+    ),
+    "violence_weapon": (
+        "Is physical fighting, violent striking/assault, armed threat/robbery, "
+        "or someone shooting a firearm occurring?"
+    ),
+}
+
+_EVENT_TO_VERA_KEY: dict[str, str] = {
+    "Shoplifting": "property_stealth",
+    "Stealing": "property_stealth",
+    "Burglary": "intrusion_night",
+    "Unauthorized_Access": "intrusion_night",
+    "Vandalism": "intrusion_night",
+    "Arson": "fire_explosion",
+    "Explosion": "fire_explosion",
+    "Fire_Leak_Damage": "fire_explosion",
+    "RoadAccidents": "traffic_impact",
+    "Fighting": "violence_weapon",
+    "Assault": "violence_weapon",
+    "Abuse": "violence_weapon",
+    "Robbery": "violence_weapon",
+    "Shooting": "violence_weapon",
+    "Riot": "violence_weapon",
+}
+
+
+def build_graphrag_guiding_questions(
+    context_packet: GraphRAGContextPacket | None,
+    top_k: int = 3,
+) -> list[str]:
+    """Select top-K VERA binary visual checks routed by 2-Hop GraphRAG context."""
+    if int(top_k) < 1:
+        raise ValueError(f"top_k must be >= 1, got {top_k}")
+    ordered: list[str] = []
+
+    def _add(q: str) -> None:
+        q_clean = q.strip()
+        if q_clean and q_clean not in ordered:
+            ordered.append(q_clean)
+
+    if context_packet is not None:
+        for ev in context_packet.top_event_types:
+            key = _EVENT_TO_VERA_KEY.get(str(ev))
+            if key and key in VERA_BASE_QUESTIONS:
+                _add(VERA_BASE_QUESTIONS[key])
+
+        cues = [str(c).replace("_", " ").strip() for c in context_packet.visual_cues[:3] if str(c).strip()]
+        if cues:
+            top_ev = context_packet.top_event_types[0] if context_packet.top_event_types else "security anomaly"
+            diff = ""
+            if context_packet.confused_with_checks:
+                first_chk = context_packet.confused_with_checks[0]
+                if isinstance(first_chk, dict):
+                    diff = str(first_chk.get("differentiator") or "").strip()
+            cue_question = f"Do these frames show {top_ev} cues ({', '.join(cues)})"
+            if diff:
+                cue_question = f"{cue_question} — noting: {diff}?"
+            else:
+                cue_question = f"{cue_question}?"
+            _add(cue_question)
+
+    for q in VERA_BASE_QUESTIONS.values():
+        _add(q)
+
+    return ordered[: int(top_k)]
 
 # Injectable runners for CPU unit tests (real model is lazy-loaded only when runners are None)
 LogitRunner = Callable[[str, str, Sequence[Any]], tuple[float, float]]
@@ -472,6 +555,12 @@ class Qwen3SoftVerifier:
         "Check the CONFUSED_WITH false-alarm differentiators before deciding. "
         "Answer with a single word: Yes if a real violent or anomalous incident is occurring, or No if normal."
     )
+    SYSTEM_SOFT_VERA = (
+        "You are a precision CCTV visual-cue verifier. "
+        "Inspect the frames carefully for the ONE specific visual check asked below. "
+        "Do not default to No on dark or subtle footage if the specific cue is visible. "
+        "Answer with a single word: Yes or No."
+    )
     SYSTEM_EXPLAIN = (
         "You are a surveillance incident analyst. Return ONLY a valid JSON object with keys: "
         "event_type (string), caption (1-2 factual sentences), matched_past_events (list of IDs), "
@@ -488,9 +577,15 @@ class Qwen3SoftVerifier:
         json_runner: JsonRunner | None = None,
         max_attempts: int = 2,
         prompt_domain: str = "cctv",
+        vera_top_k_questions: int = 3,
+        vera_agg: str = "max",
     ):
         if prompt_domain not in PROMPT_DOMAINS:
             raise ValueError(f"prompt_domain must be in {PROMPT_DOMAINS}, got {prompt_domain!r}")
+        if int(vera_top_k_questions) < 1:
+            raise ValueError(f"vera_top_k_questions must be >= 1, got {vera_top_k_questions}")
+        if vera_agg not in VERA_AGG_MODES:
+            raise ValueError(f"vera_agg must be in {VERA_AGG_MODES}, got {vera_agg!r}")
         self.model_id = model_id
         self.device = device
         self.quantization = quantization
@@ -498,6 +593,8 @@ class Qwen3SoftVerifier:
         self._json_runner = json_runner
         self.max_attempts = max(1, int(max_attempts))
         self.prompt_domain = prompt_domain
+        self.vera_top_k_questions = int(vera_top_k_questions)
+        self.vera_agg = vera_agg
         self._model = None
         self._processor = None
 
@@ -557,6 +654,36 @@ class Qwen3SoftVerifier:
         trimmed = gen[0, inputs["input_ids"].shape[1]:]
         return str(self._processor.decode(trimmed, skip_special_tokens=True))
 
+    def score_clip_decomposed(
+        self,
+        frames: Sequence[Any],
+        context_packet: GraphRAGContextPacket | None = None,
+        top_k: int | None = None,
+        agg: str | None = None,
+    ) -> float:
+        """VERA-style decomposed guiding-question verification conditioned on 2-Hop GraphRAG."""
+        if not frames:
+            raise ValueError("frames must be non-empty")
+        k = self.vera_top_k_questions if top_k is None else int(top_k)
+        agg_mode = self.vera_agg if agg is None else agg
+        if k < 1:
+            raise ValueError(f"top_k must be >= 1, got {k}")
+        if agg_mode not in VERA_AGG_MODES:
+            raise ValueError(f"agg must be in {VERA_AGG_MODES}, got {agg_mode!r}")
+
+        questions = build_graphrag_guiding_questions(context_packet, top_k=k)
+        ctx = context_packet.to_prompt_text() if context_packet is not None else "No prior context."
+        runner = self._logit_runner or self._run_logits_real
+        probs: list[float] = []
+        for q in questions:
+            user = f"{ctx}\n\nFocused Visual Check: {q}\nReply with a single word: Yes or No."
+            ly, ln = runner(self.SYSTEM_SOFT_VERA, user, frames)
+            probs.append(yes_no_probability(ly, ln))
+
+        if agg_mode == "noisy_or":
+            return float(1.0 - math.prod(1.0 - p for p in probs))
+        return float(max(probs))
+
     def score_clip(
         self,
         frames: Sequence[Any],
@@ -565,6 +692,8 @@ class Qwen3SoftVerifier:
         """Compute continuous p_VLM in [0, 1] from first-token Yes/No logits."""
         if not frames:
             raise ValueError("frames must be non-empty")
+        if self.prompt_domain == "vera_decomposed":
+            return self.score_clip_decomposed(frames, context_packet=context_packet)
         ctx = context_packet.to_prompt_text() if context_packet is not None else "No prior context."
         if self.prompt_domain == "general":
             sys_prompt = self.SYSTEM_SOFT_GENERAL
