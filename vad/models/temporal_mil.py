@@ -61,13 +61,18 @@ class TemporalMILModel(nn.Module):
         use_motion_delta: bool = False,
         use_bg_delta: bool = False,
         num_domains: int = 0,
+        num_experts: int = 1,
     ):
         super().__init__()
+        if int(num_experts) < 1:
+            raise ValueError(f"num_experts must be >= 1, got {num_experts}")
         self.in_dim = in_dim
         self.hidden_dim = hidden_dim
         self.use_motion_delta = bool(use_motion_delta)
         self.use_bg_delta = bool(use_bg_delta)
         self.num_domains = int(num_domains)
+        self.num_experts = int(num_experts)
+        self._last_moe_gates: torch.Tensor | None = None
 
         self.in_proj = nn.Sequential(
             nn.Linear(in_dim, hidden_dim),
@@ -111,11 +116,30 @@ class TemporalMILModel(nn.Module):
             self.domain_gamma = None
             self.domain_beta = None
 
-        # C-Branch: binary anomaly logit per snippet
-        self.c_head = nn.Sequential(
-            nn.Dropout(dropout),
-            nn.Linear(hidden_dim, 1),
-        )
+        # C-Branch: binary anomaly logit per snippet (single head or Mixture-of-Experts)
+        if self.num_experts > 1:
+            expert_mid = max(1, hidden_dim // 2)
+            self.moe_router: nn.Linear | None = nn.Linear(hidden_dim, self.num_experts)
+            self.moe_experts: nn.ModuleList | None = nn.ModuleList(
+                [
+                    nn.Sequential(
+                        nn.Dropout(dropout),
+                        nn.Linear(hidden_dim, expert_mid),
+                        nn.GELU(),
+                        nn.Dropout(dropout),
+                        nn.Linear(expert_mid, 1),
+                    )
+                    for _ in range(self.num_experts)
+                ]
+            )
+            self.c_head: nn.Sequential | None = None
+        else:
+            self.moe_router = None
+            self.moe_experts = None
+            self.c_head = nn.Sequential(
+                nn.Dropout(dropout),
+                nn.Linear(hidden_dim, 1),
+            )
         # A-Branch: residual projection back to SigLIP 2 embedding space
         self.a_head = nn.Sequential(
             nn.Dropout(dropout),
@@ -170,9 +194,40 @@ class TemporalMILModel(nn.Module):
             gamma = self.domain_gamma(d_ids).unsqueeze(1)
             beta = self.domain_beta(d_ids).unsqueeze(1)
             h_cls = h * (1.0 + gamma) + beta
-        logits = self.c_head(h_cls).squeeze(-1)
+        if self.num_experts > 1 and self.moe_router is not None and self.moe_experts is not None:
+            gates = F.softmax(self.moe_router(h_cls), dim=-1)  # (B, T, E)
+            exp_logits = torch.cat([exp(h_cls) for exp in self.moe_experts], dim=-1)  # (B, T, E)
+            logits = (gates * exp_logits).sum(dim=-1)
+            self._last_moe_gates = gates
+        else:
+            self._last_moe_gates = None
+            assert self.c_head is not None
+            logits = self.c_head(h_cls).squeeze(-1)
         aligned = F.normalize(x + self.a_gate * self.a_head(h), p=2, dim=-1)
         return logits, aligned
+
+
+def moe_load_balance_loss(
+    gates: torch.Tensor,
+    mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Switch-style MoE load-balancing loss: E * sum_i(f_i * P_i).
+
+    Minimum is 1.0 under uniform routing across all E experts; reaches E under single-expert collapse.
+    """
+    if gates.ndim != 3:
+        raise ValueError(f"Expected 3-D gates (B, T, E), got shape {tuple(gates.shape)}")
+    num_experts = gates.shape[-1]
+    if mask is not None:
+        valid_gates = gates[mask]
+    else:
+        valid_gates = gates.reshape(-1, num_experts)
+    if valid_gates.numel() == 0:
+        return gates.sum() * 0.0
+    p_mean = valid_gates.mean(dim=0)
+    top1 = valid_gates.argmax(dim=-1)
+    f_frac = F.one_hot(top1, num_classes=num_experts).to(dtype=valid_gates.dtype).mean(dim=0)
+    return float(num_experts) * (f_frac * p_mean).sum()
 
 
 def mil_bce_loss(

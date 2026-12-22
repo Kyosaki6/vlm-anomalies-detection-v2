@@ -166,3 +166,106 @@ def test_temporal_mil_bg_delta_masked_mean_and_gradients(tmp_path):
     torch.save({"state_dict": model.state_dict(), "config": {"in_dim": 16, "hidden_dim": 8, "num_layers": 1, "num_heads": 2, "dropout": 0.0, "use_bg_delta": True}}, p_v4)
     loaded_v4, _ = load_mil_checkpoint(p_v4, device="cpu")
     assert loaded_v4.use_bg_delta is True
+
+
+def test_temporal_mil_moe_head_and_checkpoint(tmp_path):
+    from scripts.eval_temporal_mil import load_mil_checkpoint
+    from vad.models.temporal_mil import moe_load_balance_loss
+
+    torch.manual_seed(0)
+    with pytest.raises(ValueError):
+        TemporalMILModel(in_dim=16, hidden_dim=8, num_layers=1, num_heads=2, num_experts=0)
+
+    model = TemporalMILModel(
+        in_dim=16, hidden_dim=8, num_layers=1, num_heads=2, dropout=0.0, num_experts=4
+    )
+    assert model.num_experts == 4
+    assert model.c_head is None
+    assert model.moe_router is not None
+    assert model.moe_experts is not None and len(model.moe_experts) == 4
+
+    x = torch.randn(2, 10, 16)
+    mask = torch.ones(2, 10, dtype=torch.bool)
+    mask[1, 6:] = False
+
+    logits, aligned = model(x, mask=mask)
+    assert logits.shape == (2, 10)
+    assert aligned.shape == (2, 10, 16)
+    assert model._last_moe_gates is not None
+    assert model._last_moe_gates.shape == (2, 10, 4)
+    assert torch.allclose(model._last_moe_gates.sum(dim=-1), torch.ones(2, 10), atol=1e-5)
+
+    loss = mil_bce_loss(logits, torch.tensor([0.0, 1.0]), mask=mask) + 0.05 * moe_load_balance_loss(
+        model._last_moe_gates, mask=mask
+    )
+    loss.backward()
+    assert model.moe_router.weight.grad is not None and torch.isfinite(model.moe_router.weight.grad).all()
+    for exp in model.moe_experts:
+        assert exp[1].weight.grad is not None and torch.isfinite(exp[1].weight.grad).all()
+
+    # Legacy checkpoint (no num_experts in config) loads with num_experts=1
+    legacy = TemporalMILModel(in_dim=16, hidden_dim=8, num_layers=1, num_heads=2, dropout=0.0)
+    p_leg = tmp_path / "legacy_nomoe.pt"
+    torch.save(
+        {
+            "state_dict": legacy.state_dict(),
+            "config": {"in_dim": 16, "hidden_dim": 8, "num_layers": 1, "num_heads": 2, "dropout": 0.0},
+        },
+        p_leg,
+    )
+    loaded_leg, _ = load_mil_checkpoint(p_leg, device="cpu")
+    assert loaded_leg.num_experts == 1
+
+    # v5 MoE checkpoint loads with num_experts=4
+    p_v5 = tmp_path / "v5_moe.pt"
+    torch.save(
+        {
+            "state_dict": model.state_dict(),
+            "config": {
+                "in_dim": 16,
+                "hidden_dim": 8,
+                "num_layers": 1,
+                "num_heads": 2,
+                "dropout": 0.0,
+                "num_experts": 4,
+            },
+        },
+        p_v5,
+    )
+    loaded_v5, _ = load_mil_checkpoint(p_v5, device="cpu")
+    assert loaded_v5.num_experts == 4
+
+
+def test_moe_load_balance_loss_uniform_collapsed_and_masked():
+    from vad.models.temporal_mil import moe_load_balance_loss
+
+    # Uniform gates -> ~1.0
+    uniform = torch.full((2, 8, 4), 0.25)
+    assert float(moe_load_balance_loss(uniform).item()) == pytest.approx(1.0, abs=1e-5)
+
+    # Collapsed to expert 0 -> ~E (4.0)
+    collapsed = torch.zeros(2, 8, 4)
+    collapsed[..., 0] = 1.0
+    assert float(moe_load_balance_loss(collapsed).item()) == pytest.approx(4.0, abs=1e-5)
+
+    # Padded tokens (mask=False) with collapsed routing must be ignored when valid tokens are balanced
+    gates = torch.zeros(1, 8, 4)
+    for i in range(4):
+        gates[0, i, i] = 1.0  # valid tokens 0..3 balanced across 4 experts -> loss = 1.0
+    gates[0, 4:, 0] = 1.0  # padded tokens 4..7 all collapsed to expert 0
+    mask = torch.tensor([[True, True, True, True, False, False, False, False]])
+    assert float(moe_load_balance_loss(gates, mask=mask).item()) == pytest.approx(1.0, abs=1e-5)
+
+
+def test_build_sop_prompts_from_graphrag_yaml():
+    from scripts.train_temporal_mil import build_sop_class_prompts
+
+    classes = ["Normal", "Shoplifting", "Arson", "Burglary", "RoadAccidents", "Riot"]
+    prompts = build_sop_class_prompts(classes)
+    assert len(prompts) == len(classes)
+    assert "normal" in prompts[0].lower()
+    assert "shoplifting" in prompts[1].lower() and ("conceal" in prompts[1].lower() or "checkout" in prompts[1].lower())
+    assert "arson" in prompts[2].lower() and ("flame" in prompts[2].lower() or "ignition" in prompts[2].lower())
+    assert "burglary" in prompts[3].lower() and ("door" in prompts[3].lower() or "flashlight" in prompts[3].lower())
+    assert "roadaccidents" in prompts[4].lower() and ("collision" in prompts[4].lower() or "vehicle" in prompts[4].lower())
+    assert "riot" in prompts[5].lower() and len(prompts[5]) > 25

@@ -23,6 +23,7 @@ from typing import Sequence
 
 import numpy as np
 import torch
+import yaml
 from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -38,12 +39,62 @@ from vad.eval.metrics import average_precision, roc_auc  # noqa: E402
 from vad.models.temporal_mil import (  # noqa: E402
     TemporalMILModel,
     mil_bce_loss,
+    moe_load_balance_loss,
     multilabel_mil_align_text_loss,
     multiscale_mil_bce_loss,
 )
 
+ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_SOP_YAML = ROOT / "configs" / "graphrag_sop.yaml"
 UCF_CLASSES = UNIFIED_CLASSES[:14]
 UCF_CLASS_TO_IDX = {c: i for i, c in enumerate(UCF_CLASSES)}
+
+_FALLBACK_SOP_PROMPTS: dict[str, str] = {
+    "Normal": "a normal everyday surveillance scene with routine walking, traffic, or shopping and no criminal or dangerous incident",
+    "Riot": "surveillance footage of riot: chaotic crowd throwing objects, clashing with police, burning barricades, or violent mob disturbance",
+}
+
+
+def build_sop_class_prompts(
+    classes: Sequence[str],
+    sop_yaml_path: str | Path = DEFAULT_SOP_YAML,
+) -> list[str]:
+    """Build behavior-rich A-Branch text prompts from configs/graphrag_sop.yaml (training only)."""
+    sop_path = Path(sop_yaml_path)
+    events: dict[str, dict] = {}
+    if sop_path.exists():
+        with open(sop_path, encoding="utf-8-sig") as f:
+            sop = yaml.safe_load(f) or {}
+        events = sop.get("events") or {}
+
+    prompts: list[str] = []
+    for cls_name in classes:
+        if cls_name == "Normal":
+            prompts.append(_FALLBACK_SOP_PROMPTS["Normal"])
+            continue
+        ev = events.get(cls_name)
+        if isinstance(ev, dict):
+            cues = [
+                str(c).replace("_", " ").strip()
+                for c in (ev.get("visual_cues") or [])
+                if str(c).strip()
+            ]
+            diff = ""
+            confused = ev.get("confused_with") or []
+            if confused and isinstance(confused[0], dict):
+                diff = str(confused[0].get("differentiator") or "").strip()
+            cue_text = ", ".join(cues) if cues else cls_name.replace("_", " ").lower()
+            prompt = f"surveillance footage of {cls_name.lower()}: {cue_text}"
+            if diff:
+                prompt = f"{prompt}. {diff}"
+            prompts.append(prompt)
+        elif cls_name in _FALLBACK_SOP_PROMPTS:
+            prompts.append(_FALLBACK_SOP_PROMPTS[cls_name])
+        else:
+            prompts.append(
+                f"surveillance footage showing a {cls_name.replace('_', ' ').lower()} security anomaly incident"
+            )
+    return prompts
 
 
 def _is_normal_video(video_id: str, path: str, dataset: str = "ucf_crime") -> bool:
@@ -402,7 +453,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--domain-film", action="store_true", help="Enable dataset-conditional FiLM modulation before C-head")
     p.add_argument("--multiscale", action="store_true", help="Use multi-scale Top-K MIL BCE")
     p.add_argument("--top-k-fracs", default="0.03,0.0625,0.125,0.25", help="Comma-separated top-k fractions when --multiscale is set")
+    p.add_argument("--num-experts", type=int, default=1, help="Number of MoE experts in C-Branch (1 = single head)")
+    p.add_argument("--moe-balance-weight", type=float, default=0.05, help="Switch load-balancing loss weight when --num-experts > 1")
     p.add_argument("--text-align-weight", type=float, default=0.0, help="A-Branch MIL-Align contrastive weight")
+    p.add_argument("--sop-text-prompts", action="store_true", help="Anchor A-Branch text prototypes to SOP behavioral cues (training only)")
+    p.add_argument("--sop-yaml", default=str(DEFAULT_SOP_YAML), help="Path to graphrag_sop.yaml for --sop-text-prompts")
     p.add_argument("--seed", type=int, default=42)
     args = p.parse_args(argv)
 
@@ -490,6 +545,7 @@ def main(argv: list[str] | None = None) -> int:
         use_motion_delta=args.use_motion_delta,
         use_bg_delta=args.use_bg_delta,
         num_domains=num_domains,
+        num_experts=args.num_experts,
     ).to(device)
     if args.init_checkpoint:
         ckpt = torch.load(args.init_checkpoint, map_location=device, weights_only=False)
@@ -511,12 +567,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.text_align_weight > 0.0:
         from vad.embed.siglip import SigLIPEmbedder
 
-        prompts = [
-            "a normal everyday scene with no violent or anomalous incident"
-            if c == "Normal"
-            else f"a video showing {c.lower()} incident"
-            for c in UNIFIED_CLASSES
-        ]
+        if args.sop_text_prompts:
+            prompts = build_sop_class_prompts(UNIFIED_CLASSES, sop_yaml_path=args.sop_yaml)
+        else:
+            prompts = [
+                "a normal everyday scene with no violent or anomalous incident"
+                if c == "Normal"
+                else f"a video showing {c.lower()} incident"
+                for c in UNIFIED_CLASSES
+            ]
         emb_model = SigLIPEmbedder(model_id=args.model, device=str(device))
         t_arr = np.asarray(emb_model.embed_texts(prompts), dtype=np.float32)
         t_arr = t_arr / np.maximum(np.linalg.norm(t_arr, axis=-1, keepdims=True), 1e-8)
@@ -544,6 +603,8 @@ def main(argv: list[str] | None = None) -> int:
                 loss = multiscale_mil_bce_loss(logits, y, mask=mask, top_k_fracs=top_k_fracs)
             else:
                 loss = mil_bce_loss(logits, y, mask=mask, top_k_frac=args.top_k_frac)
+            if args.num_experts > 1 and args.moe_balance_weight > 0.0 and model._last_moe_gates is not None:
+                loss = loss + args.moe_balance_weight * moe_load_balance_loss(model._last_moe_gates, mask=mask)
             if text_embs is not None and args.text_align_weight > 0.0:
                 loss = loss + args.text_align_weight * multilabel_mil_align_text_loss(
                     logits, aligned, multihot, text_embs, mask=mask, top_k_frac=args.top_k_frac
@@ -581,6 +642,7 @@ def main(argv: list[str] | None = None) -> int:
                         "use_motion_delta": bool(args.use_motion_delta),
                         "use_bg_delta": bool(args.use_bg_delta),
                         "num_domains": int(num_domains),
+                        "num_experts": int(args.num_experts),
                         "domain_to_idx": dict(domain_to_idx),
                         "model_id": args.model,
                         "fps": args.fps,
