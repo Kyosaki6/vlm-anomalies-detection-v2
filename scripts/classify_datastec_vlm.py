@@ -140,6 +140,7 @@ def classify_datastec_videos(
     max_attempts: int = 2,
     json_runner: JsonRunner | None = None,
     frame_loader: FrameLoader | None = None,
+    skip_unreadable: bool = False,
 ) -> dict[str, Any]:
     """Run resumable Qwen3-VL multi-class classification over Data_stec manifest rows."""
     if only_labelled and only_unknown:
@@ -163,6 +164,7 @@ def classify_datastec_videos(
     total = 0
     newly = 0
     errors = 0
+    skipped_unreadable = 0
     unknown_records: list[dict[str, Any]] = []
 
     for r in rows:
@@ -179,7 +181,13 @@ def classify_datastec_videos(
         if vid in cached:
             rec = cached[vid]
         else:
-            frames = loader(r["path"], n_frames)
+            try:
+                frames = loader(r["path"], n_frames)
+            except (FileNotFoundError, RuntimeError):
+                if not skip_unreadable:
+                    raise
+                skipped_unreadable += 1
+                continue
             parsed: dict[str, Any] | None = None
             last_err: Exception | None = None
             for attempt in range(max(1, max_attempts)):
@@ -224,7 +232,8 @@ def classify_datastec_videos(
     return {
         "total_videos": total,
         "newly_classified": newly,
-        "cached_reused": total - newly,
+        "cached_reused": total - newly - skipped_unreadable,
+        "skipped_unreadable": skipped_unreadable,
         "errors": errors,
         "out_jsonl": str(out_path),
         "review_csv": str(export_review_csv) if export_review_csv is not None else None,
@@ -238,6 +247,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--export-review-csv", default=None)
     p.add_argument("--only-labelled", action="store_true")
     p.add_argument("--only-unknown", action="store_true")
+    p.add_argument("--skip-unreadable", action="store_true", help="Skip corrupt/unreadable videos instead of aborting")
     p.add_argument("--n-frames", type=int, default=12)
     p.add_argument("--model", default=DEFAULT_QWEN3_MODEL_ID)
     p.add_argument("--device", default="cuda:0")
@@ -250,6 +260,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         export_review_csv=args.export_review_csv,
         only_labelled=args.only_labelled,
         only_unknown=args.only_unknown,
+        skip_unreadable=args.skip_unreadable,
         n_frames=args.n_frames,
         model_id=args.model,
         device=args.device,
