@@ -391,3 +391,31 @@ def multilabel_mil_align_text_loss(
     sim = (vid_embs @ text_embs.T) / temperature
     log_probs = F.log_softmax(sim, dim=-1)
     return -(targets * log_probs).sum(dim=-1).mean()
+
+
+def pseudo_label_distill_loss(
+    logits: torch.Tensor,
+    pseudo_targets: torch.Tensor,
+    pseudo_mask: torch.Tensor,
+    conf_margin: float = 0.2,
+) -> torch.Tensor:
+    """Confidence-masked BCE distillation loss against VLM temporal pseudo-labels (Pillar 2b).
+
+    Trains only on valid pseudo-labeled snippets whose target deviates from 0.5 by at least
+    `conf_margin` (e.g. >= 0.7 positive or <= 0.3 negative), ignoring uncertain 0.5 snippets.
+    """
+    if not (isinstance(conf_margin, (int, float)) and torch.isfinite(torch.tensor(float(conf_margin)))):
+        raise ValueError(f"conf_margin must be finite, got {conf_margin}")
+    if conf_margin < 0.0 or conf_margin >= 0.5:
+        raise ValueError(f"conf_margin must be in [0, 0.5), got {conf_margin}")
+    if logits.shape != pseudo_targets.shape or logits.shape != pseudo_mask.shape:
+        raise ValueError(
+            f"Shape mismatch: logits={tuple(logits.shape)}, "
+            f"pseudo_targets={tuple(pseudo_targets.shape)}, pseudo_mask={tuple(pseudo_mask.shape)}"
+        )
+
+    active = pseudo_mask.bool() & ((pseudo_targets - 0.5).abs() >= float(conf_margin))
+    if not bool(active.any().item()):
+        return logits.sum() * 0.0
+    targets = pseudo_targets[active].to(dtype=logits.dtype).clamp(0.0, 1.0)
+    return F.binary_cross_entropy_with_logits(logits[active], targets)

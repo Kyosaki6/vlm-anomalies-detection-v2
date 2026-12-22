@@ -42,6 +42,7 @@ from vad.models.temporal_mil import (  # noqa: E402
     moe_load_balance_loss,
     multilabel_mil_align_text_loss,
     multiscale_mil_bce_loss,
+    pseudo_label_distill_loss,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -279,6 +280,7 @@ class CachedVideoDataset(Dataset):
         debias_beta: float = 0.0,
         xd_debias_beta: float | None = None,
         training: bool = True,
+        pseudo_label_dir: Path | None = None,
     ):
         self.model_id = model_id
         self.fps = fps
@@ -287,6 +289,7 @@ class CachedVideoDataset(Dataset):
         self.debias_beta = debias_beta
         self.xd_debias_beta = debias_beta if xd_debias_beta is None else xd_debias_beta
         self.training = training
+        self.pseudo_label_dir = Path(pseudo_label_dir) if pseudo_label_dir is not None else None
         self.items: list[tuple[str, float, np.ndarray, str]] = []
 
         paths = [manifest_paths] if isinstance(manifest_paths, (str, Path)) else list(manifest_paths)
@@ -316,7 +319,7 @@ class CachedVideoDataset(Dataset):
     def __len__(self) -> int:
         return len(self.items)
 
-    def __getitem__(self, idx: int) -> tuple[torch.Tensor, float, torch.Tensor, str, str]:
+    def __getitem__(self, idx: int) -> tuple[torch.Tensor, float, torch.Tensor, str, str, torch.Tensor, bool]:
         vid, label, multihot, dataset = self.items[idx]
         embs = load_embeddings(self.model_id, vid, self.fps, self.cache_dir).astype(np.float32)
         beta = self.xd_debias_beta if dataset == "xd_violence" else self.debias_beta
@@ -324,6 +327,16 @@ class CachedVideoDataset(Dataset):
             embs = _scene_debias(embs, beta)
 
         n = len(embs)
+        has_pseudo = False
+        pseudo_arr = np.full(n, 0.5, dtype=np.float32)
+        if self.pseudo_label_dir is not None:
+            p_file = self.pseudo_label_dir / f"{vid}.npy"
+            if p_file.is_file():
+                loaded = np.load(p_file).astype(np.float32)
+                if loaded.ndim == 1 and len(loaded) == n and np.isfinite(loaded).all():
+                    pseudo_arr = np.clip(loaded, 0.0, 1.0)
+                    has_pseudo = True
+
         if n > self.max_len:
             if self.training:
                 bins = np.linspace(0, n, self.max_len + 1, dtype=int)
@@ -332,23 +345,45 @@ class CachedVideoDataset(Dataset):
                     for i in range(self.max_len)
                 ]
                 embs = embs[sel]
+                pseudo_arr = pseudo_arr[sel]
             else:
                 sel = np.linspace(0, n - 1, self.max_len, dtype=int)
                 embs = embs[sel]
+                pseudo_arr = pseudo_arr[sel]
 
-        return torch.from_numpy(embs), label, torch.from_numpy(multihot), vid, dataset
+        return (
+            torch.from_numpy(embs),
+            label,
+            torch.from_numpy(multihot),
+            vid,
+            dataset,
+            torch.from_numpy(pseudo_arr),
+            has_pseudo,
+        )
 
 
 def collate_padded(batch):
-    seqs, labels, multihots, vids, datasets = zip(*batch)
+    has_pseudo_cols = len(batch[0]) >= 7
+    if has_pseudo_cols:
+        seqs, labels, multihots, vids, datasets, pseudo_seqs, has_pseudos = zip(*batch)
+    else:
+        seqs, labels, multihots, vids, datasets = zip(*batch)
+        pseudo_seqs = None
+        has_pseudos = None
+
     max_t = max(s.shape[0] for s in seqs)
     dim = seqs[0].shape[1]
     x = torch.zeros(len(seqs), max_t, dim, dtype=torch.float32)
     mask = torch.zeros(len(seqs), max_t, dtype=torch.bool)
+    pseudo_y = torch.full((len(seqs), max_t), 0.5, dtype=torch.float32)
+    pseudo_mask = torch.zeros(len(seqs), max_t, dtype=torch.bool)
     for i, s in enumerate(seqs):
         t = s.shape[0]
         x[i, :t] = s
         mask[i, :t] = True
+        if has_pseudo_cols and has_pseudos is not None and has_pseudos[i]:
+            pseudo_y[i, :t] = pseudo_seqs[i]
+            pseudo_mask[i, :t] = True
     return (
         x,
         mask,
@@ -356,6 +391,8 @@ def collate_padded(batch):
         torch.stack(multihots, dim=0),
         list(vids),
         list(datasets),
+        pseudo_y,
+        pseudo_mask,
     )
 
 
@@ -392,7 +429,7 @@ def eval_video_metric(
 ) -> float:
     model.eval()
     scores, labels = [], []
-    for x, mask, y, _, _, ds_batch in loader:
+    for x, mask, y, _, _, ds_batch, *_ in loader:
         x, mask = x.to(device), mask.to(device)
         dom_ids = None
         if getattr(model, "num_domains", 0) > 0:
@@ -458,6 +495,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--text-align-weight", type=float, default=0.0, help="A-Branch MIL-Align contrastive weight")
     p.add_argument("--sop-text-prompts", action="store_true", help="Anchor A-Branch text prototypes to SOP behavioral cues (training only)")
     p.add_argument("--sop-yaml", default=str(DEFAULT_SOP_YAML), help="Path to graphrag_sop.yaml for --sop-text-prompts")
+    p.add_argument("--pseudo-label-dir", default=None, help="Optional dir of <video_id>.npy VLM temporal pseudo-labels (train_kb only)")
+    p.add_argument("--pseudo-weight", type=float, default=0.5, help="Weight for confidence-masked VLM pseudo-label distillation loss")
+    p.add_argument("--pseudo-conf-margin", type=float, default=0.2, help="Confidence margin |y - 0.5| >= margin for pseudo-label supervision")
     p.add_argument("--seed", type=int, default=42)
     args = p.parse_args(argv)
 
@@ -475,6 +515,7 @@ def main(argv: list[str] | None = None) -> int:
         debias_beta=args.debias_beta,
         xd_debias_beta=args.xd_debias_beta,
         training=True,
+        pseudo_label_dir=Path(args.pseudo_label_dir) if args.pseudo_label_dir else None,
     )
     val_ds = CachedVideoDataset(
         Path(args.val_manifest),
@@ -590,8 +631,9 @@ def main(argv: list[str] | None = None) -> int:
         model.train()
         total_loss = 0.0
         steps = 0
-        for x, mask, y, multihot, _, ds_batch in train_loader:
+        for x, mask, y, multihot, _, ds_batch, pseudo_y, pseudo_mask in train_loader:
             x, mask, y, multihot = x.to(device), mask.to(device), y.to(device), multihot.to(device)
+            pseudo_y, pseudo_mask = pseudo_y.to(device), pseudo_mask.to(device)
             dom_ids = (
                 torch.tensor([int(domain_to_idx.get(d, 0)) for d in ds_batch], dtype=torch.long, device=device)
                 if num_domains > 0
@@ -608,6 +650,10 @@ def main(argv: list[str] | None = None) -> int:
             if text_embs is not None and args.text_align_weight > 0.0:
                 loss = loss + args.text_align_weight * multilabel_mil_align_text_loss(
                     logits, aligned, multihot, text_embs, mask=mask, top_k_frac=args.top_k_frac
+                )
+            if args.pseudo_label_dir and args.pseudo_weight > 0.0:
+                loss = loss + args.pseudo_weight * pseudo_label_distill_loss(
+                    logits, pseudo_y, pseudo_mask, conf_margin=args.pseudo_conf_margin
                 )
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)

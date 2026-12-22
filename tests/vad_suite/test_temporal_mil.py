@@ -269,3 +269,75 @@ def test_build_sop_prompts_from_graphrag_yaml():
     assert "burglary" in prompts[3].lower() and ("door" in prompts[3].lower() or "flashlight" in prompts[3].lower())
     assert "roadaccidents" in prompts[4].lower() and ("collision" in prompts[4].lower() or "vehicle" in prompts[4].lower())
     assert "riot" in prompts[5].lower() and len(prompts[5]) > 25
+
+
+def test_pseudo_label_distill_loss_confidence_mask_and_validation():
+    from vad.models.temporal_mil import pseudo_label_distill_loss
+
+    logits = torch.tensor([[2.0, -2.0, 0.0, 3.0], [1.0, -1.0, 0.5, -0.5]], requires_grad=True)
+    # Row 0: confident pos (0.95), confident neg (0.05), uncertain (0.5), confident pos (0.9)
+    # Row 1: pseudo_mask is False (no pseudo-labels available) -> must be ignored completely
+    pseudo_targets = torch.tensor([[0.95, 0.05, 0.50, 0.90], [0.05, 0.95, 0.05, 0.95]])
+    pseudo_mask = torch.tensor([[True, True, True, True], [False, False, False, False]])
+
+    loss = pseudo_label_distill_loss(logits, pseudo_targets, pseudo_mask, conf_margin=0.2)
+    assert torch.isfinite(loss) and float(loss.item()) > 0.0
+
+    # Wrong-sign logits must produce higher loss than aligned logits
+    wrong_logits = -logits.detach()
+    loss_wrong = pseudo_label_distill_loss(wrong_logits, pseudo_targets, pseudo_mask, conf_margin=0.2)
+    assert float(loss_wrong.item()) > float(loss.item())
+
+    # All uncertain (0.5) or all masked -> returns 0.0 with valid gradient
+    uncertain_targets = torch.full_like(pseudo_targets, 0.5)
+    zero_loss = pseudo_label_distill_loss(logits, uncertain_targets, pseudo_mask, conf_margin=0.2)
+    assert float(zero_loss.item()) == pytest.approx(0.0, abs=1e-7)
+    zero_loss.backward()
+    assert logits.grad is not None and torch.allclose(logits.grad, torch.zeros_like(logits.grad))
+
+    # Invalid conf_margin (< 0 or >= 0.5 or NaN) raises ValueError
+    with pytest.raises(ValueError):
+        pseudo_label_distill_loss(logits, pseudo_targets, pseudo_mask, conf_margin=-0.1)
+    with pytest.raises(ValueError):
+        pseudo_label_distill_loss(logits, pseudo_targets, pseudo_mask, conf_margin=0.5)
+    with pytest.raises(ValueError):
+        pseudo_label_distill_loss(logits, pseudo_targets, pseudo_mask, conf_margin=float("nan"))
+
+
+def test_cached_video_dataset_loads_and_subsamples_pseudo_labels(tmp_path):
+    import csv
+    from vad.embed.cache import save_embeddings
+    from scripts.train_temporal_mil import CachedVideoDataset, collate_padded
+
+    model_id = "fake/siglip2"
+    fps = 2.0
+    cache_dir = tmp_path / "embs"
+    pseudo_dir = tmp_path / "pseudo"
+    pseudo_dir.mkdir()
+
+    # Video 1 has pseudo-labels of length 20 (subsampled to max_len=8)
+    save_embeddings(np.ones((20, 16), dtype=np.float16), model_id, "Shoplifting001_x264", fps, cache_dir)
+    np.save(pseudo_dir / "Shoplifting001_x264.npy", np.linspace(0.0, 1.0, 20, dtype=np.float16))
+
+    # Video 2 has NO pseudo-label file
+    save_embeddings(np.ones((10, 16), dtype=np.float16), model_id, "Normal_Videos001_x264", fps, cache_dir)
+
+    manifest = tmp_path / "train.csv"
+    with open(manifest, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=["video_id", "path", "dataset"])
+        w.writeheader()
+        w.writerow({"video_id": "Shoplifting001_x264", "path": "/tmp/a.mp4", "dataset": "ucf_crime"})
+        w.writerow({"video_id": "Normal_Videos001_x264", "path": "/tmp/Normal/b.mp4", "dataset": "ucf_crime"})
+
+    ds = CachedVideoDataset(
+        manifest, model_id, fps, cache_dir, max_len=8, training=False, pseudo_label_dir=pseudo_dir
+    )
+    batch = [ds[0], ds[1]]
+    x, mask, y, multihot, vids, datasets, pseudo_y, pseudo_mask = collate_padded(batch)
+    assert x.shape == (2, 8, 16)
+    assert pseudo_y.shape == (2, 8)
+    assert pseudo_mask.shape == (2, 8)
+    assert bool(pseudo_mask[0].all()) is True
+    assert bool(pseudo_mask[1].any()) is False
+    assert float(pseudo_y[0, 0].item()) == pytest.approx(0.0, abs=1e-2)
+    assert float(pseudo_y[0, -1].item()) == pytest.approx(1.0, abs=1e-2)
