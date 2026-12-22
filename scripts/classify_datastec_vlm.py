@@ -26,7 +26,10 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from scripts.eval_datastec import map_datastec_folder_to_event  # noqa: E402
+from vad.embed.cache import DEFAULT_CACHE_DIR, has_cached, load_embeddings  # noqa: E402
 from vad.verify.qwen3_soft import DEFAULT_QWEN3_MODEL_ID, JsonRunner, Qwen3SoftVerifier  # noqa: E402
+
+DEFAULT_EMBED_MODEL_ID = "google/siglip2-so400m-patch14-384"
 
 STEC_VLM_CLASSES = (
     "Normal",
@@ -59,6 +62,78 @@ USER_STEC_CLASSIFY = (
 )
 
 FrameLoader = Callable[[str, int], list[Any]]
+
+
+def find_peak_motion_window_s(
+    embs: np.ndarray,
+    sample_fps: float,
+    window_s: float = 8.0,
+) -> tuple[float, float]:
+    """Locate the peak-motion / peak-background-deviation window [start_s, end_s] of length window_s."""
+    if not (math.isfinite(sample_fps) and sample_fps > 0.0):
+        raise ValueError(f"sample_fps must be finite and > 0, got {sample_fps}")
+    if not (math.isfinite(window_s) and window_s > 0.0):
+        raise ValueError(f"window_s must be finite and > 0, got {window_s}")
+    arr = np.asarray(embs, dtype=np.float32)
+    if arr.ndim != 2 or arr.shape[0] == 0:
+        raise ValueError(f"Expected non-empty 2-D embeddings, got {arr.shape}")
+    if not np.isfinite(arr).all():
+        raise ValueError("embeddings contain NaN or Inf")
+
+    t_len = int(arr.shape[0])
+    dur = float(t_len / sample_fps)
+    if dur <= window_s or t_len <= 1:
+        return (0.0, round(dur, 3))
+
+    u = arr / np.maximum(np.linalg.norm(arr, axis=-1, keepdims=True), 1e-8)
+    vel = np.zeros(t_len, dtype=np.float32)
+    vel[1:] = np.linalg.norm(u[1:] - u[:-1], axis=-1)
+    bg_dev = np.linalg.norm(u - u.mean(axis=0, keepdims=True), axis=-1)
+    score = vel + 0.5 * bg_dev
+    peak_idx = int(np.argmax(score))
+    t_peak = (peak_idx + 0.5) / sample_fps
+
+    half = window_s / 2.0
+    start_s = max(0.0, t_peak - half)
+    end_s = min(dur, start_s + window_s)
+    start_s = max(0.0, end_s - window_s)
+    return (round(float(start_s), 3), round(float(end_s), 3))
+
+
+def _peak_zoom_frame_loader(
+    video_path: str,
+    n_frames: int,
+    start_s: float,
+    end_s: float,
+    max_side: int = 640,
+) -> list[Any]:
+    import cv2
+    from PIL import Image
+
+    cap = cv2.VideoCapture(video_path)
+    if not cap.isOpened():
+        raise FileNotFoundError(f"Cannot open video: {video_path}")
+    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+    if total <= 0:
+        cap.release()
+        raise RuntimeError(f"Video has 0 frames: {video_path}")
+    i0 = max(0, min(total - 1, int(round(start_s * fps))))
+    i1 = max(i0, min(total - 1, int(round(end_s * fps))))
+    idxs = np.linspace(i0, i1, max(1, min(n_frames, i1 - i0 + 1))).round().astype(int).tolist()
+    frames: list[Any] = []
+    for idx in idxs:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, int(idx))
+        ok, bgr = cap.read()
+        if ok and bgr is not None:
+            img = Image.fromarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+            if max_side > 0 and max(img.size) > max_side:
+                img.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+            frames.append(img)
+    cap.release()
+    if not frames:
+        raise RuntimeError(f"Decoded 0 frames from {video_path} in [{start_s}, {end_s}]")
+    return frames
 
 
 def _default_frame_loader(video_path: str, n_frames: int = 12, max_side: int = 640) -> list[Any]:
@@ -141,6 +216,11 @@ def classify_datastec_videos(
     json_runner: JsonRunner | None = None,
     frame_loader: FrameLoader | None = None,
     skip_unreadable: bool = False,
+    peak_zoom: bool = False,
+    zoom_window_s: float = 8.0,
+    cache_dir: str | Path = DEFAULT_CACHE_DIR,
+    embed_model: str = DEFAULT_EMBED_MODEL_ID,
+    embed_fps: float = 2.0,
 ) -> dict[str, Any]:
     """Run resumable Qwen3-VL multi-class classification over Data_stec manifest rows."""
     if only_labelled and only_unknown:
@@ -182,7 +262,16 @@ def classify_datastec_videos(
             rec = cached[vid]
         else:
             try:
-                frames = loader(r["path"], n_frames)
+                if peak_zoom and frame_loader is None and has_cached(embed_model, vid, embed_fps, cache_dir):
+                    embs = load_embeddings(embed_model, vid, embed_fps, cache_dir)
+                    dur_s = float(len(embs) / embed_fps)
+                    if dur_s > zoom_window_s:
+                        z_start, z_end = find_peak_motion_window_s(embs, sample_fps=embed_fps, window_s=zoom_window_s)
+                        frames = _peak_zoom_frame_loader(r["path"], n_frames, z_start, z_end)
+                    else:
+                        frames = loader(r["path"], n_frames)
+                else:
+                    frames = loader(r["path"], n_frames)
             except (FileNotFoundError, RuntimeError):
                 if not skip_unreadable:
                     raise
@@ -248,6 +337,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--only-labelled", action="store_true")
     p.add_argument("--only-unknown", action="store_true")
     p.add_argument("--skip-unreadable", action="store_true", help="Skip corrupt/unreadable videos instead of aborting")
+    p.add_argument("--peak-zoom", action="store_true", help="Zoom sampling onto peak-motion window using cached embeddings")
+    p.add_argument("--zoom-window-s", type=float, default=8.0, help="Peak-motion zoom window length in seconds")
+    p.add_argument("--cache-dir", default=str(DEFAULT_CACHE_DIR))
+    p.add_argument("--embed-model", default=DEFAULT_EMBED_MODEL_ID)
+    p.add_argument("--embed-fps", type=float, default=2.0)
     p.add_argument("--n-frames", type=int, default=12)
     p.add_argument("--model", default=DEFAULT_QWEN3_MODEL_ID)
     p.add_argument("--device", default="cuda:0")
@@ -261,6 +355,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         only_labelled=args.only_labelled,
         only_unknown=args.only_unknown,
         skip_unreadable=args.skip_unreadable,
+        peak_zoom=args.peak_zoom,
+        zoom_window_s=args.zoom_window_s,
+        cache_dir=args.cache_dir,
+        embed_model=args.embed_model,
+        embed_fps=args.embed_fps,
         n_frames=args.n_frames,
         model_id=args.model,
         device=args.device,

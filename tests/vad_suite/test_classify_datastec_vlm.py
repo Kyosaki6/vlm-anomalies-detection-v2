@@ -111,3 +111,29 @@ def test_cross_validate_datastec_head_vlm_fallback_rescues_low_shot():
     assert res_vlm["oof_per_class"]["Unauthorized_Access"]["recall"] == 1.0
     assert res_vlm["oof_per_class"]["Unauthorized_Access"]["f1"] > 0.4
     assert res_vlm["oof_per_class"]["Normal"]["f1"] >= 0.9
+
+
+def test_find_peak_motion_window_s_localizes_burst_and_handles_short_video():
+    from scripts.classify_datastec_vlm import find_peak_motion_window_s
+
+    # 60s video at 2 fps -> 120 samples; mostly static on axis 0, 2s burst at t=40s (indices 80..83)
+    embs = np.zeros((120, 8), dtype=np.float32)
+    embs[:, 0] = 1.0
+    embs[80:84, 0] = 0.0
+    embs[80:84, 1] = 1.0
+
+    start_s, end_s = find_peak_motion_window_s(embs, sample_fps=2.0, window_s=8.0)
+    assert abs((end_s - start_s) - 8.0) < 1e-3
+    assert abs(start_s - 36.0) <= 1.5
+    assert abs(end_s - 44.0) <= 1.5
+
+    # Short video (dur=5s <= window_s=8s) returns (0.0, 5.0)
+    short_embs = np.ones((10, 8), dtype=np.float32)
+    s0, e0 = find_peak_motion_window_s(short_embs, sample_fps=2.0, window_s=8.0)
+    assert s0 == pytest.approx(0.0, abs=1e-6)
+    assert e0 == pytest.approx(5.0, abs=1e-6)
+
+    with pytest.raises(ValueError):
+        find_peak_motion_window_s(embs, sample_fps=0.0, window_s=8.0)
+    with pytest.raises(ValueError):
+        find_peak_motion_window_s(embs, sample_fps=2.0, window_s=-1.0)
