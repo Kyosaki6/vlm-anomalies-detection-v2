@@ -123,3 +123,46 @@ def test_stream_engine_applies_domain_zero_on_film_model():
         logits_dom0, _ = model(x, domain_ids=torch.tensor([0]))
         expected = float(torch.sigmoid(logits_dom0[0, -1]).item())
     assert tick.s_temp == pytest.approx(expected, abs=1e-5)
+
+
+def test_temporal_mil_bg_delta_masked_mean_and_gradients(tmp_path):
+    from scripts.eval_temporal_mil import load_mil_checkpoint
+
+    torch.manual_seed(0)
+    model = TemporalMILModel(
+        in_dim=16, hidden_dim=8, num_layers=1, num_heads=2, dropout=0.0, use_bg_delta=True
+    ).eval()
+    assert model.use_bg_delta is True
+    assert model.bg_proj is not None and model.bg_gate is not None
+
+    # Valid sequence of length 8; compare unpadded vs padded with huge garbage values at indices 8..11.
+    # Indices 0..5 are outside the 1-layer conv (dilation 2) border at index 7, so any difference
+    # there would prove masked tokens leaked into the global video background mean `bg`.
+    x_short = torch.randn(1, 8, 16)
+    x_padded = torch.cat([x_short, torch.full((1, 4, 16), 100.0)], dim=1)
+    mask_short = torch.ones(1, 8, dtype=torch.bool)
+    mask_padded = torch.tensor([[True] * 8 + [False] * 4])
+
+    l_short, _ = model(x_short, mask=mask_short)
+    l_padded, _ = model(x_padded, mask=mask_padded)
+    assert torch.allclose(l_short[:, :5], l_padded[:, :5], atol=1e-5)
+
+    # Gradient flows to bg_proj and bg_gate
+    model.train()
+    logits, _ = model(x_short, mask=mask_short)
+    logits.sum().backward()
+    assert model.bg_gate.grad is not None and torch.isfinite(model.bg_gate.grad).all()
+    assert model.bg_proj[0].weight.grad is not None
+
+    # Legacy checkpoint without use_bg_delta loads cleanly with use_bg_delta=False
+    legacy = TemporalMILModel(in_dim=16, hidden_dim=8, num_layers=1, num_heads=2, dropout=0.0)
+    p_leg = tmp_path / "legacy_nobg.pt"
+    torch.save({"state_dict": legacy.state_dict(), "config": {"in_dim": 16, "hidden_dim": 8, "num_layers": 1, "num_heads": 2, "dropout": 0.0}}, p_leg)
+    loaded_leg, _ = load_mil_checkpoint(p_leg, device="cpu")
+    assert loaded_leg.use_bg_delta is False
+
+    # v4 checkpoint with use_bg_delta=True loads cleanly with use_bg_delta=True
+    p_v4 = tmp_path / "v4_bg.pt"
+    torch.save({"state_dict": model.state_dict(), "config": {"in_dim": 16, "hidden_dim": 8, "num_layers": 1, "num_heads": 2, "dropout": 0.0, "use_bg_delta": True}}, p_v4)
+    loaded_v4, _ = load_mil_checkpoint(p_v4, device="cpu")
+    assert loaded_v4.use_bg_delta is True

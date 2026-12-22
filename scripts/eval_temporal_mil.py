@@ -85,6 +85,7 @@ def load_mil_checkpoint(
         num_heads=int(cfg.get("num_heads", 4)),
         dropout=float(cfg.get("dropout", 0.5)),
         use_motion_delta=bool(cfg.get("use_motion_delta", False)),
+        use_bg_delta=bool(cfg.get("use_bg_delta", False)),
         num_domains=int(cfg.get("num_domains", 0)),
     ).to(device)
     model.load_state_dict(ckpt["state_dict"])

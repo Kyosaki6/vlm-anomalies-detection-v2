@@ -1,0 +1,113 @@
+# -*- coding: utf-8 -*-
+"""Unit tests for scripts/classify_datastec_vlm.py and Data_stec VLM low-shot fallback (CPU-only)."""
+from __future__ import annotations
+
+import csv
+import json
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+
+def test_parse_vlm_class_json_valid_fenced_and_invalid():
+    from scripts.classify_datastec_vlm import parse_vlm_class_json
+
+    ok = parse_vlm_class_json(
+        '{"event_type": "Unauthorized_Access", "confidence": 0.91, "caption": "Person jumps over fence."}'
+    )
+    assert ok["event_type"] == "Unauthorized_Access"
+    assert ok["confidence"] == pytest.approx(0.91)
+
+    fenced = parse_vlm_class_json(
+        '```json\n{"event_type": "Sleeping_On_Duty", "confidence": 0.85, "caption": "Guard asleep at desk."}\n```'
+    )
+    assert fenced["event_type"] == "Sleeping_On_Duty"
+
+    with pytest.raises(ValueError, match="event_type"):
+        parse_vlm_class_json('{"event_type": "Martian_Invasion", "confidence": 0.9, "caption": "x"}')
+    with pytest.raises(ValueError, match="confidence"):
+        parse_vlm_class_json('{"event_type": "Fighting", "confidence": 1.5, "caption": "x"}')
+    with pytest.raises(ValueError, match="JSON"):
+        parse_vlm_class_json("not json at all")
+
+
+def test_classify_datastec_videos_resumable_and_exports_review_csv(tmp_path: Path):
+    from scripts.classify_datastec_vlm import classify_datastec_videos
+
+    manifest = tmp_path / "stec.csv"
+    rows = [
+        {"video_id": "v_jump", "path": str(tmp_path / "jump.mp4"), "split": "NHẢY", "dataset": "data_stec"},
+        {"video_id": "v_unk1", "path": str(tmp_path / "u1.mp4"), "split": "SmartHome Bench LLM", "dataset": "data_stec"},
+        {"video_id": "v_unk2", "path": str(tmp_path / "u2.mp4"), "split": "SmartHome Bench LLM", "dataset": "data_stec"},
+    ]
+    with open(manifest, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=["video_id", "path", "split", "dataset"])
+        w.writeheader()
+        w.writerows(rows)
+
+    out_jsonl = tmp_path / "preds.jsonl"
+    # Pre-seed v_jump in cache so it must be skipped on first run
+    out_jsonl.write_text(
+        json.dumps({"video_id": "v_jump", "event_type": "Unauthorized_Access", "confidence": 0.95, "caption": "cached"})
+        + "\n",
+        encoding="utf-8",
+    )
+
+    calls: list[str] = []
+
+    def fake_runner(sys_p: str, user_p: str, frames):
+        calls.append(user_p)
+        if len(calls) == 1:
+            return '{"event_type": "Stealing", "confidence": 0.72, "caption": "Item taken"}'
+        return '{"event_type": "Fallen_Person", "confidence": 0.94, "caption": "Person fell"}'
+
+    review_csv = tmp_path / "triage.csv"
+    summary = classify_datastec_videos(
+        manifest_path=manifest,
+        out_jsonl=out_jsonl,
+        export_review_csv=review_csv,
+        json_runner=fake_runner,
+        frame_loader=lambda vp, n: ["f"] * n,
+    )
+    assert summary["total_videos"] == 3
+    assert summary["newly_classified"] == 2
+    assert len(calls) == 2
+
+    # Review CSV contains only Unknown-folder videos sorted by confidence descending
+    with open(review_csv, newline="", encoding="utf-8-sig") as f:
+        rev_rows = list(csv.DictReader(f))
+    assert [r["video_id"] for r in rev_rows] == ["v_unk2", "v_unk1"]
+    assert rev_rows[0]["event_type"] == "Fallen_Person"
+
+
+def test_cross_validate_datastec_head_vlm_fallback_rescues_low_shot():
+    from scripts.eval_datastec import cross_validate_datastec_head
+
+    rng = np.random.default_rng(7)
+    # 15 Stealing + 15 Normal + 3 Unauthorized_Access with overlapping features so MLP alone gets 0.0 F1 on UA
+    feats = np.vstack([
+        rng.normal(loc=2.0, scale=0.3, size=(15, 8)),
+        rng.normal(loc=-2.0, scale=0.3, size=(15, 8)),
+        rng.normal(loc=2.0, scale=0.3, size=(3, 8)),
+    ]).astype(np.float32)
+    labels = ["Stealing"] * 15 + ["Normal"] * 15 + ["Unauthorized_Access"] * 3
+    vids = [f"s_{i}" for i in range(15)] + [f"n_{i}" for i in range(15)] + [f"ua_{i}" for i in range(3)]
+
+    vlm_preds = {
+        "ua_0": ("Unauthorized_Access", 0.92),
+        "ua_1": ("Unauthorized_Access", 0.88),
+        "ua_2": ("Unauthorized_Access", 0.81),
+        # High-support class prediction must NOT override Stealing even if high confidence
+        "s_0": ("Normal", 0.99),
+    }
+
+    res_no_vlm = cross_validate_datastec_head(feats, labels, n_splits=5, epochs=20, seed=42, device="cpu")
+    res_vlm = cross_validate_datastec_head(
+        feats, labels, n_splits=5, epochs=20, seed=42, device="cpu",
+        video_ids=vids, vlm_preds=vlm_preds, low_shot_threshold=5, vlm_fallback_conf=0.70,
+    )
+    assert res_no_vlm["oof_per_class"]["Unauthorized_Access"]["f1"] == 0.0
+    assert res_vlm["oof_per_class"]["Unauthorized_Access"]["recall"] == 1.0
+    assert res_vlm["oof_per_class"]["Unauthorized_Access"]["f1"] > 0.4
+    assert res_vlm["oof_per_class"]["Normal"]["f1"] >= 0.9

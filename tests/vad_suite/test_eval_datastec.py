@@ -546,3 +546,53 @@ def test_predict_with_prototype_shrinkage_zscore_modes_and_validation():
         predict_with_prototype_shrinkage(
             mlp_logits, val_proto, train_counts, proto_norm="train_zscore", train_proto_sim=bad_train
         )
+
+
+def test_compute_temporal_motion_features_static_fall_and_moving():
+    from scripts.eval_datastec import compute_temporal_motion_features
+
+    dim = 8
+    # 1. Completely static (Sleeping_On_Duty): identical frames
+    e_static = np.ones((10, dim), dtype=np.float32)
+    e_static /= np.linalg.norm(e_static, axis=-1, keepdims=True)
+    p_static = np.full(10, 0.01, dtype=np.float32)
+    f_static = compute_temporal_motion_features(e_static, p_static)
+    assert f_static.shape == (6,)
+    assert np.isfinite(f_static).all()
+    assert f_static[0] == pytest.approx(0.0, abs=1e-6)  # mean_delta
+    assert f_static[3] == pytest.approx(1.0, abs=1e-6)  # still_frac
+
+    # 2. Fall-then-still (Fallen_Person): active first half, static second half
+    e_fall = np.zeros((10, dim), dtype=np.float32)
+    for t in range(5):
+        e_fall[t, t % dim] = 1.0
+    e_fall[5:, 5] = 1.0
+    p_fall = np.array([0.1, 0.2, 0.8, 0.7, 0.4, 0.1, 0.1, 0.1, 0.1, 0.1], dtype=np.float32)
+    f_fall = compute_temporal_motion_features(e_fall, p_fall)
+    assert f_fall[4] < -0.1  # second_half_still_ratio strongly negative
+    assert f_fall[5] == pytest.approx(0.8, abs=1e-6)  # mil_peak_score
+
+    # 3. Single-frame edge case returns finite 6-D vector
+    f_one = compute_temporal_motion_features(e_static[:1], p_static[:1])
+    assert f_one.shape == (6,)
+    assert np.isfinite(f_one).all()
+
+
+def test_cross_validate_datastec_head_with_motion_features():
+    from scripts.eval_datastec import cross_validate_datastec_head
+
+    rng = np.random.default_rng(123)
+    # Identical base embeddings, but separable purely via motion features!
+    base = rng.normal(scale=0.05, size=(30, 8)).astype(np.float32)
+    motion = np.vstack([
+        rng.normal(loc=[0.0, 0.0, 0.0, 1.0, 0.0, 0.01], scale=0.02, size=(15, 6)),
+        rng.normal(loc=[0.6, 0.2, 1.0, 0.1, -0.5, 0.80], scale=0.05, size=(15, 6)),
+    ]).astype(np.float32)
+    labels = ["Sleeping_On_Duty"] * 15 + ["Fallen_Person"] * 15
+
+    res_nomot = cross_validate_datastec_head(base, labels, n_splits=5, epochs=25, seed=42, device="cpu")
+    res_mot = cross_validate_datastec_head(
+        base, labels, n_splits=5, epochs=25, seed=42, device="cpu", motion_features=motion
+    )
+    assert res_mot["oof_macro_f1"] > res_nomot["oof_macro_f1"]
+    assert res_mot["oof_macro_f1"] >= 0.90

@@ -398,6 +398,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--balance-classes", action="store_true", help="Inverse-power per-class balanced sampling within each dataset")
     p.add_argument("--class-balance-power", type=float, default=0.5, help="Exponent for inverse-frequency class weights (0.5 = sqrt)")
     p.add_argument("--use-motion-delta", action="store_true", help="Fuse first-order temporal feature deltas (e_t - e_{t-1})")
+    p.add_argument("--use-bg-delta", action="store_true", help="Fuse masked video-background deviation (e_t - mean(e))")
     p.add_argument("--domain-film", action="store_true", help="Enable dataset-conditional FiLM modulation before C-head")
     p.add_argument("--multiscale", action="store_true", help="Use multi-scale Top-K MIL BCE")
     p.add_argument("--top-k-fracs", default="0.03,0.0625,0.125,0.25", help="Comma-separated top-k fractions when --multiscale is set")
@@ -487,6 +488,7 @@ def main(argv: list[str] | None = None) -> int:
         hidden_dim=args.hidden_dim,
         dropout=args.dropout,
         use_motion_delta=args.use_motion_delta,
+        use_bg_delta=args.use_bg_delta,
         num_domains=num_domains,
     ).to(device)
     if args.init_checkpoint:
@@ -577,6 +579,7 @@ def main(argv: list[str] | None = None) -> int:
                         "hidden_dim": args.hidden_dim,
                         "dropout": args.dropout,
                         "use_motion_delta": bool(args.use_motion_delta),
+                        "use_bg_delta": bool(args.use_bg_delta),
                         "num_domains": int(num_domains),
                         "domain_to_idx": dict(domain_to_idx),
                         "model_id": args.model,

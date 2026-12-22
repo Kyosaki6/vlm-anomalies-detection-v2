@@ -142,6 +142,7 @@ events:
       - deliberate_ignition_with_lighter_or_torch
       - pouring_flammable_liquid_from_container
       - sudden_bright_flame_flare_and_smoke_plume
+      - small_or_distant_flickering_orange_flame_or_rising_smoke_near_building_or_vehicle
       - suspect_fleeing_immediately_after_ignition
     confused_with:
       - normal_activity: Normal_Lighting_Or_Headlights
@@ -184,6 +185,7 @@ events:
       - prying_forcing_door_window_or_shutter
       - climbing_fence_or_entering_closed_premises_after_hours
       - carrying_crowbar_flashlight_or_loot_bag
+      - flashlight_beam_sweeping_dark_interior_or_closed_shop
       - rummaging_through_register_or_storage_in_dark
     confused_with:
       - normal_activity: Authorized_After_Hours_Maintenance

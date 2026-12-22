@@ -27,7 +27,7 @@ from vad.graph.graphrag import GraphRAGContextPacket
 from vad.types import EventType, Window
 
 DEFAULT_QWEN3_MODEL_ID = "Qwen/Qwen3-VL-8B-Instruct"
-PROMPT_DOMAINS = ("cctv", "cctv_subtle", "general")
+PROMPT_DOMAINS = ("cctv", "cctv_subtle", "cctv_subtle_v2", "general")
 
 # Injectable runners for CPU unit tests (real model is lazy-loaded only when runners are None)
 LogitRunner = Callable[[str, str, Sequence[Any]], tuple[float, float]]
@@ -102,6 +102,7 @@ def plan_peak_centered_clips(
     min_frames: int = 8,
     max_frames: int = 16,
     max_peaks: int = 1,
+    adaptive_zoom: bool = False,
 ) -> list[ClipPlan]:
     """Plan dense 8-12s peak-centered clips (or sliding 12s sub-windows if window > 20s)."""
     if sample_fps <= 0 or video_duration_s <= 0:
@@ -143,13 +144,18 @@ def plan_peak_centered_clips(
 
     plans: list[ClipPlan] = []
     if (w_end - w_start) <= long_window_s:
+        eff_clip_s = clip_s
+        eff_clip_fps = clip_fps
+        if adaptive_zoom and (w_end - w_start) <= 6.0:
+            eff_clip_s = max(4.0, min(clip_s, (w_end - w_start) + 2.0))
+            eff_clip_fps = max(clip_fps, 2.5)
         peak_times = [_peak_in(w_start, w_end)] if max_peaks == 1 else _multi_peaks_in(w_start, w_end, max_peaks)
-        half = clip_s / 2.0
+        half = eff_clip_s / 2.0
         seen_spans: set[tuple[float, float]] = set()
         for peak_s in peak_times:
             c_start = max(0.0, peak_s - half)
-            c_end = min(video_duration_s, c_start + clip_s)
-            c_start = max(0.0, c_end - clip_s)
+            c_end = min(video_duration_s, c_start + eff_clip_s)
+            c_start = max(0.0, c_end - eff_clip_s)
             span = (round(c_start, 3), round(c_end, 3))
             if span in seen_spans:
                 continue
@@ -160,7 +166,7 @@ def plan_peak_centered_clips(
                     start_s=span[0],
                     end_s=span[1],
                     peak_s=round(peak_s, 3),
-                    timestamps_s=sample_clip_timestamps(c_start, c_end, clip_fps, min_frames, max_frames),
+                    timestamps_s=sample_clip_timestamps(c_start, c_end, eff_clip_fps, min_frames, max_frames),
                 )
             )
         return plans
@@ -304,16 +310,23 @@ def fuse_vlm_residual(
     decay_tau_s: float = 6.0,
     vlm_weight_down: float | None = None,
     high_conf_floor: float = 0.75,
+    adaptive_decay: bool = False,
+    contrast_gate_margin: float | None = None,
 ) -> np.ndarray:
     """Proximity-gated residual fusion with temperature-scaled VLM probabilities.
 
     Outside VLM-evaluated windows, influence m(t) decays smoothly to 0 so un-evaluated
     normal frames retain their exact Tier-1 score s_base(t) instead of drifting to a flat prior.
 
-    When ``vlm_weight_down is None`` (default), uses symmetric blending with ``vlm_weight``.
+    When ``vlm_weight_down is None`` (default) and ``contrast_gate_margin is None``, uses symmetric
+    blending with ``vlm_weight``.
     When ``vlm_weight_down`` is provided, boosts (``p_cal >= s_base``) use ``vlm_weight`` while
     suppressions (``p_cal < s_base``) use ``vlm_weight_down`` and are further attenuated for
     high-confidence Tier-1 detections (``s_base >= high_conf_floor``).
+    When ``adaptive_decay=True``, each verdict uses ``min(decay_tau_s, max(1.0, 0.5 * dur_s))``.
+    When ``contrast_gate_margin`` is set in ``[0, 1)``, suppression on localized peaks
+    (``s_base - median(s_base) >= margin``) is smoothly attenuated while flat high-baseline
+    false positives retain full suppression.
     """
     base = np.asarray(s_base, dtype=np.float64)
     if base.ndim != 1:
@@ -326,6 +339,10 @@ def fuse_vlm_residual(
         raise ValueError(f"vlm_weight_down must be in [0, 1], got {vlm_weight_down}")
     if not (math.isfinite(high_conf_floor) and 0.0 <= high_conf_floor <= 1.0):
         raise ValueError(f"high_conf_floor must be in [0, 1], got {high_conf_floor}")
+    if contrast_gate_margin is not None and not (
+        math.isfinite(contrast_gate_margin) and 0.0 <= contrast_gate_margin < 1.0
+    ):
+        raise ValueError(f"contrast_gate_margin must be in [0, 1), got {contrast_gate_margin}")
     if not np.isfinite(base).all():
         raise ValueError("s_base contains NaN or Inf")
     w_down_val = vlm_weight if vlm_weight_down is None else float(vlm_weight_down)
@@ -346,20 +363,43 @@ def fuse_vlm_residual(
             v.start_s - times,
             np.where(times > v.end_s, times - v.end_s, 0.0),
         )
-        m = (dist == 0.0).astype(np.float64) if decay_tau_s <= 0.0 else np.exp(-dist / decay_tau_s)
+        if decay_tau_s <= 0.0:
+            m = (dist == 0.0).astype(np.float64)
+        else:
+            tau_eff = (
+                min(decay_tau_s, max(1.0, 0.5 * max(0.0, float(v.end_s) - float(v.start_s))))
+                if adaptive_decay
+                else decay_tau_s
+            )
+            m = np.exp(-dist / tau_eff)
         take = (m > best_m + 1e-9) | ((np.abs(m - best_m) <= 1e-9) & (p_cal > best_p))
         best_p = np.where(take, p_cal, best_p)
         best_m = np.where(take, m, best_m)
 
-    if vlm_weight_down is None:
+    if vlm_weight_down is None and contrast_gate_margin is None:
         eff_w = vlm_weight * best_m
     else:
         w_up = vlm_weight * best_m
-        atten = np.where(
-            base >= high_conf_floor,
-            np.clip((1.0 - base) / max(1.0 - high_conf_floor, 1e-6), 0.0, 1.0),
-            1.0,
-        )
+        atten = np.ones(base.size, dtype=np.float64)
+        if vlm_weight_down is not None:
+            atten = atten * np.where(
+                base >= high_conf_floor,
+                np.clip((1.0 - base) / max(1.0 - high_conf_floor, 1e-6), 0.0, 1.0),
+                1.0,
+            )
+        if contrast_gate_margin is not None:
+            med = float(np.median(base))
+            contrast = np.clip(base - med, 0.0, 1.0)
+            c_atten = np.where(
+                contrast >= contrast_gate_margin,
+                np.clip(
+                    1.0 - (contrast - contrast_gate_margin) / max(1.0 - contrast_gate_margin, 1e-6),
+                    0.0,
+                    1.0,
+                ),
+                1.0,
+            )
+            atten = atten * c_atten
         w_down = w_down_val * best_m * atten
         eff_w = np.where(best_p >= base, w_up, w_down)
     return (1.0 - eff_w) * base + eff_w * best_p
@@ -414,6 +454,15 @@ class Qwen3SoftVerifier:
         "Carefully inspect the sequence of frames and the GraphRAG historical context, paying close attention to "
         "subtle retail merchandise concealment into bags or clothing, low-light forced entry or door/lock tampering, "
         "coercive counter confrontation, and sudden vehicle collisions, swerves, or pedestrian impacts. "
+        "Check the CONFUSED_WITH false-alarm differentiators before deciding. "
+        "Answer with a single word: Yes if a real security/safety anomaly is occurring, or No if normal."
+    )
+    SYSTEM_SOFT_SUBTLE_V2 = (
+        "You are a precision CCTV surveillance anomaly verifier specializing in subtle, low-light, and burst incidents. "
+        "Carefully inspect the sequence of frames and the GraphRAG historical context, paying close attention to "
+        "subtle retail merchandise concealment into bags or clothing, low-light forced entry, perimeter/door/lock tampering, "
+        "or flashlight-lit after-hours intrusion, small or distant flames, ignition, or rising smoke plumes (arson/fire), "
+        "coercive counter confrontation, and sudden brief vehicle collisions, swerves, or pedestrian impacts. "
         "Check the CONFUSED_WITH false-alarm differentiators before deciding. "
         "Answer with a single word: Yes if a real security/safety anomaly is occurring, or No if normal."
     )
@@ -525,6 +574,14 @@ class Qwen3SoftVerifier:
             user = (
                 f"{ctx}\n\nQuestion: Is a real security or safety anomaly occurring in these CCTV frames "
                 "(including subtle item concealment, low-light forced entry, or sudden vehicle collision/impact)? "
+                "Reply Yes or No."
+            )
+        elif self.prompt_domain == "cctv_subtle_v2":
+            sys_prompt = self.SYSTEM_SOFT_SUBTLE_V2
+            user = (
+                f"{ctx}\n\nQuestion: Is a real security or safety anomaly occurring in these CCTV frames "
+                "(including subtle item concealment, low-light forced entry/intrusion, small or distant flames/smoke/arson, "
+                "or sudden brief vehicle collision/impact)? "
                 "Reply Yes or No."
             )
         else:
