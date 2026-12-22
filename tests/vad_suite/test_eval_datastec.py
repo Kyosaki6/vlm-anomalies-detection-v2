@@ -596,3 +596,52 @@ def test_cross_validate_datastec_head_with_motion_features():
     )
     assert res_mot["oof_macro_f1"] > res_nomot["oof_macro_f1"]
     assert res_mot["oof_macro_f1"] >= 0.90
+
+
+def test_debias_video_embeddings_cancels_static_camera_background():
+    from scripts.eval_datastec import debias_video_embeddings
+
+    rng = np.random.default_rng(7)
+    t_len, dim = 20, 16
+    # Shared zero-mean action trajectory orthogonal to static camera background
+    action = np.zeros((t_len, dim), dtype=np.float32)
+    action[:, 1:] = rng.normal(scale=0.15, size=(t_len, dim - 1)).astype(np.float32)
+    action -= action.mean(axis=0, keepdims=True)
+
+    bg_night = np.zeros((1, dim), dtype=np.float32)
+    bg_night[0, 0] = 1.0
+    bg_day = -bg_night  # opposite camera/lighting domain
+
+    vid_a = bg_night + action
+    vid_b = bg_day + action
+
+    # Raw embeddings have negative cosine similarity because of opposite camera backgrounds
+    raw_cos = float(
+        np.mean(
+            np.sum(
+                (vid_a / np.linalg.norm(vid_a, axis=-1, keepdims=True))
+                * (vid_b / np.linalg.norm(vid_b, axis=-1, keepdims=True)),
+                axis=-1,
+            )
+        )
+    )
+    assert raw_cos < 0.0
+
+    # Debiased embeddings (beta=1.0) remove the static background so identical actions align > 0.95
+    deb_a = debias_video_embeddings(vid_a, beta=1.0)
+    deb_b = debias_video_embeddings(vid_b, beta=1.0)
+    assert deb_a.shape == (t_len, dim)
+    assert np.allclose(np.linalg.norm(deb_a, axis=-1), 1.0, atol=1e-5)
+    deb_cos = float(np.mean(np.sum(deb_a * deb_b, axis=-1)))
+    assert deb_cos > 0.95
+
+    # T == 1 edge case: returns L2-normalized single frame unchanged without NaN/zero-div
+    single = debias_video_embeddings(vid_a[:1], beta=0.7)
+    assert single.shape == (1, dim)
+    assert np.isfinite(single).all()
+    assert np.allclose(np.linalg.norm(single, axis=-1), 1.0, atol=1e-5)
+
+    # Invalid beta values raise ValueError
+    for bad in (-0.1, 1.1, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="beta"):
+            debias_video_embeddings(vid_a, beta=bad)

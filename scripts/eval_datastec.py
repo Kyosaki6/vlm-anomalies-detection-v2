@@ -182,6 +182,31 @@ def pool_video_embedding(embs: np.ndarray) -> np.ndarray:
     return np.concatenate([mean_v, max_v], axis=0).astype(np.float32)
 
 
+def debias_video_embeddings(embs: np.ndarray, beta: float = 0.7) -> np.ndarray:
+    """Subtract static per-video camera/lighting background prototype before pooling (VIDE-style).
+
+    Given (T, D) snippet embeddings:
+      1. L2-normalize row-wise: u = embs / max(||embs||, 1e-8).
+      2. Compute video background mean: bg = mean(u, axis=0, keepdims=True).
+      3. Subtract static background: d = u - beta * bg, then L2-renormalize row-wise.
+    Edge case T <= 1 returns u unchanged (no zero-division).
+    """
+    if not (isinstance(beta, (int, float)) and math.isfinite(float(beta)) and 0.0 <= float(beta) <= 1.0):
+        raise ValueError(f"beta must be finite and in [0, 1], got {beta}")
+    arr = np.asarray(embs, dtype=np.float32)
+    if arr.ndim != 2 or arr.shape[0] == 0:
+        raise ValueError(f"Expected non-empty 2-D embeddings, got {arr.shape}")
+    if not np.isfinite(arr).all():
+        raise ValueError("embeddings contain NaN or Inf")
+    u = arr / np.maximum(np.linalg.norm(arr, axis=-1, keepdims=True), 1e-8)
+    if u.shape[0] <= 1 or beta == 0.0:
+        return u.astype(np.float32)
+    bg = u.mean(axis=0, keepdims=True)
+    d = u - float(beta) * bg
+    d = d / np.maximum(np.linalg.norm(d, axis=-1, keepdims=True), 1e-8)
+    return d.astype(np.float32)
+
+
 def attention_pool_video_embedding(
     embs: np.ndarray,
     mil_probs: np.ndarray,
@@ -747,6 +772,8 @@ def evaluate_datastec(
     head_out: Path | None = None,
     use_text_prototypes: bool = False,
     use_motion_features: bool = False,
+    debias_video_bg: bool = False,
+    debias_video_bg_beta: float = 0.7,
     proto_embs: np.ndarray | None = None,
     cv_folds: int = 5,
     exclude_unknown: bool = False,
@@ -820,7 +847,8 @@ def evaluate_datastec(
         video_scores.append(vid_score)
         video_is_anom.append(is_anom)
         per_category_scores[ev_label].append(vid_score)
-        feat = attention_pool_video_embedding(embs, probs)
+        embs_head = debias_video_embeddings(embs, beta=debias_video_bg_beta) if debias_video_bg else embs
+        feat = attention_pool_video_embedding(embs_head, probs)
         if active_protos is not None:
             pfeat = compute_prototype_features(embs, probs, active_protos)
             feat = np.concatenate([feat, pfeat], axis=0).astype(np.float32)
@@ -904,6 +932,8 @@ def evaluate_datastec(
         "threshold": threshold,
         "use_text_prototypes": bool(active_protos is not None),
         "use_motion_features": bool(use_motion_features),
+        "debias_video_bg": bool(debias_video_bg),
+        "debias_video_bg_beta": float(debias_video_bg_beta),
         "exclude_unknown": bool(exclude_unknown),
         "external_labels_applied": external_labels_applied,
         "low_shot_proto_alpha": float(low_shot_proto_alpha),
@@ -932,6 +962,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--train-head", action="store_true")
     p.add_argument("--use-text-prototypes", action="store_true")
     p.add_argument("--use-motion-features", action="store_true", help="Append fold-standardized 6-D temporal motion & stillness features")
+    p.add_argument("--debias-video-bg", action="store_true", help="Subtract per-video background mean from embeddings before multiclass head pooling")
+    p.add_argument("--debias-video-bg-beta", type=float, default=0.7, help="Background subtraction strength in [0, 1] for --debias-video-bg")
     p.add_argument("--cv-folds", type=int, default=5, help="Stratified k-fold CV (0 disables CV)")
     p.add_argument(
         "--exclude-unknown",
@@ -989,6 +1021,8 @@ def main(argv: list[str] | None = None) -> int:
         head_out=Path(args.head_out) if args.train_head else None,
         use_text_prototypes=args.use_text_prototypes,
         use_motion_features=args.use_motion_features,
+        debias_video_bg=args.debias_video_bg,
+        debias_video_bg_beta=args.debias_video_bg_beta,
         cv_folds=args.cv_folds,
         exclude_unknown=args.exclude_unknown,
         external_labels_path=args.external_labels,
