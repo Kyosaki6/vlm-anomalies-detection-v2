@@ -249,3 +249,17 @@ Phase B (`TemporalMILModel` v4 training) and Phase C (`cctv_subtle_v2` / `Data_s
 | Memory | `[N/A]` (GB10 unified memory). Host `free -h`: 121 GiB total, 93 GiB available |
 | Resident PIDs | 1257773 `/home/gx10/projects/LEAP/.venv-perception/bin/python` 18371 MiB (idle at 0% util) |
 | Verdict | **override-go** (explicit user approval to run Phase B MIL v4 ~2 GiB + Phase C Qwen3-VL-8B bf16 ~18 GiB alongside idle LEAP process) |
+
+## 2026-12-22 go
+
+Two clean idle readings separated by >10 minutes, zero compute processes resident.
+
+| Field | Value |
+|---|---|
+| Timestamp | 2026-12-22T15:14:49+07:00, read from the box (`date -Iseconds`) |
+| Host | `aitopatom-d4ac`, reached as `gx10@100.104.163.47` port 22 |
+| GPU util | 0% (first reading at `15:04:14+07:00` was also 0%, 35 C) |
+| Temperature | 39 C |
+| Memory | `[N/A]` (GB10 unified memory). Host `free -h`: 121 GiB total, 117 GiB available |
+| Resident PIDs | none (`nvidia-smi --query-compute-apps` returned 0 rows on both readings) |
+| Verdict | **go** (clears v5 Phases 1–4 GPU execution: MIL v5 MoE, VERA Qwen3-VL, train_kb pseudo-labeling, MIL v5b distillation, Data_stec peak-zoom VLM) |

@@ -179,6 +179,24 @@ def _write_npy_atomic(out_path: Path, arr: np.ndarray) -> None:
     os.replace(tmp_path, out_path)
 
 
+def _resolve_video_path(raw_path: str, video_id: str, video_root: Path | None = None) -> str:
+    """Resolve manifest video path, falling back to Anomaly-Videos-Part-* subdirectories if needed."""
+    p = Path(raw_path)
+    if p.is_file():
+        return str(p)
+    roots = [video_root] if video_root is not None else [p.parents[1] if len(p.parents) >= 2 else p.parent]
+    fname = p.name or f"{video_id}.mp4"
+    for root in roots:
+        if root is not None and root.is_dir():
+            matches = list(root.glob(f"Anomaly-Videos-Part-*/**/{fname}"))
+            if matches:
+                return str(matches[0])
+            matches = list(root.rglob(fname))
+            if matches:
+                return str(matches[0])
+    return raw_path
+
+
 def generate_pseudo_labels(
     train_manifest: Path,
     forbidden_manifests: Sequence[Path],
@@ -238,7 +256,7 @@ def generate_pseudo_labels(
             if key in cached:
                 video_verdicts.append(cached[key])
                 continue
-            frames = loader(row["path"], ts_tuple)
+            frames = loader(_resolve_video_path(row["path"], vid), ts_tuple)
             p_vlm = verifier.score_clip(frames, context_packet=None)
             v = SoftClipVerdict(video_id=vid, start_s=start_s, end_s=end_s, p_vlm=float(p_vlm))
             cached[key] = v
