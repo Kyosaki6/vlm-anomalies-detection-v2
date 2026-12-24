@@ -263,3 +263,44 @@ Two clean idle readings separated by >10 minutes, zero compute processes residen
 | Memory | `[N/A]` (GB10 unified memory). Host `free -h`: 121 GiB total, 117 GiB available |
 | Resident PIDs | none (`nvidia-smi --query-compute-apps` returned 0 rows on both readings) |
 | Verdict | **go** (clears v5 Phases 1–4 GPU execution: MIL v5 MoE, VERA Qwen3-VL, train_kb pseudo-labeling, MIL v5b distillation, Data_stec peak-zoom VLM) |
+
+## 2026-12-24 go
+
+Two clean idle readings separated by 10m 57s, zero compute processes resident.
+
+| Field | Value |
+|---|---|
+| Timestamp | 2026-12-24T19:53:52+07:00, read from the box (`date -Iseconds`) |
+| Host | `aitopatom-d4ac`, reached as `gx10@100.104.163.47` port 22 |
+| GPU util | 0% (first reading at `19:42:55+07:00` was also 0%, 34 C) |
+| Temperature | 34 C |
+| Memory | `[N/A]` (GB10 unified memory). Host `free -h`: 121 GiB total, 117 GiB available |
+| Resident PIDs | none (`nvidia-smi --query-compute-apps` returned 0 rows on both readings) |
+| Verdict | **go** (clears v5c Option B GPU execution: all-687 UCF `train_kb` pseudo-labeling, `v5c_distill_all` Stage-1 Joint, `v5c_replay` Stage-2 UCF replay, and Tier-2 C3 on `v5c`) |
+
+## 2026-12-24 20:09 no-go (mid-run preemption)
+
+Another user launched heavy unified-memory jobs on GB10 at `20:05–20:06+07:00`, and our Step B1 Qwen3-VL process received `SIGTERM` (`exit 143`) after saving `66` new videos (`241 → 307` of `687` in `cache/pseudo_labels/`, `4,438` clips logged).
+
+| Field | Value |
+|---|---|
+| Timestamp | 2026-12-24T20:09:14+07:00, read from the box (`date -Iseconds`) |
+| Host | `aitopatom-d4ac`, reached as `gx10@100.104.163.47` port 22 |
+| GPU util | 0% (58 C) |
+| Memory | Host `free -h`: 121 GiB total, **87 GiB used**, only **33 GiB available** |
+| Resident PIDs | `2491958` `sd_repro_job_wp2 wp2.py` (85.7 GiB RSS, 119% CPU); `2494037` `sd_repro_job_wp1 wp1.py` (2.4 GiB RSS, 100% CPU) |
+| Verdict | **no-go** (stop GPU launches; do not kill foreign jobs; resume Step B1 from video 308/687 once GB10 is free) |
+
+## 2026-12-24 20:31 go (resume)
+
+Foreign `sd_repro_job_wp*` jobs finished; two clean idle readings separated by 10m 27s, zero foreign compute processes resident.
+
+| Field | Value |
+|---|---|
+| Timestamp | 2026-12-24T20:31:03+07:00, read from the box (`date -Iseconds`) |
+| Host | `aitopatom-d4ac`, reached as `gx10@100.104.163.47` port 22 |
+| GPU util | 0% (first reading at `20:20:36+07:00` was also 0%, 35 C) |
+| Temperature | 34 C |
+| Memory | `[N/A]` (GB10 unified memory). Host `free -h`: 121 GiB total, 117 GiB available |
+| Resident PIDs | none (`nvidia-smi --query-compute-apps` returned 0 rows on both readings) |
+| Verdict | **go** (clears resuming Option B Step B1 from video 308/687 → Step B2 `v5c_distill_all` → Step B3 `v5c_replay` → Step B4 C3) |

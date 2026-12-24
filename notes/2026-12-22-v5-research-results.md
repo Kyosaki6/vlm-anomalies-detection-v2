@@ -63,3 +63,32 @@ Across all four research pillars, **Pillar 1 (4-Expert MoE + SOP-Cue A-Branch)**
 - **Targeted `train_kb` videos:** `241` (`Arson: 35`, `Burglary: 74`, `RoadAccidents: 107`, `Shoplifting: 25`), strictly verified `0` overlap with `ucf_test.csv` and `xd_test.csv`.
 - **Scoring config:** Qwen3-VL-8B bf16, `--prompt-domain cctv_subtle_v2 --window-s 12.0 --stride-s 10.0 --n-frames 8 --max-side 512`, `3,242` sliding clips scored in `3528.1s` (`58.8 min`), `0` skipped, written atomically to `cache/pseudo_labels/<video_id>.npy` (float16, finite `[0, 1]`).
 - **Distillation training (`checkpoints/temporal_mil_v5b_distill_so400m.pt`):** 4-Expert MoE (`--moe-balance-weight 0.05`) + SOP-Cue A-Branch (`--text-align-weight 0.2`) + Confidence-Masked Pseudo-Label BCE (`--pseudo-weight 0.5 --pseudo-conf-margin 0.2`, supervising only confident VLM snippets `>= 0.7` or `<= 0.3`).
+
+---
+
+## 4. Option B Follow-Up (`2026-12-24`): Full-UCF Distillation (`v5c`, All 687 `train_kb` Videos) + Stage-2 UCF Replay + Tier-2 C3
+
+Executed on GB10 under clean same-day `go` gate (`notes/gb10-gate.md`, `2026-12-24 20:31 go (resume)`). Expanded `cache/pseudo_labels/` from `241` weak-class videos to **all `687 / 687` abnormal `ucf_train_kb.csv` videos (`9,392` clips, `0` skipped, `0` test overlap)**, then trained Stage-1 Joint `v5c_distill_all`, warm-started Stage-2 UCF-weighted replay `v5c_replay` (`ucf_crime=0.8, xd_violence=0.2`, 12 epochs, lr `3e-5`), and ran Tier-2 C3 (`cctv_subtle_v2`, `--adaptive-decay`, only `962` VLM clips vs `1,953` in `C3_v3b_ens_max`).
+
+### 4.1 UCF-Crime (`v5c` Option B Results)
+
+| Run | Result JSON | Tier / Clips | Micro AUC `[95% CI]` | Micro AP | MeanCls VidAUC | FA/hr | `Arson` (Vid / AP) | `Shoplifting` (Vid / AP) | `Burglary` (Vid / AP) | `RoadAccidents` (Vid / AP) |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `C1_v5c_distill_all` | `eval_C1_v5c_distill_all_ucf.json` | Tier-1 (0) | 88.67% `[84.06, 92.22]` | 37.58% | 75.85% | **2.00** | **70.41%** / 32.23% | 60.36% / 5.53% | **80.90%** / 51.63% | 72.38% / 15.49% |
+| `C1_v5c_replay` | `eval_C1_v5c_replay_ucf.json` | Tier-1 (0) | **88.90%** `[84.33, 92.41]` | **37.85%** | 76.26% | 2.50 | 64.74% / 30.27% | 57.93% / 6.52% | 79.67% / 50.31% | 74.07% / 19.58% |
+| `C3_v5c_replay_asym` | `eval_C3_v5c_replay_asym_ucf.json` | Tier-2 (962) | 88.98% `[84.34, 92.53]` | 38.09% | 76.75% | 2.50 | 64.43% / 30.18% | 59.56% / 6.51% | 78.80% / 50.49% | 75.27% / **20.16%** |
+| **`C3_v5c_replay_sym`** | `eval_C3_v5c_replay_sym_ucf.json` | **Tier-2 (962)** | **89.20%** `[84.59, 92.72]` | **41.49%** | **78.31%** | **2.33** | 61.61% / **37.62%** | 59.62% / 6.59% | **77.46%** / **52.53%** | **78.15%** / 18.80% |
+
+### 4.2 XD-Violence (`v5c` Option B Results — Tier-1 ONLY, 0 VLM Calls at Inference)
+
+| Run | Result JSON | Micro AUC `[95% CI]` | Micro AP | MeanCls VidAUC | FA/hr | Win Prec | Inc Rec | `RoadAccidents` VidAUC |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| **`C1_v5c_distill_all_xd`** | `eval_C1_v5c_distill_all_xd.json` | **94.89%** `[93.92, 95.71]` | **82.41%** | 81.66% | **2.49** | 74.53% | 92.97% | 71.83% |
+| `C1_v5c_replay_xd` | `eval_C1_v5c_replay_xd.json` | 94.15% `[93.11, 95.02]` | 77.62% | **83.81%** | 3.80 | **80.31%** | **99.11%** | **71.84%** |
+
+### 4.3 Key Option B Takeaways
+1. **New All-Time XD-Violence Record (`C1_v5c_distill_all_xd`, Tier-1 ONLY):** **94.89% Micro AUC** and **82.41% Micro AP** (`+1.27%` AUC and **`+6.73%` AP** over our previous best XD Tier-2 VLM `C3_v3b_asym`, at `2.49 FA/hr` and `0` VLM calls at inference).
+2. **New All-Time UCF Tier-1 Record (`C1_v5c_replay_ucf`):** **88.90% Micro AUC** (`>= 88.5%` target met), **37.85% Micro AP** (`+8.07%` AP over `C1_v4_joint`), **2.50 FA/hr** (`<= 4.5` target met).
+3. **New All-Time UCF Mean-Class VidAUC + 3.2× Lower FA/hr + 2× Faster VLM (`C3_v5c_replay_sym`):** **78.31% MeanCls VidAUC** (`89.20%` Micro AUC, `41.49%` AP, **`2.33 FA/hr`**, `962` clips vs `1,953`), smashing the **`Burglary` (`77.46%`, VLM gap `-2.21%` vs `-11.5%` baseline)** and **`RoadAccidents` (`78.15%` VidAUC / `20.16%` PoolAP in `asym`)** targets!
+4. **Honest trade-off:** Expanding pseudo-labels to all 13 classes slightly diluted the 4-class focus on `Shoplifting` (`68.20%` in 4-class `C1_v5b_distill` vs `60.36%` in 13-class `C1_v5c_distill_all`), while lifting global UCF Tier-1 AUC (`87.53% → 88.90%`), UCF Tier-1 AP (`34.56% → 37.85%`), XD AUC (`94.13% → 94.89%`), and XD AP (`77.54% → 82.41%`).
+
