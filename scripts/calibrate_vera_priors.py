@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import math
 import os
 import sys
 import time
@@ -79,7 +80,9 @@ def calibrate_vera_priors(
         e = min(dur, s + clip_s)
         ts = tuple(round(float(t), 3) for t in np.linspace(s, e, max(1, n_frames)))
         frames = loader(_resolve_video_path(row["path"], vid), ts)
-        if (low_light_clahe or motion_roi_zoom) and frames and hasattr(frames[0], "size"):
+        from PIL import Image
+
+        if (low_light_clahe or motion_roi_zoom) and frames and isinstance(frames[0], Image.Image):
             frames = preprocess_clip_frames(
                 frames,
                 low_light_clahe=low_light_clahe,
@@ -89,7 +92,10 @@ def calibrate_vera_priors(
         for key, q in VERA_BASE_QUESTIONS.items():
             user = f"No prior context.\n\nFocused Visual Check: {q}\nReply with a single word: Yes or No."
             ly, ln = runner(verifier.SYSTEM_SOFT_VERA, user, frames)
-            diffs_by_key[key].append(float(ly) - float(ln))
+            fy, fn = float(ly), float(ln)
+            if not (math.isfinite(fy) and math.isfinite(fn)):
+                raise ValueError(f"Non-finite VLM logits for {vid} ({key}): yes={ly}, no={ln}")
+            diffs_by_key[key].append(fy - fn)
         n_clips += 1
 
     priors = {k: round(float(np.median(vals)), 4) if vals else 0.0 for k, vals in diffs_by_key.items()}

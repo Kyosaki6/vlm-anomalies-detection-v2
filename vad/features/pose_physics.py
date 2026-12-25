@@ -55,10 +55,12 @@ def compute_pose_physics_from_tracks(
     centers: list[tuple[float, float]] = []
     head_ratios: list[float] = []
     multi_prox_flags: list[float] = []
+    frame_idxs: list[int] = []
 
-    for persons in per_frame_persons:
+    for t_idx, persons in enumerate(per_frame_persons):
         if not persons:
             continue
+        frame_idxs.append(t_idx)
         # Primary person = largest bbox area
         def _area(p: Mapping[str, Any]) -> float:
             b = p["bbox"]
@@ -103,12 +105,13 @@ def compute_pose_physics_from_tracks(
 
     max_tilt = float(max(torso_tilts))
     if len(hip_ys) >= 2:
-        # Downward velocity (positive when hip_y increases)
-        down_vels = [(hip_ys[i] - hip_ys[i - 1]) * float(fps) for i in range(1, len(hip_ys))]
+        # Downward velocity (positive when hip_y increases), using true elapsed frame gap dt_s
+        dts = [max(1, frame_idxs[i] - frame_idxs[i - 1]) / float(fps) for i in range(1, len(hip_ys))]
+        down_vels = [(hip_ys[i] - hip_ys[i - 1]) / dts[i - 1] for i in range(1, len(hip_ys))]
         max_down_vel = float(max(0.0, max(down_vels)))
         peak_drop_idx = int(np.argmax(down_vels)) + 1
         c_vels = [
-            math.hypot(centers[i][0] - centers[i - 1][0], centers[i][1] - centers[i - 1][1]) * float(fps)
+            math.hypot(centers[i][0] - centers[i - 1][0], centers[i][1] - centers[i - 1][1]) / dts[i - 1]
             for i in range(1, len(centers))
         ]
     else:
@@ -215,17 +218,37 @@ def extract_pose_physics_yolo(
         if res and res[0].boxes is not None and res[0].keypoints is not None:
             boxes = res[0].boxes.xyxy.cpu().numpy()
             kpts = res[0].keypoints.xy.cpu().numpy()  # (N, 17, 2) COCO
-            for b, kp in zip(boxes, kpts):
+            kconf = res[0].keypoints.conf.cpu().numpy() if getattr(res[0].keypoints, "conf", None) is not None else None
+            for p_i, (b, kp) in enumerate(zip(boxes, kpts)):
                 if kp.shape[0] < 13:
                     continue
-                head_pt = kp[0] / np.array([w, h])
-                sh_pt = 0.5 * (kp[5] + kp[6]) / np.array([w, h])
-                hip_pt = 0.5 * (kp[11] + kp[12]) / np.array([w, h])
+                bx0, by0, bx1, by1 = float(b[0] / w), float(b[1] / h), float(b[2] / w), float(b[3] / h)
+                bcx, bbh = 0.5 * (bx0 + bx1), max(1e-4, by1 - by0)
+
+                def _valid_pt(j: int) -> bool:
+                    if kconf is not None and float(kconf[p_i, j]) < 0.25:
+                        return False
+                    return float(kp[j, 0]) > 1.0 or float(kp[j, 1]) > 1.0
+
+                def _joint_pair(j1: int, j2: int, fallback_y_frac: float) -> list[float]:
+                    pts = [kp[j] / np.array([w, h]) for j in (j1, j2) if _valid_pt(j)]
+                    if pts:
+                        m = np.mean(pts, axis=0)
+                        return [float(m[0]), float(m[1])]
+                    return [bcx, by0 + fallback_y_frac * bbh]
+
+                head_pt = (
+                    [float(kp[0, 0] / w), float(kp[0, 1] / h)]
+                    if _valid_pt(0)
+                    else [bcx, by0 + 0.12 * bbh]
+                )
+                sh_pt = _joint_pair(5, 6, 0.25)
+                hip_pt = _joint_pair(11, 12, 0.55)
                 persons.append({
-                    "bbox": [float(b[0] / w), float(b[1] / h), float(b[2] / w), float(b[3] / h)],
-                    "head": [float(head_pt[0]), float(head_pt[1])],
-                    "shoulder": [float(sh_pt[0]), float(sh_pt[1])],
-                    "hip": [float(hip_pt[0]), float(hip_pt[1])],
+                    "bbox": [bx0, by0, bx1, by1],
+                    "head": head_pt,
+                    "shoulder": sh_pt,
+                    "hip": hip_pt,
                 })
         per_frame.append(persons)
     cap.release()
@@ -282,6 +305,7 @@ def compute_silhouette_physics_from_frames(
     horiz_ratios: list[float] = []
     aspects: list[float] = []
     cent_ys: list[float] = []
+    frame_idxs: list[int] = []
     for t in range(t_len):
         ys, xs = np.nonzero(fg[t])
         if xs.size < 10:
@@ -291,13 +315,15 @@ def compute_silhouette_physics_from_frames(
         horiz_ratios.append(min(5.0, bw / bh))
         aspects.append(bh / bw)
         cent_ys.append(float(ys.mean()) / float(h))
+        frame_idxs.append(t)
 
     if not cent_ys:
         return np.array([0.0, 0.0, 0.0, 0.0, full_clip_still, high_motion], dtype=np.float32)
 
     max_horiz = float(max(horiz_ratios))
     if len(cent_ys) >= 2:
-        down_vels = [(cent_ys[i] - cent_ys[i - 1]) * float(fps) for i in range(1, len(cent_ys))]
+        dts = [max(1, frame_idxs[i] - frame_idxs[i - 1]) / float(fps) for i in range(1, len(cent_ys))]
+        down_vels = [(cent_ys[i] - cent_ys[i - 1]) / dts[i - 1] for i in range(1, len(cent_ys))]
         max_down_vel = float(max(0.0, max(down_vels)))
         peak_drop_idx = int(np.argmax(down_vels)) + 1
     else:
@@ -308,7 +334,8 @@ def compute_silhouette_physics_from_frames(
     run_max = np.maximum.accumulate(asp_arr)
     aspect_drop = float(np.clip((run_max - asp_arr) / np.maximum(run_max, 1e-4), 0.0, 1.0).max())
 
-    post_start = min(len(step_energy) - 1, max(0, peak_drop_idx))
+    post_frame_idx = frame_idxs[peak_drop_idx] if frame_idxs else 0
+    post_start = min(len(step_energy) - 1, max(0, post_frame_idx))
     post_still = float(np.mean(step_energy[post_start:] < 0.012)) if max_down_vel > 0.05 else 0.0
 
     vec = np.array(
@@ -347,5 +374,9 @@ def extract_silhouette_physics_opencv(
             small = cv2.resize(bgr, (resize_w, resize_h), interpolation=cv2.INTER_AREA)
             frames.append(small)
     cap.release()
+    if len(frames) == 0:
+        raise RuntimeError(f"Decoded 0 frames from {video_path}")
+    if len(frames) < 2:
+        return np.zeros(POSE_PHYSICS_DIM, dtype=np.float32)
     eff_fps = len(frames) / max(0.5, dur)
     return compute_silhouette_physics_from_frames(frames, fps=eff_fps)

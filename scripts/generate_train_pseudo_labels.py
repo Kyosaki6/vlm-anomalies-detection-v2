@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import json
 import math
 import os
 import re
@@ -29,7 +30,6 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from scripts.eval_c3_soft_vlm import append_verdict_cache, load_verdict_cache  # noqa: E402
 from vad.datasets.xd_violence import is_xd_normal, parse_xd_filename_labels  # noqa: E402
 from vad.embed.cache import DEFAULT_CACHE_DIR, has_cached, load_embeddings  # noqa: E402
 from vad.verify.qwen3_soft import (  # noqa: E402
@@ -63,6 +63,8 @@ def assert_no_manifest_overlap(
     forbidden_manifests: Sequence[Path],
 ) -> None:
     """Hard zero-leakage gate: raise RuntimeError if any train video_id appears in any forbidden manifest."""
+    if not forbidden_manifests:
+        raise ValueError("forbidden_manifests must be non-empty for zero-leakage validation")
     train_ids = {r["video_id"].strip() for r in train_rows if r.get("video_id")}
     for fpath in forbidden_manifests:
         f_rows = _read_manifest_rows(Path(fpath))
@@ -73,6 +75,76 @@ def assert_no_manifest_overlap(
                 f"Test leakage detected! {len(overlap)} video_id(s) overlap forbidden manifest {fpath}: "
                 f"{overlap[:10]}"
             )
+
+
+def load_pseudo_verdict_cache(
+    path: Path,
+    expected_mode: str,
+    expected_prompt_domain: str,
+) -> dict[str, SoftClipVerdict]:
+    """Load resumable pseudo-label verdict log and guard against blind vs class_conditioned cache mixing."""
+    if not path.is_file():
+        return {}
+    out: dict[str, SoftClipVerdict] = {}
+    with open(path, encoding="utf-8-sig") as f:
+        for line_no, line in enumerate(f, start=1):
+            line = line.strip()
+            if not line:
+                continue
+            d = json.loads(line)
+            rec_mode = d.get("mode")
+            if expected_mode == "class_conditioned":
+                if rec_mode != "class_conditioned":
+                    raise RuntimeError(
+                        f"Verdict log mode mismatch at {path}:{line_no}: expected mode='class_conditioned', "
+                        f"found mode={rec_mode!r}. Use a separate --verdict-log (e.g. train_verdicts_cc.jsonl)."
+                    )
+            else:
+                if rec_mode is not None and rec_mode != "blind":
+                    raise RuntimeError(
+                        f"Verdict log mode mismatch at {path}:{line_no}: expected mode='blind', "
+                        f"found mode={rec_mode!r}."
+                    )
+                rec_dom = d.get("prompt_domain")
+                if rec_dom is not None and rec_dom != expected_prompt_domain:
+                    raise RuntimeError(
+                        f"Verdict log prompt_domain mismatch at {path}:{line_no}: expected {expected_prompt_domain!r}, "
+                        f"found {rec_dom!r}."
+                    )
+            key = f"{d['video_id']}:{float(d['start_s']):.3f}:{float(d['end_s']):.3f}"
+            out[key] = SoftClipVerdict(
+                video_id=d["video_id"],
+                start_s=float(d["start_s"]),
+                end_s=float(d["end_s"]),
+                p_vlm=float(d["p_vlm"]),
+            )
+    return out
+
+
+def append_pseudo_verdict_cache(
+    path: Path,
+    verdict: SoftClipVerdict,
+    *,
+    mode: str,
+    prompt_domain: str,
+) -> None:
+    """Append one pseudo-label clip verdict tagged with mode and prompt_domain."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(
+            json.dumps(
+                {
+                    "video_id": verdict.video_id,
+                    "start_s": verdict.start_s,
+                    "end_s": verdict.end_s,
+                    "p_vlm": verdict.p_vlm,
+                    "mode": mode,
+                    "prompt_domain": prompt_domain,
+                },
+                ensure_ascii=False,
+            )
+            + "\n"
+        )
 
 
 def _is_normal_row(row: dict[str, str]) -> bool:
@@ -325,7 +397,12 @@ def generate_pseudo_labels(
         target_rows = target_rows[:max_videos]
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    cached = load_verdict_cache(verdict_log)
+    cache_mode = "class_conditioned" if class_conditioned else "blind"
+    cached = load_pseudo_verdict_cache(
+        verdict_log,
+        expected_mode=cache_mode,
+        expected_prompt_domain=verifier.prompt_domain,
+    )
     loader = clip_loader or _make_opencv_loader(max_side=max_side)
 
     videos_processed = 0
@@ -369,7 +446,9 @@ def generate_pseudo_labels(
                 p_vlm = verifier.score_clip(frames, context_packet=None)
             v = SoftClipVerdict(video_id=vid, start_s=start_s, end_s=end_s, p_vlm=float(p_vlm))
             cached[key] = v
-            append_verdict_cache(verdict_log, v)
+            append_pseudo_verdict_cache(
+                verdict_log, v, mode=cache_mode, prompt_domain=verifier.prompt_domain
+            )
             video_verdicts.append(v)
             clips_newly_scored += 1
 
@@ -439,7 +518,8 @@ def main(argv: list[str] | None = None) -> int:
     args = p.parse_args(argv)
 
     out_dir = Path(args.out_dir)
-    verdict_log = Path(args.verdict_log) if args.verdict_log else (out_dir / "train_verdicts.jsonl")
+    default_log = "train_verdicts_cc.jsonl" if args.class_conditioned else "train_verdicts.jsonl"
+    verdict_log = Path(args.verdict_log) if args.verdict_log else (out_dir / default_log)
     forbidden = [Path(s.strip()) for s in args.forbidden_manifests.split(",") if s.strip()]
     verifier = Qwen3SoftVerifier(
         model_id=args.vlm_model,

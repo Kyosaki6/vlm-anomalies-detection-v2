@@ -162,3 +162,47 @@ def test_find_mil_peak_window_and_pairwise_disambiguate():
     v_no = Qwen3SoftVerifier(logit_runner=lambda sys_p, usr_p, f: (-3.0, 1.0))
     chosen_b, p_b = disambiguate_pair_vlm(v_no, ["f1", "f2"], "Stealing", "Unauthorized_Access")
     assert chosen_b == "Unauthorized_Access" and p_b < 0.10
+
+
+def test_classify_datastec_pairwise_mode_resumable_and_nonnegative_cached_count(tmp_path: Path):
+    from scripts.classify_datastec_vlm import classify_datastec_videos
+
+    manifest = tmp_path / "stec_pair.csv"
+    with open(manifest, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=["video_id", "path", "split", "dataset"])
+        w.writeheader()
+        w.writerow({"video_id": "v1", "path": str(tmp_path / "v1.mp4"), "split": "NHẢY", "dataset": "data_stec"})
+        w.writerow({"video_id": "v2", "path": str(tmp_path / "v2.mp4"), "split": "NGÃ", "dataset": "data_stec"})
+
+    out_jsonl = tmp_path / "pairwise.jsonl"
+    calls = {"n": 0}
+
+    def fake_logits(sys_p: str, usr_p: str, frames):
+        calls["n"] += 1
+        return (2.0, -1.0)
+
+    s1 = classify_datastec_videos(
+        manifest_path=manifest,
+        out_jsonl=out_jsonl,
+        only_labelled=True,
+        mode="pairwise",
+        logit_runner=fake_logits,
+        frame_loader=lambda vp, n: ["f"] * n,
+    )
+    assert s1["total_videos"] == 2
+    assert s1["newly_classified"] == 4  # 2 videos x 2 pairs
+    assert s1["cached_reused"] == 0
+    assert calls["n"] == 4
+
+    # Re-run reuses all 4 cached pair verdicts -> 0 new calls, cached_reused == 4!
+    s2 = classify_datastec_videos(
+        manifest_path=manifest,
+        out_jsonl=out_jsonl,
+        only_labelled=True,
+        mode="pairwise",
+        logit_runner=fake_logits,
+        frame_loader=lambda vp, n: ["f"] * n,
+    )
+    assert s2["newly_classified"] == 0
+    assert s2["cached_reused"] == 4
+    assert calls["n"] == 4

@@ -240,10 +240,14 @@ class TemporalMILModel(nn.Module):
         if self.use_accel_delta and self.accel_proj is not None and self.accel_gate is not None:
             accel = torch.zeros_like(x)
             if x.shape[1] > 2:
-                accel[:, 1:-1] = x[:, 2:] - 2.0 * x[:, 1:-1] + x[:, :-2]
+                raw_accel = x[:, 2:] - 2.0 * x[:, 1:-1] + x[:, :-2]
+                if mask is not None:
+                    valid_tri = (mask[:, 2:] & mask[:, 1:-1] & mask[:, :-2]).unsqueeze(-1).to(dtype=x.dtype)
+                    accel[:, 1:-1] = raw_accel * valid_tri
+                else:
+                    accel[:, 1:-1] = raw_accel
             if mask is not None:
                 w = mask.unsqueeze(-1).to(dtype=x.dtype)
-                accel = accel * w
                 h = (h + self.accel_gate * self.accel_proj(accel)) * w
             else:
                 h = h + self.accel_gate * self.accel_proj(accel)

@@ -279,3 +279,123 @@ def test_mine_rag_kb_uses_vlm_pseudo_labels_to_localize_clean_anomaly_peaks(tmp_
     assert rec.class_label == "Shoplifting"
     # Peak window must land around 14s..18s where VLM pseudo-label is 0.96
     assert 12.0 <= rec.t_start <= 16.5 and rec.t_end >= 16.0
+
+
+def test_mine_rag_kb_min_pseudo_score_filters_low_confidence_secondary_peaks(tmp_path: Path):
+    from scripts.mine_rag_kb import mine_rag_knowledge_base
+
+    _, ckpt, _, _, _, _, _, _ = _setup_mini_pipeline(tmp_path, dim=16)
+    cache_dir = tmp_path / "mine_cache2"
+    pseudo_dir = tmp_path / "mine_pseudo2"
+    pseudo_dir.mkdir()
+
+    # 80 snippets @ 2fps = 40s video: one strong peak (0.95) at 4..8s, one weak bump (0.40) at 30..34s
+    e_abn = np.zeros((80, 16), dtype=np.float32)
+    e_abn[:, 1] = 1.0
+    e_abn[8:16, 0] = 1.0
+    save_embeddings(e_abn, "fake/siglip2", "Shoplifting002_x264", 2.0, cache_dir)
+    pseudo = np.full(80, 0.05, dtype=np.float16)
+    pseudo[8:16] = 0.95
+    pseudo[60:68] = 0.40
+    np.save(pseudo_dir / "Shoplifting002_x264.npy", pseudo)
+
+    e_norm = np.zeros((40, 16), dtype=np.float32)
+    e_norm[:, 1] = 1.0
+    save_embeddings(e_norm, "fake/siglip2", "Normal_Videos002_x264", 2.0, cache_dir)
+
+    kb_csv = tmp_path / "train_kb2.csv"
+    with open(kb_csv, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=["video_id", "path", "dataset"])
+        w.writeheader()
+        w.writerow({"video_id": "Shoplifting002_x264", "path": "Shoplifting/a2.mp4", "dataset": "ucf_crime"})
+        w.writerow({"video_id": "Normal_Videos002_x264", "path": "Normal/n2.mp4", "dataset": "ucf_crime"})
+
+    store = mine_rag_knowledge_base(
+        checkpoint_path=ckpt,
+        train_kb_manifest=kb_csv,
+        out_dir=tmp_path / "rag_filtered",
+        cache_dir=cache_dir,
+        max_peaks_per_video=3,
+        window_s=4.0,
+        min_peak_score=0.25,
+        min_pseudo_score=0.80,
+        pseudo_blend=0.85,
+        n_normal_clusters=4,
+        n_hard_normals=2,
+        pseudo_label_dir=pseudo_dir,
+        device="cpu",
+    )
+    # Weak secondary peak (blended ~0.40) must be rejected when min_pseudo_score*pseudo_blend = 0.68!
+    assert len(store.records) == 1
+
+
+def test_eval_c3_baseline_decode_failure_degrades_gracefully_and_sidecar_detects_mismatch(tmp_path: Path):
+    import pytest
+    from PIL import Image
+
+    model, _, rag_dir, cache_dir, _, _, _, _ = _setup_mini_pipeline(tmp_path)
+    rag = MultimodalRAGStore.load(rag_dir)
+    grag = SurveillanceGraphRAG()
+    grag.add_past_events(rag.records)
+
+    test_rows = [
+        {"video_id": "TestAbn1", "n_frames": 150, "fps": 30.0},
+        {"video_id": "TestNorm1", "n_frames": 150, "fps": 30.0},
+    ]
+    annotations = {
+        "TestAbn1": Annotation("TestAbn1", "Robbery", ((30, 89),)),
+        "TestNorm1": Annotation("TestNorm1", "Normal", ()),
+    }
+
+    def flaky_baseline_loader(vpath: str, ts_tuple: tuple[float, ...]):
+        # Single-frame baseline request fails decode -> must degrade to has_baseline_frame=False without aborting
+        if len(ts_tuple) == 1:
+            raise RuntimeError("Decoded 0 frames near end of video")
+        return [Image.fromarray(np.full((32, 32, 3), 80, dtype=np.uint8)) for _ in ts_tuple]
+
+    seen_prompts: list[str] = []
+    verifier = Qwen3SoftVerifier(
+        logit_runner=lambda s, u, f: (seen_prompts.append(u) or (2.0, -1.0)),
+        prompt_domain="cctv_subtle_v2",
+    )
+    vcache = tmp_path / "verdicts_vp.jsonl"
+    res = evaluate_c3_soft_vlm(
+        model=model,
+        rag_store=rag,
+        graphrag=grag,
+        verifier=verifier,
+        test_rows=test_rows,
+        video_paths={"TestAbn1": "a.mp4", "TestNorm1": "n.mp4"},
+        annotations=annotations,
+        model_id="fake/siglip2",
+        sample_fps=2.0,
+        cache_dir=cache_dir,
+        verdict_cache_path=vcache,
+        trigger_threshold=0.0,
+        n_bootstraps=10,
+        clip_loader=flaky_baseline_loader,
+        baseline_normal_frame=True,
+    )
+    assert res["clips_evaluated"] >= 2
+    assert seen_prompts and all("Image 1 is the normal baseline" not in u for u in seen_prompts)
+
+    # Re-running against the same verdict cache with mismatched visual-prompting config must raise RuntimeError!
+    with pytest.raises(RuntimeError, match="mismatch|config|sidecar"):
+        evaluate_c3_soft_vlm(
+            model=model,
+            rag_store=rag,
+            graphrag=grag,
+            verifier=verifier,
+            test_rows=test_rows,
+            video_paths={"TestAbn1": "a.mp4", "TestNorm1": "n.mp4"},
+            annotations=annotations,
+            model_id="fake/siglip2",
+            sample_fps=2.0,
+            cache_dir=cache_dir,
+            verdict_cache_path=vcache,
+            trigger_threshold=0.0,
+            n_bootstraps=10,
+            clip_loader=flaky_baseline_loader,
+            baseline_normal_frame=True,
+            motion_roi_zoom=True,
+        )

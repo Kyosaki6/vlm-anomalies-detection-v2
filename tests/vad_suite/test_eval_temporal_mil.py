@@ -159,3 +159,24 @@ def test_normal_anchored_debias_prevents_majority_anomaly_inversion():
     all_abn = np.tile([0.0, 1.0, 0.0, 0.0], (20, 1)).astype(np.float32)
     out_all = normal_anchored_debias(all_abn, normal_anchor=normal_proto, beta=0.5)
     assert np.isfinite(out_all).all() and float(out_all[:, 1].mean()) > 0.8
+
+    # 90%-anomalous video (only 10% normal < video_normal_frac=0.3): must NOT let anomalous frames into bg!
+    abn_v = np.array([0.2, 0.98, 0.0, 0.0], dtype=np.float32)
+    abn_v = abn_v / np.linalg.norm(abn_v)
+    norm_v = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    embs_90 = np.vstack([np.tile(abn_v, (90, 1)), np.tile(norm_v, (10, 1))]).astype(np.float32)
+    out_90 = normal_anchored_debias(embs_90, normal_anchor=normal_proto, beta=0.8, video_normal_frac=0.3, min_normal_sim=0.5)
+    # Pure normal bg = [1,0,0,0] -> abn - 0.8*norm has negative dim-0 (-0.6) and huge dim-1 (+0.98);
+    # if anomalous frames leaked into bg, dim-0 would stay positive (~+0.2)!
+    assert float(out_90[:90, 0].mean()) < -0.3 and float(out_90[:90, 1].mean()) > 0.8
+
+
+def test_score_embeddings_mil_accepts_normal_anchor():
+    torch.manual_seed(0)
+    model = TemporalMILModel(in_dim=8, hidden_dim=8, num_layers=1, num_heads=2, dropout=0.0).eval()
+    normal_proto = np.array([[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]], dtype=np.float32)
+    all_abn = np.tile([0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], (16, 1)).astype(np.float32)
+    p_plain = score_embeddings_mil(model, all_abn, debias_beta=0.5)
+    p_anchored = score_embeddings_mil(model, all_abn, debias_beta=0.5, normal_anchor=normal_proto)
+    assert p_anchored.shape == (16,) and np.isfinite(p_anchored).all()
+    assert not np.allclose(p_plain, p_anchored)

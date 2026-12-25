@@ -625,7 +625,12 @@ class Qwen3SoftVerifier:
         self.prompt_domain = prompt_domain
         self.vera_top_k_questions = int(vera_top_k_questions)
         self.vera_agg = vera_agg
-        self.vera_priors: dict[str, float] = {str(k): float(v) for k, v in (vera_priors or {}).items()}
+        self.vera_priors: dict[str, float] = {}
+        for k, v in (vera_priors or {}).items():
+            fv = float(v)
+            if not math.isfinite(fv):
+                raise ValueError(f"Non-finite VERA prior for {k!r}: {v}")
+            self.vera_priors[str(k)] = fv
         self._model = None
         self._processor = None
 

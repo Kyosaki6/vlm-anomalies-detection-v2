@@ -159,7 +159,7 @@ def mine_rag_knowledge_base(
                     if p_arr.ndim == 1 and len(p_arr) == len(probs) and np.isfinite(p_arr).all():
                         p_arr = np.clip(p_arr, 0.0, 1.0)
                         mine_scores = (1.0 - float(pseudo_blend)) * probs + float(pseudo_blend) * p_arr
-                        eff_min_peak = min(min_peak_score, float(min_pseudo_score) * float(pseudo_blend))
+                        eff_min_peak = max(min_peak_score, float(min_pseudo_score) * float(pseudo_blend))
             peaks = mine_peak_windows(
                 mine_scores, sample_fps=fps, max_peaks=max_peaks_per_video,
                 window_s=window_s, min_score=eff_min_peak,

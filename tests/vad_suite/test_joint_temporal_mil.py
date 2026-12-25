@@ -297,3 +297,41 @@ def test_v6_train_cli_end_to_end_with_normal_memory_accel_semantic_moe(tmp_path)
     model, cfg = load_mil_checkpoint(out_pt, device="cpu")
     assert cfg["use_accel_delta"] is True and cfg["num_normal_memory"] == 8
     assert model.use_accel_delta is True and model.num_normal_memory == 8
+
+
+def test_pseudo_peak_crop_relabels_normal_only_contiguous_slice_as_negative_bag(tmp_path):
+    from scripts.train_temporal_mil import CachedVideoDataset
+
+    cache_dir = tmp_path / "cache_hn"
+    pseudo_dir = tmp_path / "pseudo_hn"
+    pseudo_dir.mkdir()
+    # 600-token abnormal video where pseudo-label peak is ONLY at indices 580..590; indices 0..579 are 0.05 (normal)
+    save_embeddings(np.ones((600, 16), dtype=np.float16), "fake/model", "Burglary001_x264", 2.0, cache_dir)
+    pseudo = np.full(600, 0.05, dtype=np.float16)
+    pseudo[580:590] = 0.95
+    np.save(pseudo_dir / "Burglary001_x264.npy", pseudo)
+
+    mpath = tmp_path / "train_hn.csv"
+    with open(mpath, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=["video_id", "path", "dataset"])
+        w.writeheader()
+        w.writerow({"video_id": "Burglary001_x264", "path": "a.mp4", "dataset": "ucf_crime"})
+
+    np.random.seed(0)
+    ds = CachedVideoDataset(
+        mpath, "fake/model", 2.0, cache_dir, max_len=128, training=True,
+        pseudo_label_dir=pseudo_dir, crop_mode="pseudo_peak",
+    )
+    saw_clean_neg_crop = False
+    saw_pos_crop = False
+    for _ in range(40):
+        _, lbl, _, _, _, py, has_p = ds[0]
+        assert has_p is True
+        if bool((py >= 0.5).any().item()):
+            assert lbl == 1.0
+            saw_pos_crop = True
+        else:
+            # A contiguous crop with zero snippets >= 0.5 must be labeled 0.0 (hard-negative bag)!
+            assert lbl == 0.0
+            saw_clean_neg_crop = True
+    assert saw_pos_crop and saw_clean_neg_crop

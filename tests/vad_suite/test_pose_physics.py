@@ -91,3 +91,30 @@ def test_silhouette_physics_opencv_separates_fall_from_static_sleeping():
     assert float(pf[1]) > float(ps[1]) + 0.1
     assert float(pf[2]) > float(ps[2]) + 0.2
     assert float(ps[4]) > float(pf[4])
+
+
+def test_pose_and_silhouette_physics_use_true_frame_gap_dt():
+    from vad.features.pose_physics import compute_silhouette_physics_from_frames
+
+    # Person moves down by dy=0.40 over a 4-frame gap (2.0s at 2fps) -> true velocity is 0.20/s, NOT 0.80/s!
+    sparse_tracks = [
+        [_make_person_frame(0.5, 0.30, 0.14, 0.30)],
+        [],
+        [],
+        [],
+        [_make_person_frame(0.5, 0.70, 0.14, 0.30)],
+    ]
+    p_tracks = compute_pose_physics_from_tracks(sparse_tracks, fps=2.0)
+    assert float(p_tracks[1]) == pytest.approx(0.20, abs=1e-3)
+
+    # Silhouette with empty foreground frames in between: drop of 0.30 across 3 frames (1.5s at 2fps) -> vel ~0.20/s
+    frames = []
+    for t in range(10):
+        img = np.full((100, 100, 3), 40, dtype=np.uint8)
+        if t == 1:
+            img[10:30, 45:55] = 230  # center y = 19.5 -> 0.195
+        elif t == 4:
+            img[40:60, 45:55] = 230  # center y = 49.5 -> 0.495 (dy = 0.30 over dt = 3/2 = 1.5s -> 0.20/s)
+        frames.append(img)
+    p_sil = compute_silhouette_physics_from_frames(frames, fps=2.0)
+    assert float(p_sil[1]) == pytest.approx(0.20, abs=0.02)

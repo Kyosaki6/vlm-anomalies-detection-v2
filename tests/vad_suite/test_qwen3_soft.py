@@ -405,3 +405,15 @@ def test_vera_prior_subtraction_and_baseline_frame_notice(tmp_path):
     loaded = load_vera_priors(out_priors)
     assert loaded["property_stealth"] == pytest.approx(1.0, abs=1e-4)
     assert res["n_clips"] == 1
+
+    # Non-finite VERA priors in constructor or calibration must raise ValueError
+    with pytest.raises(ValueError, match="finite|NaN|prior"):
+        Qwen3SoftVerifier(logit_runner=lambda s, u, f: (0.0, 0.0), vera_priors={"property_stealth": float("nan")})
+    with pytest.raises(ValueError, match="finite|NaN|logit"):
+        calibrate_vera_priors(
+            val_manifest=val_csv,
+            forbidden_manifests=[clean_test],
+            out_path=tmp_path / "bad_priors.json",
+            verifier=Qwen3SoftVerifier(logit_runner=lambda s, u, f: (float("nan"), 0.0)),
+            clip_loader=lambda p, ts: ["f"] * len(ts),
+        )

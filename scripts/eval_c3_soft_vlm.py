@@ -225,11 +225,33 @@ def evaluate_c3_soft_vlm(
         )
 
     all_cache_paths = [verdict_cache_path, *extra_verdict_caches]
+    cache_meta_path = verdict_cache_path.with_name(verdict_cache_path.name + ".meta.json")
+    cache_config_fp = {
+        "prompt_domain": str(getattr(verifier, "prompt_domain", "unknown")),
+        "vera_top_k_questions": int(getattr(verifier, "vera_top_k_questions", 3)),
+        "vera_agg": str(getattr(verifier, "vera_agg", "max")),
+        "vera_priors": dict(sorted((getattr(verifier, "vera_priors", None) or {}).items())),
+        "motion_roi_zoom": bool(motion_roi_zoom),
+        "low_light_clahe": bool(low_light_clahe),
+        "baseline_normal_frame": bool(baseline_normal_frame),
+        "adaptive_clip_zoom": bool(adaptive_clip_zoom),
+        "max_peaks": int(max_peaks),
+    }
+    if not extra_verdict_caches and cache_meta_path.is_file():
+        saved_fp = json.loads(cache_meta_path.read_text(encoding="utf-8-sig"))
+        diffs = [k for k, v in cache_config_fp.items() if saved_fp.get(k) != v]
+        if diffs:
+            raise RuntimeError(
+                f"Verdict cache config mismatch for {verdict_cache_path} (sidecar {cache_meta_path.name}): "
+                f"differing keys={diffs}. Use a fresh --verdict-cache path for new VLM/visual-prompting configs."
+            )
     cached = (
         merge_verdict_caches(all_cache_paths, mode=verdict_merge)
         if extra_verdict_caches
         else load_verdict_cache(verdict_cache_path)
     )
+    if not extra_verdict_caches and not cache_meta_path.is_file() and not cached:
+        write_json_atomic(cache_meta_path, cache_config_fp)
     loader = clip_loader or _default_clip_loader
 
     w1, w2, w3 = weights
@@ -273,13 +295,20 @@ def evaluate_c3_soft_vlm(
                         raise EvalInputError(f"Missing video path for {vid} needed to decode VLM frames")
                     frames = loader(vpath, plan.timestamps_s)
                     has_base = False
-                    if (motion_roi_zoom or low_light_clahe or baseline_normal_frame) and frames and hasattr(frames[0], "size"):
+                    from PIL import Image
+
+                    if (motion_roi_zoom or low_light_clahe or baseline_normal_frame) and frames and isinstance(frames[0], Image.Image):
                         base_img = None
                         if baseline_normal_frame:
-                            base_ts = pick_baseline_normal_timestamp(s_c2, sample_fps, plan.start_s, plan.end_s)
+                            base_ts = pick_baseline_normal_timestamp(
+                                s_c2, sample_fps, plan.start_s, plan.end_s, video_duration_s=dur_s
+                            )
                             if base_ts is not None:
-                                base_loaded = loader(vpath, (base_ts,))
-                                if base_loaded:
+                                try:
+                                    base_loaded = loader(vpath, (base_ts,))
+                                except (RuntimeError, FileNotFoundError):
+                                    base_loaded = []
+                                if base_loaded and isinstance(base_loaded[0], Image.Image):
                                     base_img = base_loaded[0]
                                     has_base = True
                         frames = preprocess_clip_frames(

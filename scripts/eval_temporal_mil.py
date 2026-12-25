@@ -100,12 +100,13 @@ def normal_anchored_debias(
 
     k = max(1, int(round(u.shape[0] * float(video_normal_frac))))
     top_idx = np.argsort(-best_sim)[:k]
-    if float(best_sim[top_idx[0]]) < float(min_normal_sim):
+    norm_idx = top_idx[best_sim[top_idx] >= float(min_normal_sim)]
+    if norm_idx.size == 0:
         # Majority/100%-anomalous video: subtract nearest normal prototype instead of video content
         best_proto_idx = int(np.argmax(sim_mat.mean(axis=0)))
         bg = anc_u[best_proto_idx : best_proto_idx + 1]
     else:
-        bg = np.median(u[top_idx], axis=0, keepdims=True)
+        bg = np.median(u[norm_idx], axis=0, keepdims=True)
 
     out = u - float(beta) * bg
     norms = np.linalg.norm(out, axis=-1, keepdims=True)
@@ -147,6 +148,7 @@ def score_embeddings_mil(
     stride: int = 128,
     return_aligned: bool = False,
     domain_id: int | None = None,
+    normal_anchor: np.ndarray | None = None,
 ) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
     """Run TemporalMILModel over a (T, D) embedding array -> (T,) probabilities in [0, 1].
 
@@ -160,7 +162,10 @@ def score_embeddings_mil(
         raise EvalInputError("Embeddings contain NaN or Inf")
 
     if debias_beta > 0.0:
-        arr = scene_debias(arr, debias_beta)
+        if normal_anchor is not None:
+            arr = normal_anchored_debias(arr, normal_anchor=normal_anchor, beta=debias_beta)
+        else:
+            arr = scene_debias(arr, debias_beta)
 
     t_len, dim = arr.shape
     dev = torch.device(device)
@@ -337,6 +342,7 @@ def evaluate_temporal_mil(
     seed: int = 42,
     dataset: str = "ucf_crime",
     domain_id: int | None = None,
+    normal_anchor: np.ndarray | None = None,
 ) -> dict[str, Any]:
     """Run full frame-level micro-AUC + micro-AP + bootstrap CI + operating-point evaluation."""
     t0 = time.time()
@@ -372,7 +378,7 @@ def evaluate_temporal_mil(
         raw_probs = score_embeddings_mil(
             model, embs, device=device, debias_beta=debias_beta,
             window_len=window_len, stride=stride, return_aligned=False,
-            domain_id=domain_id,
+            domain_id=domain_id, normal_anchor=normal_anchor,
         )
         assert isinstance(raw_probs, np.ndarray)
         sm = smooth_scores(
@@ -485,6 +491,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--model", default=None, help="Override model_id from checkpoint config")
     p.add_argument("--fps", type=float, default=None, help="Override sample_fps from checkpoint config")
     p.add_argument("--debias-beta", type=float, default=None, help="Override debias_beta from checkpoint config")
+    p.add_argument(
+        "--normal-anchor-rag-dir",
+        default=None,
+        help="Optional train_kb RAG dir whose normal prototypes anchor non-inverting scene debiasing",
+    )
     p.add_argument("--window-len", type=int, default=256, help="Sliding window length (0 = full sequence)")
     p.add_argument("--stride", type=int, default=128)
     p.add_argument("--ema-alpha", type=float, default=1.0)
@@ -511,6 +522,13 @@ def main(argv: list[str] | None = None) -> int:
 
     rows = read_eval_manifest(args.manifest)
     annotations = load_xd_annotations(args.annotations) if args.dataset == "xd_violence" else load_annotations(args.annotations)
+    normal_anchor = None
+    if args.normal_anchor_rag_dir:
+        from vad.rag.store import MultimodalRAGStore  # noqa: E402
+
+        rag_store = MultimodalRAGStore.load(args.normal_anchor_rag_dir)
+        rag_store.assert_no_leakage({r["video_id"] for r in rows})
+        normal_anchor = rag_store.normal_vis.reconstruct_n(0, rag_store.normal_vis.ntotal)
 
     res = evaluate_temporal_mil(
         model=model,
@@ -534,6 +552,7 @@ def main(argv: list[str] | None = None) -> int:
         seed=args.seed,
         dataset=args.dataset,
         domain_id=domain_id,
+        normal_anchor=normal_anchor,
     )
     res["checkpoint"] = str(args.checkpoint)
     res["checkpoint_config"] = ckpt_cfg

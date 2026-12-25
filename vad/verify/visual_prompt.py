@@ -154,6 +154,7 @@ def pick_baseline_normal_timestamp(
     clip_start_s: float,
     clip_end_s: float,
     margin_s: float = 2.0,
+    video_duration_s: float | None = None,
 ) -> float | None:
     """Pick timestamp of lowest-scoring snippet outside [clip_start_s - margin, clip_end_s + margin]."""
     scores = np.asarray(snippet_scores, dtype=np.float64).reshape(-1)
@@ -167,7 +168,10 @@ def pick_baseline_normal_timestamp(
         return None
     cand_idxs = np.flatnonzero(outside)
     best_idx = int(cand_idxs[int(np.argmin(scores[cand_idxs]))])
-    return round(float(times[best_idx]), 3)
+    ts = float(times[best_idx])
+    if video_duration_s is not None and math.isfinite(video_duration_s) and video_duration_s > 0.0:
+        ts = min(ts, max(0.0, float(video_duration_s) - 0.5 / float(sample_fps)))
+    return round(ts, 3)
 
 
 def preprocess_clip_frames(

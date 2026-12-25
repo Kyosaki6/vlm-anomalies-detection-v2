@@ -431,3 +431,35 @@ def test_semantic_moe_routing_loss_and_class_balanced_pseudo_loss():
     assert torch.isfinite(l_bal) and float(l_bal.item()) > float(l_unif.item())
     l_bal.backward()
     assert logits.grad is not None and torch.isfinite(logits.grad).all()
+
+
+def test_accel_delta_masks_padding_at_boundary_and_short_valid_seq():
+    torch.manual_seed(0)
+    model = TemporalMILModel(
+        in_dim=16, hidden_dim=8, num_layers=1, num_heads=2, dropout=0.0, use_accel_delta=True
+    ).eval()
+    # Zero out conv weights so boundary token t=L-1 depends strictly on its own pre-block features + attention
+    with torch.no_grad():
+        for blk in model.blocks:
+            blk.conv1.weight.zero_()
+            blk.conv1.bias.zero_()
+            blk.conv2.weight.zero_()
+            blk.conv2.bias.zero_()
+        model.accel_gate.fill_(5.0)
+
+    x_short = torch.randn(1, 5, 16)
+    x_padded = torch.cat([x_short, torch.full((1, 4, 16), 50.0)], dim=1)
+    m_short = torch.ones(1, 5, dtype=torch.bool)
+    m_padded = torch.tensor([[True] * 5 + [False] * 4])
+
+    l_short, _ = model(x_short, mask=m_short)
+    l_padded, _ = model(x_padded, mask=m_padded)
+    # All 5 valid tokens including boundary t=4 must match identically without padding leakage!
+    assert torch.allclose(l_short, l_padded[:, :5], atol=1e-5)
+
+    # T_valid=2 inside a T=6 padded batch must also match unpadded T=2 identically
+    x2 = torch.randn(1, 2, 16)
+    x2_pad = torch.cat([x2, torch.full((1, 4, 16), 50.0)], dim=1)
+    l2_short, _ = model(x2, mask=torch.ones(1, 2, dtype=torch.bool))
+    l2_pad, _ = model(x2_pad, mask=torch.tensor([[True, True, False, False, False, False]]))
+    assert torch.allclose(l2_short, l2_pad[:, :2], atol=1e-5)

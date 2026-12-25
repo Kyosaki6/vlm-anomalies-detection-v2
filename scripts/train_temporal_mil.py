@@ -347,20 +347,25 @@ class CachedVideoDataset(Dataset):
             if self.training:
                 if self.crop_mode == "pseudo_peak":
                     peak_idxs = np.flatnonzero(pseudo_arr >= 0.7) if has_pseudo else np.empty(0, dtype=int)
+                    contiguous_crop = False
                     if peak_idxs.size > 0 and np.random.random() < 0.75:
                         anchor = int(np.random.choice(peak_idxs))
                         jitter = int(np.random.randint(-self.max_len // 4, self.max_len // 4 + 1))
                         start = max(0, min(n - self.max_len, anchor - self.max_len // 2 + jitter))
                         sel = np.arange(start, start + self.max_len, dtype=int)
+                        contiguous_crop = True
                     elif np.random.random() < 0.5 or peak_idxs.size > 0:
                         start = int(np.random.randint(0, n - self.max_len + 1))
                         sel = np.arange(start, start + self.max_len, dtype=int)
+                        contiguous_crop = True
                     else:
                         bins = np.linspace(0, n, self.max_len + 1, dtype=int)
                         sel = [
                             np.random.randint(bins[i], max(bins[i] + 1, bins[i + 1]))
                             for i in range(self.max_len)
                         ]
+                    if contiguous_crop and has_pseudo and label > 0.5 and not bool((pseudo_arr[sel] >= 0.5).any()):
+                        label = 0.0
                 else:
                     bins = np.linspace(0, n, self.max_len + 1, dtype=int)
                     sel = [

@@ -234,3 +234,62 @@ def test_class_conditioned_generate_pseudo_labels_passes_class_prompt_and_keeps_
     assert seen_prompts and all("Shoplifting" in p for p in seen_prompts)
     arr = np.load(out_dir / f"{vid}.npy")
     assert arr.shape == (40,) and np.isfinite(arr).all() and float(arr.max()) > 0.70
+
+
+def test_leakage_guard_rejects_empty_forbidden_manifests():
+    from scripts.generate_train_pseudo_labels import assert_no_manifest_overlap
+
+    train_rows = [{"video_id": "Shoplifting001_x264", "path": "/tmp/a.mp4", "dataset": "ucf_crime"}]
+    with pytest.raises(ValueError, match="forbidden_manifests"):
+        assert_no_manifest_overlap(train_rows, [])
+
+
+def test_class_conditioned_verdict_cache_rejects_stale_blind_log(tmp_path):
+    from scripts.generate_train_pseudo_labels import generate_pseudo_labels
+
+    model_id = "fake/siglip2"
+    fps = 2.0
+    cache_dir = tmp_path / "emb_cache"
+    out_dir = tmp_path / "pseudo_mix"
+    verdict_log = out_dir / "train_verdicts.jsonl"
+    vid = "Shoplifting011_x264"
+    save_embeddings(np.ones((40, 16), dtype=np.float16), model_id, vid, fps, cache_dir)
+
+    train_manifest = _write_manifest(
+        tmp_path / "ucf_train_kb.csv",
+        [{"video_id": vid, "path": "/tmp/s11.mp4", "n_frames": "600", "fps": "30", "dataset": "ucf_crime"}],
+    )
+    forbidden = _write_manifest(
+        tmp_path / "ucf_test.csv",
+        [{"video_id": "Abuse001_x264", "path": "/tmp/t.mp4", "n_frames": "300", "fps": "30", "dataset": "ucf_crime"}],
+    )
+    verifier = Qwen3SoftVerifier(logit_runner=lambda s, u, f: (1.0, 0.0), prompt_domain="cctv_subtle_v2")
+    # First run writes blind verdicts
+    generate_pseudo_labels(
+        train_manifest=train_manifest,
+        forbidden_manifests=[forbidden],
+        classes_spec="Shoplifting",
+        model_id=model_id,
+        sample_fps=fps,
+        cache_dir=cache_dir,
+        out_dir=out_dir,
+        verdict_log=verdict_log,
+        verifier=verifier,
+        clip_loader=lambda p, ts: ["f"] * len(ts),
+        class_conditioned=False,
+    )
+    # Reusing the blind verdict log in class_conditioned mode must raise RuntimeError!
+    with pytest.raises(RuntimeError, match="mode|class_conditioned|mismatch"):
+        generate_pseudo_labels(
+            train_manifest=train_manifest,
+            forbidden_manifests=[forbidden],
+            classes_spec="Shoplifting",
+            model_id=model_id,
+            sample_fps=fps,
+            cache_dir=cache_dir,
+            out_dir=out_dir,
+            verdict_log=verdict_log,
+            verifier=verifier,
+            clip_loader=lambda p, ts: ["f"] * len(ts),
+            class_conditioned=True,
+        )

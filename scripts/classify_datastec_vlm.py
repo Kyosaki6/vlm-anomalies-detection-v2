@@ -28,7 +28,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from scripts.eval_datastec import map_datastec_folder_to_event  # noqa: E402
 from scripts.eval_temporal_mil import load_mil_checkpoint, score_embeddings_mil  # noqa: E402
 from vad.embed.cache import DEFAULT_CACHE_DIR, has_cached, load_embeddings  # noqa: E402
-from vad.verify.qwen3_soft import DEFAULT_QWEN3_MODEL_ID, JsonRunner, Qwen3SoftVerifier  # noqa: E402
+from vad.verify.qwen3_soft import DEFAULT_QWEN3_MODEL_ID, JsonRunner, LogitRunner, Qwen3SoftVerifier  # noqa: E402
 from vad.verify.visual_prompt import enhance_low_light_clahe  # noqa: E402
 
 DEFAULT_EMBED_MODEL_ID = "google/siglip2-so400m-patch14-384"
@@ -283,6 +283,7 @@ def classify_datastec_videos(
     quantization: str = "bf16",
     max_attempts: int = 2,
     json_runner: JsonRunner | None = None,
+    logit_runner: LogitRunner | None = None,
     frame_loader: FrameLoader | None = None,
     skip_unreadable: bool = False,
     peak_zoom: bool = False,
@@ -321,7 +322,13 @@ def classify_datastec_videos(
         mil_beta = float(mil_cfg.get("debias_beta", 0.0))
 
     verifier = (
-        Qwen3SoftVerifier(model_id=model_id, device=device, quantization=quantization, json_runner=json_runner)
+        Qwen3SoftVerifier(
+            model_id=model_id,
+            device=device,
+            quantization=quantization,
+            logit_runner=logit_runner,
+            json_runner=json_runner,
+        )
         if (json_runner is None or mode == "pairwise")
         else None
     )
@@ -333,11 +340,14 @@ def classify_datastec_videos(
 
     total = 0
     newly = 0
+    cached_reused = 0
     errors = 0
     skipped_unreadable = 0
     unknown_records: list[dict[str, Any]] = []
 
     def _load_video_frames(row: dict[str, str], vid: str) -> list[Any]:
+        from PIL import Image
+
         if peak_zoom and frame_loader is None and has_cached(embed_model, vid, embed_fps, cache_dir):
             embs = load_embeddings(embed_model, vid, embed_fps, cache_dir)
             dur_s = float(len(embs) / embed_fps)
@@ -352,7 +362,7 @@ def classify_datastec_videos(
                 f_list = loader(row["path"], n_frames)
         else:
             f_list = loader(row["path"], n_frames)
-        if low_light_clahe and f_list and hasattr(f_list[0], "size"):
+        if low_light_clahe and f_list and isinstance(f_list[0], Image.Image):
             f_list = [enhance_low_light_clahe(im) for im in f_list]
         return f_list
 
@@ -372,6 +382,7 @@ def classify_datastec_videos(
             needed_pairs = [
                 pair for pair in PAIRWISE_DISAMBIG_PROMPTS if (vid, pair[0], pair[1]) not in cached_pairs
             ]
+            cached_reused += len(PAIRWISE_DISAMBIG_PROMPTS) - len(needed_pairs)
             if not needed_pairs:
                 continue
             try:
@@ -392,6 +403,7 @@ def classify_datastec_videos(
 
         if vid in cached:
             rec = cached[vid]
+            cached_reused += 1
         else:
             try:
                 frames = _load_video_frames(r, vid)
@@ -444,7 +456,7 @@ def classify_datastec_videos(
     return {
         "total_videos": total,
         "newly_classified": newly,
-        "cached_reused": total - newly - skipped_unreadable,
+        "cached_reused": cached_reused,
         "skipped_unreadable": skipped_unreadable,
         "errors": errors,
         "out_jsonl": str(out_path),

@@ -62,3 +62,9 @@ def test_make_dual_view_and_baseline_timestamp():
     # When clip covers the whole video -> returns None cleanly
     ts_none = pick_baseline_normal_timestamp(scores, sample_fps=1.0, clip_start_s=0.0, clip_end_s=7.0)
     assert ts_none is None
+
+    # When video_duration_s is shorter than (n_samples / sample_fps), baseline ts is clamped safely inside video
+    ts_clamped = pick_baseline_normal_timestamp(
+        scores, sample_fps=1.0, clip_start_s=0.0, clip_end_s=5.0, video_duration_s=6.1
+    )
+    assert ts_clamped is not None and ts_clamped <= 5.6 + 1e-6
