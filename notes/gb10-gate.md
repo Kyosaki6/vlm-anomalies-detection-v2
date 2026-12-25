@@ -304,3 +304,39 @@ Foreign `sd_repro_job_wp*` jobs finished; two clean idle readings separated by 1
 | Memory | `[N/A]` (GB10 unified memory). Host `free -h`: 121 GiB total, 117 GiB available |
 | Resident PIDs | none (`nvidia-smi --query-compute-apps` returned 0 rows on both readings) |
 | Verdict | **go** (clears resuming Option B Step B1 from video 308/687 → Step B2 `v5c_distill_all` → Step B3 `v5c_replay` → Step B4 C3) |
+
+## 2026-12-25 16:54 no-go (foreign compute active; CPU Phase 0 only)
+
+| Field | Value |
+|---|---|
+| Timestamp | 2026-12-25T16:54:44+07:00, read from the box (`date -Iseconds`) |
+| Host | `aitopatom-d4ac`, reached as `gx10@100.104.163.47` port 22 |
+| GPU util | 94% (first reading at `16:43:50+07:00` was also 94%, 81 C) |
+| Temperature | 72 C |
+| Memory | `[N/A]` (GB10 unified memory). Host `free -h`: 121 GiB total, 102 GiB available |
+| Resident PIDs | `482467` `/home/gx10/acl2027_cutover/.venv/bin/python` (13801 MiB) |
+| Verdict | **no-go** (do not launch GPU jobs or kill foreign PID; CPU-only `CUDA_VISIBLE_DEVICES=""` Phase 0 diagnostics & `Data_stec` CPU evals allowed) |
+
+## 2026-12-25 17:18 no-go (second reading after brief 17:07 idle window)
+
+| Field | Value |
+|---|---|
+| Timestamp | 2026-12-25T17:18:51+07:00, read from the box (`date -Iseconds`) |
+| Host | `aitopatom-d4ac`, reached as `gx10@100.104.163.47` port 22 |
+| GPU util | 95% (brief 0% reading at `17:07:57+07:00` did not hold 10 minutes) |
+| Temperature | 78 C |
+| Memory | `[N/A]` (GB10 unified memory). Host `free -h`: 121 GiB total, 79 GiB available |
+| Resident PIDs | `511280` `/home/gx10/acl2027_cutover/.venv/bin/python` (15705 MiB); `517760` `/home/gx10/acl2027_cutover/.venv/bin/python` (13595 MiB) |
+| Verdict | **no-go** (GPU busy; continue CPU-only Phase 0 work and re-check later) |
+
+## 2026-12-25 19:43 no-go (third reading; 3 foreign GPU jobs active)
+
+| Field | Value |
+|---|---|
+| Timestamp | 2026-12-25T19:43:19+07:00, read from the box (`date -Iseconds`) |
+| Host | `aitopatom-d4ac`, reached as `gx10@100.104.163.47` port 22 |
+| GPU util | 95% |
+| Temperature | 78 C |
+| Memory | `[N/A]` (GB10 unified memory). Host `free -h`: 121 GiB total, 73 GiB available |
+| Resident PIDs | `569064` `/home/gx10/acl2027_cutover/.venv/bin/python` (18009 MiB); `576029` `/home/gx10/acl2027_cutover/.venv/bin/python` (17324 MiB); `576134` `/home/gx10/projects/mixedwm/.venv/bin/python` (2291 MiB) |
+| Verdict | **no-go** (GPU busy; Phases 1–5 GPU launches remain blocked; CPU-only Phase 0 completion & documentation proceed) |

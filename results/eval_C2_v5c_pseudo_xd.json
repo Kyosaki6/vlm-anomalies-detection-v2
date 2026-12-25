@@ -1,0 +1,52 @@
+{
+  "protocol": "micro-pooled frame-level AUC & AP, CI bootstrap over videos",
+  "dataset": "xd_violence",
+  "auc_micro": 0.9420813080245867,
+  "frame_level_auc": 0.9420813080245867,
+  "ci_lo": 0.9317438751671693,
+  "ci_hi": 0.9513106771677058,
+  "ap_micro": 0.755549954802457,
+  "frame_level_ap": 0.755549954802457,
+  "ap_ci_lo": 0.7185197443529929,
+  "ap_ci_hi": 0.7918318316355188,
+  "ap_ci_95": [
+    0.7185197443529929,
+    0.7918318316355188
+  ],
+  "n_videos": 799,
+  "n_frames": 2332416,
+  "operating_point": {
+    "threshold": 0.5,
+    "total_windows": 801,
+    "videos_with_windows": 510,
+    "n_false_alarms": 42,
+    "normal_seconds": 52120.25,
+    "fa_per_hour": 2.901,
+    "total_incidents": 1238,
+    "recalled_incidents": 1182,
+    "incident_recall": 0.9548,
+    "tp_windows": 610,
+    "window_precision": 0.7615
+  },
+  "c2_params": {
+    "alpha": 0.75,
+    "w1": 0.7,
+    "w2": 0.3,
+    "rag_k": 5,
+    "txt_weight": 0.0,
+    "allowed_sources": [
+      "xd_train_kb"
+    ]
+  },
+  "elapsed_s": 398.32,
+  "val_tune": {
+    "n_val_videos": 613,
+    "c1_val_video_auc": 0.9903,
+    "c2_best_val_video_auc": 0.9921,
+    "alpha": 0.75,
+    "w1": 0.7,
+    "w2": 0.3
+  },
+  "commit": "unknown",
+  "timestamp": "2026-12-25T11:24:40+00:00"
+}
