@@ -48,8 +48,8 @@ lấy mẫu theo **video** (`n_bootstraps=1000`, `seed=42`), và đã kiểm tra
 
 | Tập dữ liệu | Cấu hình | Kết quả chính | Ghi chú & giới hạn đã biết |
 |---|---|---|---|
-| **XD-Violence** (799 video đa nhãn) | `C1_v5c_distill_all_xd` (**Tier-1 only, 0 VLM calls**) | **94.89%** micro AUC `[93.92, 95.71]`, **82.41%** micro AP, **81.66%** macro VidAUC, **2.49 FA/hour** | Kỷ lục mới trên XD-Violence, vượt cả mốc Tier-2 VLM trước (`C3_v3b_asym`: `93.62%` AUC / `75.68%` AP); `C1_v5c_replay_xd` đạt **83.81%** macro VidAUC (`99.11%` incident recall) |
-| **`Data_stec` (`D1`)** (miền an ninh thương mại S-TEC) | Zero-shot + 5-fold OOF (`--exclude-unknown`, 141 video có nhãn chuẩn) | Zero-shot video AUC **92.95%** (từ `76.79%`); OOF macro F1 **0.6332** (5 lớp `n≥10`: **0.7598**); `Stealing` F1 **0.8302** (từ `0.3158`), `Normal` **0.9767**, `Fighting` **0.7143** | `406` video trong `SmartHome Bench LLM` chưa có nhãn chuẩn; `Unauthorized_Access` chỉ có `n = 3` (`F1 = 0.0000`) |
+| **XD-Violence** (799 video đa nhãn) | `C1_v5c_distill_all_xd` (**Tier-1 only, 0 VLM calls**) / `C2_v5c_pseudo_xd` (**Vision-RAG**) | **94.89%** micro AUC `[93.92, 95.71]`, **82.41%** micro AP, **2.49 FA/hour** (`C2_v5c_pseudo_xd`: **94.21%** AUC, **75.55%** AP, **2.90 FA/hr**, `w2_rag=0.3`) | Kỷ lục mới trên XD-Violence, vượt cả mốc Tier-2 VLM trước (`C3_v3b_asym`: `93.62%` AUC / `75.68%` AP); `C2_v5c_pseudo_ucf` đạt **88.72%** AUC / **37.95%** AP / **2.50 FA/hr** với `w2_rag=0.1` |
+| **`Data_stec` (`D1_v6`)** (miền an ninh thương mại S-TEC) | Zero-shot + 5-fold OOF (`--exclude-unknown`, 141 video có nhãn chuẩn, +6-D vật lý hình bóng + 4-D cầu RAG) | Zero-shot video AUC **92.95%**; OOF Acc **0.7872**, Macro F1 6 lớp **0.6531** (5 lớp `n≥10`: **0.7837**); `Normal` **0.9767**, `Stealing` **0.8142** (`0.8333` RAG-bridge), `Fighting` **0.7826**, `Sleeping_On_Duty` **0.7000** (`0.7368`), `Fallen_Person` **0.6452** | Tập 167 tinh chọn đạt kỷ lục **0.5947** Macro F1 (`ragbridge_167`) và **0.6407** OOF Acc (`phys_ragjoint_167`); `406` video trong `SmartHome Bench LLM` vẫn cần duyệt thủ công |
 
 Dữ liệu đã tính sẵn trong repo: 290 kết quả tầng 1 zero-shot (`results/run_A4c/`), 307 cửa sổ đã được VLM
 thật kiểm chứng (`results/verify/`, 129 xác nhận), **101 cảnh báo trong 72 video**, các file đánh giá
@@ -97,7 +97,7 @@ pip install -r requirements.txt            # thư viện lõi (bao gồm faiss-c
 pip install -r requirements-dev.txt        # thêm pytest cho test CPU, không tải model
 pip install -r requirements-app.txt        # thêm streamlit để mở dashboard
 
-python -m pytest -q                        # 918 passed (~38 s trên CPU), không cần GPU
+python -m pytest -q                        # 981 passed (~55 s trên CPU), không cần GPU
 python -m streamlit run app/streamlit_app.py   # dashboard đọc results/run_A4c/ (dữ liệu thật)
 ```
 
@@ -120,7 +120,7 @@ danh sách cảnh báo kèm lực lượng ứng cứu) và tab **Overview** (b�
 | `results/` | Kết quả đã tính sẵn: `ablation_A*.json`, `run_A4c/` (290 + windows), `verify/` (307), `eval_C1/C2/C3/D1*.json`, `figures/` (9 hình `01..09`), `vlm_typing_eval*.json` |
 | `report/` | Báo cáo tiếng Việt: chương `01`–`04`, `04b-trained.md`, `04c-v3b-and-datastec.md`, `05-ket-luan.md`, `06-phu-luc.md`, `refs.md` |
 | `notes/` | Nhật ký thí nghiệm, giao thức đăng ký trước, phân tích lỗi và kế hoạch thực thi |
-| `tests/` | `tests/vad_suite/` — 918 test chạy trên CPU, không cần GPU hay tải model |
+| `tests/` | `tests/vad_suite/` — 981 test chạy trên CPU, không cần GPU hay tải model |
 
 ## Kết quả chi tiết
 

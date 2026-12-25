@@ -340,3 +340,24 @@ Foreign `sd_repro_job_wp*` jobs finished; two clean idle readings separated by 1
 | Memory | `[N/A]` (GB10 unified memory). Host `free -h`: 121 GiB total, 73 GiB available |
 | Resident PIDs | `569064` `/home/gx10/acl2027_cutover/.venv/bin/python` (18009 MiB); `576029` `/home/gx10/acl2027_cutover/.venv/bin/python` (17324 MiB); `576134` `/home/gx10/projects/mixedwm/.venv/bin/python` (2291 MiB) |
 | Verdict | **no-go** (GPU busy; Phases 1–5 GPU launches remain blocked; CPU-only Phase 0 completion & documentation proceed) |
+
+## 2026-12-25 20:09 no-go (host unreachable over Tailscale)
+
+| Field | Value |
+|---|---|
+| Timestamp | 2026-12-25T20:09:24+07:00, read from this workstation (`date -Iseconds`) |
+| Host | `100.104.163.47` (`aitopatom-d4ac`) |
+| Result | `ssh: connect to host 100.104.163.47 port 22: Connection timed out`; `tailscale ping` returned `no matching peer` |
+| GPU util / PIDs | not read (host offline; previously busy at `95%` through `19:21:03+07:00` with `acl2027_cutover` + `mixedwm`) |
+| Verdict | **no-go** (`temporal_mil_v6a_arch_joint_so400m.pt` already saved at epoch 09 `*best*` `ucf_val=0.9879, xd_val=0.9928`; wait for host to return) |
+
+## 2026-12-25 20:30 no-go (workstation on different Tailscale profile; GB10 not a peer)
+
+| Field | Value |
+|---|---|
+| Timestamp | 2026-12-25T20:30:11+07:00, read from this workstation (`date -Iseconds`) |
+| Workstation | `fedora` on Tailscale IP `100.116.225.171` (`thinhbioaxetic06@`, peers `b4iterdev-*`) |
+| Target | `100.104.163.47` (`aitopatom-d4ac`) |
+| Result | `tailscale ping` → `no matching peer`; `ssh -o BatchMode=yes -o ConnectTimeout=8 gx10@100.104.163.47` → `Connection timed out` |
+| Root cause | Workstation Tailscale profile is currently switched away from the tailnet containing `aitopatom-d4ac` (previously `fedora` was `100.122.43.111` on that tailnet). |
+| Verdict | **no-go** (do not modify host Tailscale config autonomously; requires user to switch back to the GB10 tailnet and confirm a clean two-reading idle `go` gate before running `v6a` eval and Phases 1–5 GPU jobs) |
