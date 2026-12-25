@@ -18,6 +18,7 @@ import json
 import math
 import re
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Callable, Sequence
 
 import numpy as np
@@ -72,25 +73,27 @@ _EVENT_TO_VERA_KEY: dict[str, str] = {
 }
 
 
-def build_graphrag_guiding_questions(
+def _build_graphrag_guiding_items(
     context_packet: GraphRAGContextPacket | None,
     top_k: int = 3,
-) -> list[str]:
-    """Select top-K VERA binary visual checks routed by 2-Hop GraphRAG context."""
+) -> list[tuple[str, str]]:
+    """Select top-K (question_key, question_text) VERA binary visual checks routed by 2-Hop GraphRAG."""
     if int(top_k) < 1:
         raise ValueError(f"top_k must be >= 1, got {top_k}")
-    ordered: list[str] = []
+    ordered: list[tuple[str, str]] = []
+    seen_q: set[str] = set()
 
-    def _add(q: str) -> None:
+    def _add(key: str, q: str) -> None:
         q_clean = q.strip()
-        if q_clean and q_clean not in ordered:
-            ordered.append(q_clean)
+        if q_clean and q_clean not in seen_q:
+            seen_q.add(q_clean)
+            ordered.append((key, q_clean))
 
     if context_packet is not None:
         for ev in context_packet.top_event_types:
             key = _EVENT_TO_VERA_KEY.get(str(ev))
             if key and key in VERA_BASE_QUESTIONS:
-                _add(VERA_BASE_QUESTIONS[key])
+                _add(key, VERA_BASE_QUESTIONS[key])
 
         cues = [str(c).replace("_", " ").strip() for c in context_packet.visual_cues[:3] if str(c).strip()]
         if cues:
@@ -105,12 +108,38 @@ def build_graphrag_guiding_questions(
                 cue_question = f"{cue_question} — noting: {diff}?"
             else:
                 cue_question = f"{cue_question}?"
-            _add(cue_question)
+            cue_key = _EVENT_TO_VERA_KEY.get(str(top_ev), "graphrag_cue")
+            _add(cue_key, cue_question)
 
-    for q in VERA_BASE_QUESTIONS.values():
-        _add(q)
+    for key, q in VERA_BASE_QUESTIONS.items():
+        _add(key, q)
 
     return ordered[: int(top_k)]
+
+
+def build_graphrag_guiding_questions(
+    context_packet: GraphRAGContextPacket | None,
+    top_k: int = 3,
+) -> list[str]:
+    """Select top-K VERA binary visual checks routed by 2-Hop GraphRAG context."""
+    return [q for _, q in _build_graphrag_guiding_items(context_packet, top_k=top_k)]
+
+
+def load_vera_priors(path: str | Path) -> dict[str, float]:
+    """Load calibrated per-question VERA normal logit priors from JSON (UTF-8-SIG)."""
+    p = Path(path)
+    with open(p, encoding="utf-8-sig") as f:
+        data = json.load(f)
+    raw = data.get("priors", data) if isinstance(data, dict) else {}
+    if not isinstance(raw, dict):
+        raise ValueError(f"Invalid VERA priors JSON structure in {p}")
+    out: dict[str, float] = {}
+    for k, v in raw.items():
+        fv = float(v)
+        if not math.isfinite(fv):
+            raise ValueError(f"Non-finite VERA prior for {k!r}: {v}")
+        out[str(k)] = fv
+    return out
 
 # Injectable runners for CPU unit tests (real model is lazy-loaded only when runners are None)
 LogitRunner = Callable[[str, str, Sequence[Any]], tuple[float, float]]
@@ -579,6 +608,7 @@ class Qwen3SoftVerifier:
         prompt_domain: str = "cctv",
         vera_top_k_questions: int = 3,
         vera_agg: str = "max",
+        vera_priors: dict[str, float] | None = None,
     ):
         if prompt_domain not in PROMPT_DOMAINS:
             raise ValueError(f"prompt_domain must be in {PROMPT_DOMAINS}, got {prompt_domain!r}")
@@ -595,6 +625,7 @@ class Qwen3SoftVerifier:
         self.prompt_domain = prompt_domain
         self.vera_top_k_questions = int(vera_top_k_questions)
         self.vera_agg = vera_agg
+        self.vera_priors: dict[str, float] = {str(k): float(v) for k, v in (vera_priors or {}).items()}
         self._model = None
         self._processor = None
 
@@ -654,12 +685,19 @@ class Qwen3SoftVerifier:
         trimmed = gen[0, inputs["input_ids"].shape[1]:]
         return str(self._processor.decode(trimmed, skip_special_tokens=True))
 
+    BASELINE_NOTICE = (
+        "Note: Image 1 is the normal baseline view of this same camera; Images 2..N are the chronological "
+        "candidate event (side-by-side full frame + zoomed active-motion ROI if composited). "
+        "Judge whether a real anomalous change occurs relative to Image 1.\n\n"
+    )
+
     def score_clip_decomposed(
         self,
         frames: Sequence[Any],
         context_packet: GraphRAGContextPacket | None = None,
         top_k: int | None = None,
         agg: str | None = None,
+        has_baseline_frame: bool = False,
     ) -> float:
         """VERA-style decomposed guiding-question verification conditioned on 2-Hop GraphRAG."""
         if not frames:
@@ -671,14 +709,16 @@ class Qwen3SoftVerifier:
         if agg_mode not in VERA_AGG_MODES:
             raise ValueError(f"agg must be in {VERA_AGG_MODES}, got {agg_mode!r}")
 
-        questions = build_graphrag_guiding_questions(context_packet, top_k=k)
+        items = _build_graphrag_guiding_items(context_packet, top_k=k)
         ctx = context_packet.to_prompt_text() if context_packet is not None else "No prior context."
+        prefix = self.BASELINE_NOTICE if has_baseline_frame else ""
         runner = self._logit_runner or self._run_logits_real
         probs: list[float] = []
-        for q in questions:
-            user = f"{ctx}\n\nFocused Visual Check: {q}\nReply with a single word: Yes or No."
+        for key, q in items:
+            user = f"{prefix}{ctx}\n\nFocused Visual Check: {q}\nReply with a single word: Yes or No."
             ly, ln = runner(self.SYSTEM_SOFT_VERA, user, frames)
-            probs.append(yes_no_probability(ly, ln))
+            prior_offset = float(self.vera_priors.get(key, 0.0))
+            probs.append(yes_no_probability(float(ly) - prior_offset, float(ln)))
 
         if agg_mode == "noisy_or":
             return float(1.0 - math.prod(1.0 - p for p in probs))
@@ -688,34 +728,38 @@ class Qwen3SoftVerifier:
         self,
         frames: Sequence[Any],
         context_packet: GraphRAGContextPacket | None = None,
+        has_baseline_frame: bool = False,
     ) -> float:
         """Compute continuous p_VLM in [0, 1] from first-token Yes/No logits."""
         if not frames:
             raise ValueError("frames must be non-empty")
         if self.prompt_domain == "vera_decomposed":
-            return self.score_clip_decomposed(frames, context_packet=context_packet)
+            return self.score_clip_decomposed(
+                frames, context_packet=context_packet, has_baseline_frame=has_baseline_frame
+            )
         ctx = context_packet.to_prompt_text() if context_packet is not None else "No prior context."
+        prefix = self.BASELINE_NOTICE if has_baseline_frame else ""
         if self.prompt_domain == "general":
             sys_prompt = self.SYSTEM_SOFT_GENERAL
-            user = f"{ctx}\n\nQuestion: Is a real violent or anomalous incident occurring in these video frames? Reply Yes or No."
+            user = f"{prefix}{ctx}\n\nQuestion: Is a real violent or anomalous incident occurring in these video frames? Reply Yes or No."
         elif self.prompt_domain == "cctv_subtle":
             sys_prompt = self.SYSTEM_SOFT_SUBTLE
             user = (
-                f"{ctx}\n\nQuestion: Is a real security or safety anomaly occurring in these CCTV frames "
+                f"{prefix}{ctx}\n\nQuestion: Is a real security or safety anomaly occurring in these CCTV frames "
                 "(including subtle item concealment, low-light forced entry, or sudden vehicle collision/impact)? "
                 "Reply Yes or No."
             )
         elif self.prompt_domain == "cctv_subtle_v2":
             sys_prompt = self.SYSTEM_SOFT_SUBTLE_V2
             user = (
-                f"{ctx}\n\nQuestion: Is a real security or safety anomaly occurring in these CCTV frames "
+                f"{prefix}{ctx}\n\nQuestion: Is a real security or safety anomaly occurring in these CCTV frames "
                 "(including subtle item concealment, low-light forced entry/intrusion, small or distant flames/smoke/arson, "
                 "or sudden brief vehicle collision/impact)? "
                 "Reply Yes or No."
             )
         else:
             sys_prompt = self.SYSTEM_SOFT
-            user = f"{ctx}\n\nQuestion: Is a real security or safety anomaly occurring in these CCTV frames? Reply Yes or No."
+            user = f"{prefix}{ctx}\n\nQuestion: Is a real security or safety anomaly occurring in these CCTV frames? Reply Yes or No."
         runner = self._logit_runner or self._run_logits_real
         logit_yes, logit_no = runner(sys_prompt, user, frames)
         return yes_no_probability(logit_yes, logit_no)

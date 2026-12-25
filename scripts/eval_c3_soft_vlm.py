@@ -62,8 +62,13 @@ from vad.verify.qwen3_soft import (  # noqa: E402
     SoftClipVerdict,
     fuse_three_way,
     fuse_vlm_residual,
+    load_vera_priors,
     plan_peak_centered_clips,
     project_vlm_scores_with_decay,
+)
+from vad.verify.visual_prompt import (  # noqa: E402
+    pick_baseline_normal_timestamp,
+    preprocess_clip_frames,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -192,6 +197,9 @@ def evaluate_c3_soft_vlm(
     domain_id: int | None = None,
     max_peaks: int = 1,
     adaptive_clip_zoom: bool = False,
+    motion_roi_zoom: bool = False,
+    low_light_clahe: bool = False,
+    baseline_normal_frame: bool = False,
 ) -> dict[str, Any]:
     """Run C3 continuous soft VLM verification + 3-way fusion evaluation."""
     t0 = time.time()
@@ -264,10 +272,26 @@ def evaluate_c3_soft_vlm(
                     if not vpath:
                         raise EvalInputError(f"Missing video path for {vid} needed to decode VLM frames")
                     frames = loader(vpath, plan.timestamps_s)
+                    has_base = False
+                    if (motion_roi_zoom or low_light_clahe or baseline_normal_frame) and frames and hasattr(frames[0], "size"):
+                        base_img = None
+                        if baseline_normal_frame:
+                            base_ts = pick_baseline_normal_timestamp(s_c2, sample_fps, plan.start_s, plan.end_s)
+                            if base_ts is not None:
+                                base_loaded = loader(vpath, (base_ts,))
+                                if base_loaded:
+                                    base_img = base_loaded[0]
+                                    has_base = True
+                        frames = preprocess_clip_frames(
+                            frames,
+                            low_light_clahe=low_light_clahe,
+                            motion_roi_zoom=motion_roi_zoom,
+                            baseline_frame=base_img,
+                        )
                     peak_idx = min(len(aligned) - 1, max(0, int(round(plan.peak_s * sample_fps))))
                     matches = rag_store.retrieve_precedents(aligned[peak_idx], top_k=5, allowed_sources=allowed_sources)
                     pkt = graphrag.build_context_packet(matches)
-                    p_vlm = verifier.score_clip(frames, context_packet=pkt)
+                    p_vlm = verifier.score_clip(frames, context_packet=pkt, has_baseline_frame=has_base)
                     v = SoftClipVerdict(video_id=vid, start_s=plan.start_s, end_s=plan.end_s, p_vlm=p_vlm)
                     cached[key] = v
                     append_verdict_cache(verdict_cache_path, v)
@@ -382,8 +406,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--prompt-domain", default="cctv", choices=list(PROMPT_DOMAINS))
     p.add_argument("--vera-top-k-questions", type=int, default=3, help="Number of VERA guiding questions when --prompt-domain vera_decomposed")
     p.add_argument("--vera-agg", default="max", choices=list(VERA_AGG_MODES), help="VERA guiding-question aggregation operator (max or noisy_or)")
+    p.add_argument("--vera-priors", default=None, help="Optional JSON of val_tune-calibrated VERA normal logit priors")
     p.add_argument("--max-peaks", type=int, default=1, help="Max peak-centered clips per short candidate window")
     p.add_argument("--adaptive-clip-zoom", action="store_true", help="Use tighter 4-6s higher-fps clips on short <=6s candidate windows")
+    p.add_argument("--motion-roi-zoom", action="store_true", help="Composite full frame + 2x zoomed active-motion ROI for Qwen3-VL")
+    p.add_argument("--low-light-clahe", action="store_true", help="Apply LAB CLAHE enhancement to dark CCTV frames (luma < 45)")
+    p.add_argument("--baseline-normal-frame", action="store_true", help="Prepend same-camera lowest-score baseline frame as Image 1")
     p.add_argument("--cache-dir", default=str(DEFAULT_CACHE_DIR))
     p.add_argument("--verdict-cache", default="results/c3_soft_verdicts.jsonl")
     p.add_argument(
@@ -435,11 +463,13 @@ def main(argv: list[str] | None = None) -> int:
     rag_store = MultimodalRAGStore.load(args.rag_dir)
     graphrag = SurveillanceGraphRAG()
     graphrag.add_past_events(rag_store.records)
+    vera_priors = load_vera_priors(args.vera_priors) if args.vera_priors else None
     verifier = Qwen3SoftVerifier(
         device="cuda:0" if dev.type == "cuda" else str(dev),
         prompt_domain=args.prompt_domain,
         vera_top_k_questions=args.vera_top_k_questions,
         vera_agg=args.vera_agg,
+        vera_priors=vera_priors,
     )
 
     test_rows = read_eval_manifest(args.test_manifest)
@@ -485,6 +515,9 @@ def main(argv: list[str] | None = None) -> int:
         domain_id=domain_id,
         max_peaks=args.max_peaks,
         adaptive_clip_zoom=args.adaptive_clip_zoom,
+        motion_roi_zoom=args.motion_roi_zoom,
+        low_light_clahe=args.low_light_clahe,
+        baseline_normal_frame=args.baseline_normal_frame,
     )
     res["commit"] = _git_commit()
     res["timestamp"] = datetime.now(timezone.utc).isoformat(timespec="seconds")

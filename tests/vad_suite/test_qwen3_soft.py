@@ -334,3 +334,74 @@ def test_qwen3_soft_verifier_vera_decomposed_max_and_noisy_or():
         v_or.score_clip_decomposed(frames=["f1"], top_k=3, agg="invalid")
     with pytest.raises(ValueError, match="top_k"):
         v_or.score_clip_decomposed(frames=["f1"], top_k=0, agg="max")
+
+
+def test_vera_prior_subtraction_and_baseline_frame_notice(tmp_path):
+    from scripts.calibrate_vera_priors import calibrate_vera_priors
+    from vad.verify.qwen3_soft import load_vera_priors
+
+    # Question 1 (property_stealth) has biased logit +2.0 even on normal scenes; calibrated prior=+2.0 -> 0.5
+    # Question 2 (intrusion_night) has prior=0.0 and strong +3.0 signal -> >0.95
+    # Question 3 (fire_explosion) has -2.0 -> low
+    responses = iter([(2.0, 0.0), (0.0, 0.0), (-2.0, 0.0)])
+    seen_users: list[str] = []
+
+    def mock_logits(system: str, user: str, frames):
+        seen_users.append(user)
+        return next(responses)
+
+    priors = {"property_stealth": 2.0, "intrusion_night": 0.0}
+    verifier = Qwen3SoftVerifier(
+        logit_runner=mock_logits,
+        prompt_domain="vera_decomposed",
+        vera_top_k_questions=3,
+        vera_agg="max",
+        vera_priors=priors,
+    )
+    p = verifier.score_clip(frames=["base", "f1", "f2"], has_baseline_frame=True)
+    # After subtracting prior +2.0 from property_stealth, max logit is 0.0 -> prob 0.5 (not 0.88!)
+    assert p == pytest.approx(0.5, abs=1e-5)
+    assert all("Image 1" in u for u in seen_users)
+
+    # Save & load priors JSON round-trip + leakage gate check on calibrate_vera_priors
+    import csv
+
+    val_csv = tmp_path / "val.csv"
+    test_csv = tmp_path / "test.csv"
+    with open(val_csv, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=["video_id", "path", "n_frames", "fps", "dataset"])
+        w.writeheader()
+        w.writerow({"video_id": "Normal_Videos001_x264", "path": "/tmp/Normal/a.mp4", "n_frames": "300", "fps": "30", "dataset": "ucf_crime"})
+    with open(test_csv, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=["video_id", "path", "n_frames", "fps", "dataset"])
+        w.writeheader()
+        w.writerow({"video_id": "Normal_Videos001_x264", "path": "/tmp/Normal/a.mp4", "n_frames": "300", "fps": "30", "dataset": "ucf_crime"})
+
+    out_priors = tmp_path / "vera_priors.json"
+    with pytest.raises(RuntimeError, match="leakage|overlap"):
+        calibrate_vera_priors(
+            val_manifest=val_csv,
+            forbidden_manifests=[test_csv],
+            out_path=out_priors,
+            verifier=Qwen3SoftVerifier(logit_runner=lambda s, u, f: (1.0, 0.0)),
+            clip_loader=lambda p, ts: ["f"] * len(ts),
+        )
+
+    # Clean forbidden manifest succeeds and writes loadable priors
+    clean_test = tmp_path / "clean_test.csv"
+    with open(clean_test, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=["video_id", "path", "n_frames", "fps", "dataset"])
+        w.writeheader()
+        w.writerow({"video_id": "Other_001", "path": "/tmp/o.mp4", "n_frames": "300", "fps": "30", "dataset": "ucf_crime"})
+
+    res = calibrate_vera_priors(
+        val_manifest=val_csv,
+        forbidden_manifests=[clean_test],
+        out_path=out_priors,
+        verifier=Qwen3SoftVerifier(logit_runner=lambda s, u, f: (1.5, 0.5)),
+        clip_loader=lambda p, ts: ["f"] * len(ts),
+        max_videos=5,
+    )
+    loaded = load_vera_priors(out_priors)
+    assert loaded["property_stealth"] == pytest.approx(1.0, abs=1e-4)
+    assert res["n_clips"] == 1
