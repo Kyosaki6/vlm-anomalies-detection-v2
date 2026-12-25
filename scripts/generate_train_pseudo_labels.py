@@ -25,11 +25,12 @@ from pathlib import Path
 from typing import Any, Callable, Sequence
 
 import numpy as np
+import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from scripts.eval_c3_soft_vlm import append_verdict_cache, load_verdict_cache  # noqa: E402
-from vad.datasets.xd_violence import is_xd_normal  # noqa: E402
+from vad.datasets.xd_violence import is_xd_normal, parse_xd_filename_labels  # noqa: E402
 from vad.embed.cache import DEFAULT_CACHE_DIR, has_cached, load_embeddings  # noqa: E402
 from vad.verify.qwen3_soft import (  # noqa: E402
     DEFAULT_QWEN3_MODEL_ID,
@@ -40,6 +41,7 @@ from vad.verify.qwen3_soft import (  # noqa: E402
 )
 
 ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_SOP_YAML = ROOT / "configs" / "graphrag_sop.yaml"
 ClipFrameLoader = Callable[[str, tuple[float, ...]], list[Any]]
 
 
@@ -82,13 +84,27 @@ def _is_normal_row(row: dict[str, str]) -> bool:
     return "Normal" in vid or "Normal" in Path(path).parts
 
 
-def infer_video_class(row: dict[str, str]) -> str:
-    """Infer canonical class name for a manifest row."""
+def infer_video_classes(row: dict[str, str]) -> list[str]:
+    """Infer all canonical class names for a UCF-Crime or XD-Violence manifest row."""
     if _is_normal_row(row):
-        return "Normal"
+        return ["Normal"]
+    dataset = (row.get("dataset") or "ucf_crime").strip()
     vid = row.get("video_id", "")
+    if dataset == "xd_violence":
+        raw_labels = (row.get("labels") or "").strip()
+        if raw_labels:
+            names = [x.strip() for x in raw_labels.split("|") if x.strip() and x.strip() != "Normal"]
+            if names:
+                return names
+        parsed = [c for c in parse_xd_filename_labels(vid) if c != "Normal"]
+        return parsed if parsed else ["Normal"]
     m = re.match(r"^([A-Za-z]+)", vid)
-    return m.group(1) if m else "Unknown"
+    return [m.group(1)] if m else ["Unknown"]
+
+
+def infer_video_class(row: dict[str, str]) -> str:
+    """Infer primary canonical class name for a manifest row."""
+    return infer_video_classes(row)[0]
 
 
 def filter_rows_by_classes(
@@ -103,12 +119,91 @@ def filter_rows_by_classes(
     wanted = {c.strip() for c in spec.split(",") if c.strip()}
     selected: list[dict[str, str]] = []
     for r in rows:
-        cls_name = infer_video_class(r)
-        if cls_name == "Normal":
+        cls_names = infer_video_classes(r)
+        if cls_names == ["Normal"]:
             continue
-        if want_all or cls_name in wanted:
+        if want_all or any(c in wanted for c in cls_names):
             selected.append(r)
     return selected
+
+
+def build_class_conditioned_prompt(
+    class_names: Sequence[str],
+    sop_yaml_path: str | Path = DEFAULT_SOP_YAML,
+) -> tuple[str, str]:
+    """Build class-conditioned temporal localization (system, user) prompt strictly for train_kb teacher."""
+    cleaned = [str(c).strip() for c in class_names if str(c).strip()]
+    if not cleaned or any(c == "Normal" for c in cleaned):
+        raise ValueError(f"class_conditioned prompt requires abnormal train_kb class names (not Normal), got {class_names!r}")
+
+    events: dict[str, dict] = {}
+    sop_path = Path(sop_yaml_path)
+    if sop_path.is_file():
+        with open(sop_path, encoding="utf-8-sig") as f:
+            sop = yaml.safe_load(f) or {}
+        events = sop.get("events") or {}
+
+    cue_blocks: list[str] = []
+    diff_blocks: list[str] = []
+    for cls_name in cleaned:
+        ev = events.get(cls_name)
+        if isinstance(ev, dict):
+            cues = [str(c).replace("_", " ").strip() for c in (ev.get("visual_cues") or []) if str(c).strip()]
+            if cues:
+                cue_blocks.append(f"{cls_name}: {', '.join(cues)}")
+            for chk in (ev.get("confused_with") or []):
+                if isinstance(chk, dict):
+                    norm_act = str(chk.get("normal_activity") or "").replace("_", " ").strip()
+                    diff = str(chk.get("differentiator") or "").strip()
+                    if norm_act or diff:
+                        diff_blocks.append(f"Ignore normal {norm_act}: {diff}".strip())
+
+    cls_str = " / ".join(cleaned)
+    sys_prompt = (
+        "You are a precision temporal localization annotator for surveillance training videos. "
+        "Your ONLY job is to determine whether the known target incident is actively occurring "
+        "in THIS specific short clip (rather than normal pre-event or post-event footage). "
+        "Answer with a single word: Yes or No."
+    )
+    parts = [
+        f"This training video is known to contain a {cls_str} incident.",
+        "Task: Does the target incident actively happen in THESE specific frames?",
+    ]
+    if cue_blocks:
+        parts.append("Target visual cues: " + " | ".join(cue_blocks))
+    if diff_blocks:
+        parts.append("Normal-activity contrast: " + " | ".join(diff_blocks))
+    parts.append("Reply with a single word: Yes if the incident occurs in this clip, or No if this clip is normal.")
+    return sys_prompt, "\n".join(parts)
+
+
+def calibrate_within_video_pseudo_scores(
+    raw_scores: np.ndarray,
+    baseline_q: float = 0.25,
+    gain: float = 1.5,
+    min_peak_prob: float = 0.20,
+) -> np.ndarray:
+    """Sharpen subtle within-video VLM peaks by subtracting each video's baseline_q logit quantile."""
+    arr = np.asarray(raw_scores, dtype=np.float64)
+    if arr.size == 0:
+        return arr.astype(np.float32)
+    if not np.isfinite(arr).all():
+        raise ValueError("raw_scores contains NaN or Inf")
+    clipped = np.clip(arr, 1e-4, 1.0 - 1e-4)
+    if arr.size < 3 or float(clipped.max()) < float(min_peak_prob):
+        return clipped.astype(np.float32)
+
+    logits = np.log(clipped / (1.0 - clipped))
+    base_logit = float(np.quantile(logits, float(baseline_q)))
+    spread = float(logits.max() - base_logit)
+    if spread < 0.25:
+        return clipped.astype(np.float32)
+
+    # Shift relative to video baseline while centering contrast around 0 -> sharpens true peak > 0.7 and baseline < 0.35
+    mid = base_logit + 0.45 * spread
+    cal_logits = np.clip((logits - mid) * float(gain), -30.0, 30.0)
+    cal_probs = 1.0 / (1.0 + np.exp(-cal_logits))
+    return np.clip(cal_probs, 0.0, 1.0).astype(np.float32)
 
 
 def plan_sliding_windows(
@@ -184,16 +279,18 @@ def _resolve_video_path(raw_path: str, video_id: str, video_root: Path | None = 
     p = Path(raw_path)
     if p.is_file():
         return str(p)
-    roots = [video_root] if video_root is not None else [p.parents[1] if len(p.parents) >= 2 else p.parent]
+    cand_root = video_root if video_root is not None else (p.parents[1] if len(p.parents) >= 2 else p.parent)
+    # Never recursively scan filesystem root or /tmp when a synthetic/missing path is passed
+    if cand_root is None or cand_root == Path(cand_root.anchor) or str(cand_root) in ("/", "/tmp"):
+        return raw_path
     fname = p.name or f"{video_id}.mp4"
-    for root in roots:
-        if root is not None and root.is_dir():
-            matches = list(root.glob(f"Anomaly-Videos-Part-*/**/{fname}"))
-            if matches:
-                return str(matches[0])
-            matches = list(root.rglob(fname))
-            if matches:
-                return str(matches[0])
+    if cand_root.is_dir():
+        matches = list(cand_root.glob(f"Anomaly-Videos-Part-*/**/{fname}"))
+        if matches:
+            return str(matches[0])
+        matches = list(cand_root.rglob(fname))
+        if matches:
+            return str(matches[0])
     return raw_path
 
 
@@ -215,6 +312,9 @@ def generate_pseudo_labels(
     prior: float = 0.5,
     decay_tau_s: float = 3.0,
     max_videos: int = 0,
+    class_conditioned: bool = False,
+    sop_yaml_path: Path = DEFAULT_SOP_YAML,
+    relative_norm: bool = False,
 ) -> dict[str, Any]:
     """Run leakage-guarded resumable VLM pseudo-labeling on train_kb weak-class videos."""
     t0 = time.time()
@@ -250,6 +350,12 @@ def generate_pseudo_labels(
         windows = plan_sliding_windows(duration_s, window_s=window_s, stride_s=stride_s, n_frames=n_frames)
 
         video_verdicts: list[SoftClipVerdict] = []
+        cls_names = infer_video_classes(row)
+        cc_prompts = (
+            build_class_conditioned_prompt(cls_names, sop_yaml_path=sop_yaml_path)
+            if class_conditioned
+            else None
+        )
         for start_s, end_s, ts_tuple in windows:
             clips_total += 1
             key = f"{vid}:{start_s:.3f}:{end_s:.3f}"
@@ -257,12 +363,23 @@ def generate_pseudo_labels(
                 video_verdicts.append(cached[key])
                 continue
             frames = loader(_resolve_video_path(row["path"], vid), ts_tuple)
-            p_vlm = verifier.score_clip(frames, context_packet=None)
+            if cc_prompts is not None:
+                p_vlm = verifier.score_clip_with_prompt(frames, cc_prompts[0], cc_prompts[1])
+            else:
+                p_vlm = verifier.score_clip(frames, context_packet=None)
             v = SoftClipVerdict(video_id=vid, start_s=start_s, end_s=end_s, p_vlm=float(p_vlm))
             cached[key] = v
             append_verdict_cache(verdict_log, v)
             video_verdicts.append(v)
             clips_newly_scored += 1
+
+        if relative_norm and len(video_verdicts) >= 3:
+            raw_ps = np.array([v.p_vlm for v in video_verdicts], dtype=np.float32)
+            cal_ps = calibrate_within_video_pseudo_scores(raw_ps)
+            video_verdicts = [
+                SoftClipVerdict(video_id=v.video_id, start_s=v.start_s, end_s=v.end_s, p_vlm=float(cp))
+                for v, cp in zip(video_verdicts, cal_ps)
+            ]
 
         projected = project_vlm_scores_with_decay(
             n_samples=t_len,
@@ -315,6 +432,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--prior", type=float, default=0.5)
     p.add_argument("--decay-tau-s", type=float, default=3.0)
     p.add_argument("--max-videos", type=int, default=0)
+    p.add_argument("--class-conditioned", action="store_true", help="Condition train_kb VLM teacher on known training class SOP cues")
+    p.add_argument("--sop-yaml", default=str(DEFAULT_SOP_YAML))
+    p.add_argument("--relative-norm", action="store_true", help="Apply within-video baseline logit contrast calibration")
     p.add_argument("--device", default="cuda:0")
     args = p.parse_args(argv)
 
@@ -343,6 +463,9 @@ def main(argv: list[str] | None = None) -> int:
         prior=args.prior,
         decay_tau_s=args.decay_tau_s,
         max_videos=args.max_videos,
+        class_conditioned=bool(args.class_conditioned),
+        sop_yaml_path=Path(args.sop_yaml),
+        relative_norm=bool(args.relative_norm),
     )
     print(f"Pseudo-label generation complete: {summary}")
     return 0

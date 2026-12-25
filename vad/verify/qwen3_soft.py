@@ -720,6 +720,19 @@ class Qwen3SoftVerifier:
         logit_yes, logit_no = runner(sys_prompt, user, frames)
         return yes_no_probability(logit_yes, logit_no)
 
+    def score_clip_with_prompt(
+        self,
+        frames: Sequence[Any],
+        system_prompt: str,
+        user_prompt: str,
+    ) -> float:
+        """Compute continuous p_VLM in [0, 1] using explicit custom system/user prompts (e.g. train_kb teacher)."""
+        if not frames:
+            raise ValueError("frames must be non-empty")
+        runner = self._logit_runner or self._run_logits_real
+        logit_yes, logit_no = runner(system_prompt, user_prompt, frames)
+        return yes_no_probability(logit_yes, logit_no)
+
     def explain_alert(
         self,
         frames: Sequence[Any],

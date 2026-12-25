@@ -149,3 +149,88 @@ def test_resumable_pseudo_label_generation_writes_exact_npy_and_skips_cached(tmp
     )
     assert summary2["clips_newly_scored"] == 0
     assert calls["count"] == first_call_count
+
+
+def test_class_conditioned_prompt_injects_sop_cues_and_rejects_normal():
+    from scripts.generate_train_pseudo_labels import DEFAULT_SOP_YAML, build_class_conditioned_prompt
+
+    sys_p, usr_p = build_class_conditioned_prompt(["Shoplifting"], DEFAULT_SOP_YAML)
+    assert "Yes" in sys_p and "No" in sys_p
+    assert "Shoplifting" in usr_p and "concealing merchandise" in usr_p.lower()
+    assert "normal" in usr_p.lower()
+    with pytest.raises(ValueError, match="Normal"):
+        build_class_conditioned_prompt(["Normal"], DEFAULT_SOP_YAML)
+
+
+def test_filter_rows_supports_xd_violence_multilabel_classes():
+    from scripts.generate_train_pseudo_labels import filter_rows_by_classes
+
+    rows = [
+        {"video_id": "v=abc__label_B6-0-0", "path": "/tmp/a.mp4", "dataset": "xd_violence", "labels": "RoadAccidents"},
+        {"video_id": "v=def__label_A", "path": "/tmp/b.mp4", "dataset": "xd_violence", "labels": "Normal"},
+        {"video_id": "v=ghi__label_B1-B2-0", "path": "/tmp/c.mp4", "dataset": "xd_violence", "labels": "Fighting|Shooting"},
+    ]
+    sel = filter_rows_by_classes(rows, "RoadAccidents,Shooting")
+    assert [r["video_id"] for r in sel] == ["v=abc__label_B6-0-0", "v=ghi__label_B1-B2-0"]
+
+
+def test_within_video_relative_calibration_sharpens_subtle_peaks_safely():
+    from scripts.generate_train_pseudo_labels import calibrate_within_video_pseudo_scores
+
+    raw = np.array([0.08, 0.10, 0.09, 0.35, 0.42, 0.11], dtype=np.float32)
+    cal = calibrate_within_video_pseudo_scores(raw, baseline_q=0.25, gain=1.5)
+    assert cal.shape == raw.shape and np.isfinite(cal).all()
+    assert 0.0 <= float(cal.min()) and float(cal.max()) <= 1.0
+    assert float(cal[4]) > 0.70 and float(cal[0]) < 0.45
+
+    flat = np.array([0.05, 0.06, 0.05, 0.06], dtype=np.float32)
+    assert float(calibrate_within_video_pseudo_scores(flat).max()) < 0.5
+
+
+def test_class_conditioned_generate_pseudo_labels_passes_class_prompt_and_keeps_leakage_gate(tmp_path):
+    from scripts.generate_train_pseudo_labels import generate_pseudo_labels
+
+    model_id = "fake/siglip2"
+    fps = 2.0
+    cache_dir = tmp_path / "emb_cache"
+    out_dir = tmp_path / "pseudo_cc"
+    verdict_log = out_dir / "train_verdicts.jsonl"
+    vid = "Shoplifting009_x264"
+    save_embeddings(np.ones((40, 16), dtype=np.float16), model_id, vid, fps, cache_dir)
+
+    train_manifest = _write_manifest(
+        tmp_path / "ucf_train_kb.csv",
+        [{"video_id": vid, "path": "/tmp/s9.mp4", "n_frames": "600", "fps": "30", "dataset": "ucf_crime"}],
+    )
+    forbidden = _write_manifest(
+        tmp_path / "ucf_test.csv",
+        [{"video_id": "Abuse001_x264", "path": "/tmp/t.mp4", "n_frames": "300", "fps": "30", "dataset": "ucf_crime"}],
+    )
+    seen_prompts: list[str] = []
+
+    def mock_logits(sys_p: str, usr_p: str, frames):
+        seen_prompts.append(usr_p)
+        return (1.0, 0.0) if len(seen_prompts) == 2 else (-2.0, 2.0)
+
+    verifier = Qwen3SoftVerifier(logit_runner=mock_logits, prompt_domain="cctv_subtle_v2")
+    summary = generate_pseudo_labels(
+        train_manifest=train_manifest,
+        forbidden_manifests=[forbidden],
+        classes_spec="Shoplifting",
+        model_id=model_id,
+        sample_fps=fps,
+        cache_dir=cache_dir,
+        out_dir=out_dir,
+        verdict_log=verdict_log,
+        verifier=verifier,
+        clip_loader=lambda p, ts: ["f"] * len(ts),
+        window_s=8.0,
+        stride_s=6.0,
+        n_frames=4,
+        class_conditioned=True,
+        relative_norm=True,
+    )
+    assert summary["videos_processed"] == 1
+    assert seen_prompts and all("Shoplifting" in p for p in seen_prompts)
+    arr = np.load(out_dir / f"{vid}.npy")
+    assert arr.shape == (40,) and np.isfinite(arr).all() and float(arr.max()) > 0.70
