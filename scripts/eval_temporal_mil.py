@@ -71,6 +71,47 @@ def scene_debias(embs: np.ndarray, beta: float) -> np.ndarray:
     return out / np.maximum(norms, 1e-8)
 
 
+def normal_anchored_debias(
+    embs: np.ndarray,
+    normal_anchor: np.ndarray | None,
+    beta: float = 0.5,
+    video_normal_frac: float = 0.3,
+    min_normal_sim: float = 0.5,
+) -> np.ndarray:
+    """Non-inverting scene debiasing anchored to normal prototypes.
+
+    Selects the top `video_normal_frac` most normal-looking frames (by cosine similarity to
+    `normal_anchor`) to estimate the camera background. If the entire video is anomalous
+    (best frame similarity < `min_normal_sim`), falls back to the nearest `normal_anchor`
+    prototype so anomalous frames are never subtracted away or inverted.
+    """
+    x = np.asarray(embs, dtype=np.float32)
+    if beta <= 0.0 or x.size == 0:
+        return x.copy()
+    if normal_anchor is None or np.asarray(normal_anchor).size == 0:
+        return scene_debias(x, beta)
+    u = x / np.maximum(np.linalg.norm(x, axis=-1, keepdims=True), 1e-8)
+    anc = np.asarray(normal_anchor, dtype=np.float32)
+    if anc.ndim == 1:
+        anc = anc[None, :]
+    anc_u = anc / np.maximum(np.linalg.norm(anc, axis=-1, keepdims=True), 1e-8)
+    sim_mat = u @ anc_u.T  # (T, M)
+    best_sim = sim_mat.max(axis=1)  # (T,)
+
+    k = max(1, int(round(u.shape[0] * float(video_normal_frac))))
+    top_idx = np.argsort(-best_sim)[:k]
+    if float(best_sim[top_idx[0]]) < float(min_normal_sim):
+        # Majority/100%-anomalous video: subtract nearest normal prototype instead of video content
+        best_proto_idx = int(np.argmax(sim_mat.mean(axis=0)))
+        bg = anc_u[best_proto_idx : best_proto_idx + 1]
+    else:
+        bg = np.median(u[top_idx], axis=0, keepdims=True)
+
+    out = u - float(beta) * bg
+    norms = np.linalg.norm(out, axis=-1, keepdims=True)
+    return (out / np.maximum(norms, 1e-8)).astype(np.float32)
+
+
 def load_mil_checkpoint(
     checkpoint_path: str | Path,
     device: torch.device | str = "cpu",

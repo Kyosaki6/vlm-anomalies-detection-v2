@@ -38,11 +38,13 @@ from vad.embed.cache import DEFAULT_CACHE_DIR, has_cached, load_embeddings  # no
 from vad.eval.metrics import average_precision, roc_auc  # noqa: E402
 from vad.models.temporal_mil import (  # noqa: E402
     TemporalMILModel,
+    class_balanced_pseudo_distill_loss,
     mil_bce_loss,
     moe_load_balance_loss,
     multilabel_mil_align_text_loss,
     multiscale_mil_bce_loss,
     pseudo_label_distill_loss,
+    semantic_moe_routing_loss,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -281,7 +283,10 @@ class CachedVideoDataset(Dataset):
         xd_debias_beta: float | None = None,
         training: bool = True,
         pseudo_label_dir: Path | None = None,
+        crop_mode: str = "uniform",
     ):
+        if crop_mode not in ("uniform", "pseudo_peak"):
+            raise ValueError(f"crop_mode must be 'uniform' or 'pseudo_peak', got {crop_mode!r}")
         self.model_id = model_id
         self.fps = fps
         self.cache_dir = cache_dir
@@ -290,6 +295,7 @@ class CachedVideoDataset(Dataset):
         self.xd_debias_beta = debias_beta if xd_debias_beta is None else xd_debias_beta
         self.training = training
         self.pseudo_label_dir = Path(pseudo_label_dir) if pseudo_label_dir is not None else None
+        self.crop_mode = crop_mode
         self.items: list[tuple[str, float, np.ndarray, str]] = []
 
         paths = [manifest_paths] if isinstance(manifest_paths, (str, Path)) else list(manifest_paths)
@@ -339,11 +345,28 @@ class CachedVideoDataset(Dataset):
 
         if n > self.max_len:
             if self.training:
-                bins = np.linspace(0, n, self.max_len + 1, dtype=int)
-                sel = [
-                    np.random.randint(bins[i], max(bins[i] + 1, bins[i + 1]))
-                    for i in range(self.max_len)
-                ]
+                if self.crop_mode == "pseudo_peak":
+                    peak_idxs = np.flatnonzero(pseudo_arr >= 0.7) if has_pseudo else np.empty(0, dtype=int)
+                    if peak_idxs.size > 0 and np.random.random() < 0.75:
+                        anchor = int(np.random.choice(peak_idxs))
+                        jitter = int(np.random.randint(-self.max_len // 4, self.max_len // 4 + 1))
+                        start = max(0, min(n - self.max_len, anchor - self.max_len // 2 + jitter))
+                        sel = np.arange(start, start + self.max_len, dtype=int)
+                    elif np.random.random() < 0.5 or peak_idxs.size > 0:
+                        start = int(np.random.randint(0, n - self.max_len + 1))
+                        sel = np.arange(start, start + self.max_len, dtype=int)
+                    else:
+                        bins = np.linspace(0, n, self.max_len + 1, dtype=int)
+                        sel = [
+                            np.random.randint(bins[i], max(bins[i] + 1, bins[i + 1]))
+                            for i in range(self.max_len)
+                        ]
+                else:
+                    bins = np.linspace(0, n, self.max_len + 1, dtype=int)
+                    sel = [
+                        np.random.randint(bins[i], max(bins[i] + 1, bins[i + 1]))
+                        for i in range(self.max_len)
+                    ]
                 embs = embs[sel]
                 pseudo_arr = pseudo_arr[sel]
             else:
@@ -396,7 +419,19 @@ def collate_padded(batch):
     )
 
 
-_OPTIONAL_WARMSTART_PREFIXES = ("delta_proj.", "delta_gate", "domain_gamma.", "domain_beta.")
+_OPTIONAL_WARMSTART_PREFIXES = (
+    "delta_proj.",
+    "delta_gate",
+    "bg_proj.",
+    "bg_gate",
+    "accel_proj.",
+    "accel_gate",
+    "normal_memory",
+    "mem_proj.",
+    "mem_gate",
+    "domain_gamma.",
+    "domain_beta.",
+)
 
 
 def load_init_checkpoint_weights(model: TemporalMILModel, ckpt: dict) -> None:
@@ -487,17 +522,23 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--class-balance-power", type=float, default=0.5, help="Exponent for inverse-frequency class weights (0.5 = sqrt)")
     p.add_argument("--use-motion-delta", action="store_true", help="Fuse first-order temporal feature deltas (e_t - e_{t-1})")
     p.add_argument("--use-bg-delta", action="store_true", help="Fuse masked video-background deviation (e_t - mean(e))")
+    p.add_argument("--use-accel-delta", action="store_true", help="Fuse second-order temporal acceleration (e_{t+1} - 2e_t + e_{t-1})")
+    p.add_argument("--num-normal-memory", type=int, default=0, help="UR-DMU learned normal memory bank slots (0 = off)")
+    p.add_argument("--normal-memory-weight", type=float, default=0.1, help="Weight for normal memory loss when --num-normal-memory > 0")
     p.add_argument("--domain-film", action="store_true", help="Enable dataset-conditional FiLM modulation before C-head")
     p.add_argument("--multiscale", action="store_true", help="Use multi-scale Top-K MIL BCE")
     p.add_argument("--top-k-fracs", default="0.03,0.0625,0.125,0.25", help="Comma-separated top-k fractions when --multiscale is set")
     p.add_argument("--num-experts", type=int, default=1, help="Number of MoE experts in C-Branch (1 = single head)")
     p.add_argument("--moe-balance-weight", type=float, default=0.05, help="Switch load-balancing loss weight when --num-experts > 1")
+    p.add_argument("--semantic-moe-weight", type=float, default=0.0, help="Weak 4-regime semantic MoE routing weight (training only)")
     p.add_argument("--text-align-weight", type=float, default=0.0, help="A-Branch MIL-Align contrastive weight")
     p.add_argument("--sop-text-prompts", action="store_true", help="Anchor A-Branch text prototypes to SOP behavioral cues (training only)")
     p.add_argument("--sop-yaml", default=str(DEFAULT_SOP_YAML), help="Path to graphrag_sop.yaml for --sop-text-prompts")
     p.add_argument("--pseudo-label-dir", default=None, help="Optional dir of <video_id>.npy VLM temporal pseudo-labels (train_kb only)")
     p.add_argument("--pseudo-weight", type=float, default=0.5, help="Weight for confidence-masked VLM pseudo-label distillation loss")
     p.add_argument("--pseudo-conf-margin", type=float, default=0.2, help="Confidence margin |y - 0.5| >= margin for pseudo-label supervision")
+    p.add_argument("--pseudo-class-balance", action="store_true", help="Apply inverse-sqrt per-class weights to pseudo-label distillation loss")
+    p.add_argument("--crop-mode", choices=("uniform", "pseudo_peak"), default="uniform", help="Long-video sampling mode during training")
     p.add_argument("--seed", type=int, default=42)
     args = p.parse_args(argv)
 
@@ -516,6 +557,7 @@ def main(argv: list[str] | None = None) -> int:
         xd_debias_beta=args.xd_debias_beta,
         training=True,
         pseudo_label_dir=Path(args.pseudo_label_dir) if args.pseudo_label_dir else None,
+        crop_mode=args.crop_mode,
     )
     val_ds = CachedVideoDataset(
         Path(args.val_manifest),
@@ -585,6 +627,8 @@ def main(argv: list[str] | None = None) -> int:
         dropout=args.dropout,
         use_motion_delta=args.use_motion_delta,
         use_bg_delta=args.use_bg_delta,
+        use_accel_delta=args.use_accel_delta,
+        num_normal_memory=args.num_normal_memory,
         num_domains=num_domains,
         num_experts=args.num_experts,
     ).to(device)
@@ -627,6 +671,21 @@ def main(argv: list[str] | None = None) -> int:
 
     debias_by_ds = {"ucf_crime": args.debias_beta, "xd_violence": args.xd_debias_beta}
 
+    # Precompute inverse-sqrt class weights for --pseudo-class-balance
+    pseudo_cls_weight_vec: torch.Tensor | None = None
+    if args.pseudo_class_balance:
+        cls_counts = np.zeros(len(UNIFIED_CLASSES), dtype=np.float64)
+        for mh in train_ds.multihots:
+            cls_counts += (np.asarray(mh) > 0.0).astype(np.float64)
+        abn_counts = cls_counts[1:]
+        pos_counts = abn_counts[abn_counts > 0]
+        ref_count = float(np.median(pos_counts)) if pos_counts.size > 0 else 1.0
+        w_vec = np.ones(len(UNIFIED_CLASSES), dtype=np.float32)
+        for c_idx in range(1, len(UNIFIED_CLASSES)):
+            if cls_counts[c_idx] > 0:
+                w_vec[c_idx] = float(np.clip((ref_count / cls_counts[c_idx]) ** 0.5, 0.5, 3.0))
+        pseudo_cls_weight_vec = torch.from_numpy(w_vec).to(device)
+
     for epoch in range(1, args.epochs + 1):
         model.train()
         total_loss = 0.0
@@ -647,14 +706,29 @@ def main(argv: list[str] | None = None) -> int:
                 loss = mil_bce_loss(logits, y, mask=mask, top_k_frac=args.top_k_frac)
             if args.num_experts > 1 and args.moe_balance_weight > 0.0 and model._last_moe_gates is not None:
                 loss = loss + args.moe_balance_weight * moe_load_balance_loss(model._last_moe_gates, mask=mask)
+            if args.num_experts == 4 and args.semantic_moe_weight > 0.0 and model._last_moe_gates is not None:
+                loss = loss + args.semantic_moe_weight * semantic_moe_routing_loss(
+                    model._last_moe_gates, multihot, UNIFIED_CLASSES, mask=mask, logits=logits
+                )
+            if args.num_normal_memory > 0 and args.normal_memory_weight > 0.0:
+                loss = loss + args.normal_memory_weight * model.normal_memory_loss(x, y, mask=mask)
             if text_embs is not None and args.text_align_weight > 0.0:
                 loss = loss + args.text_align_weight * multilabel_mil_align_text_loss(
                     logits, aligned, multihot, text_embs, mask=mask, top_k_frac=args.top_k_frac
                 )
             if args.pseudo_label_dir and args.pseudo_weight > 0.0:
-                loss = loss + args.pseudo_weight * pseudo_label_distill_loss(
-                    logits, pseudo_y, pseudo_mask, conf_margin=args.pseudo_conf_margin
-                )
+                if pseudo_cls_weight_vec is not None:
+                    # Per-sample weight = max weight across active abnormal classes
+                    abn_mask = (multihot[:, 1:] > 0.0).to(dtype=logits.dtype)
+                    sw = (abn_mask * pseudo_cls_weight_vec[1:].unsqueeze(0)).max(dim=-1).values
+                    sw = torch.where(sw > 0.0, sw, torch.ones_like(sw))
+                    loss = loss + args.pseudo_weight * class_balanced_pseudo_distill_loss(
+                        logits, pseudo_y, pseudo_mask, sample_weights=sw, conf_margin=args.pseudo_conf_margin
+                    )
+                else:
+                    loss = loss + args.pseudo_weight * pseudo_label_distill_loss(
+                        logits, pseudo_y, pseudo_mask, conf_margin=args.pseudo_conf_margin
+                    )
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
@@ -687,6 +761,8 @@ def main(argv: list[str] | None = None) -> int:
                         "dropout": args.dropout,
                         "use_motion_delta": bool(args.use_motion_delta),
                         "use_bg_delta": bool(args.use_bg_delta),
+                        "use_accel_delta": bool(args.use_accel_delta),
+                        "num_normal_memory": int(args.num_normal_memory),
                         "num_domains": int(num_domains),
                         "num_experts": int(args.num_experts),
                         "domain_to_idx": dict(domain_to_idx),

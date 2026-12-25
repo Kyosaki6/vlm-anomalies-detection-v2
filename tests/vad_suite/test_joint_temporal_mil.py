@@ -219,3 +219,81 @@ def test_eval_video_metric_applies_default_domain_when_map_missing():
     auc_explicit = eval_video_metric(model, loader, torch.device("cpu"), 0.25, domain_to_idx={"ucf_crime": 0})
     auc_default = eval_video_metric(model, loader, torch.device("cpu"), 0.25, domain_to_idx=None)
     assert auc_default == pytest.approx(auc_explicit)
+
+
+def test_pseudo_peak_crop_preserves_native_2fps_burst_in_long_video(tmp_path):
+    from scripts.train_temporal_mil import CachedVideoDataset
+
+    cache_dir = tmp_path / "cache"
+    pseudo_dir = tmp_path / "pseudo"
+    pseudo_dir.mkdir()
+    # 600-token video with unit-norm angle encoding exact frame index and a 4-token burst at 410..413
+    theta = np.arange(600, dtype=np.float32) * (np.pi / 1200.0)
+    embs = np.zeros((600, 16), dtype=np.float32)
+    embs[:, 0] = np.cos(theta)
+    embs[:, 1] = np.sin(theta)
+    save_embeddings(embs.astype(np.float16), "fake/model", "RoadAccidents001_x264", 2.0, cache_dir)
+    pseudo = np.full(600, 0.1, dtype=np.float16)
+    pseudo[410:414] = 0.95
+    np.save(pseudo_dir / "RoadAccidents001_x264.npy", pseudo)
+
+    mpath = tmp_path / "train.csv"
+    with open(mpath, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=["video_id", "path", "dataset"])
+        w.writeheader()
+        w.writerow({"video_id": "RoadAccidents001_x264", "path": "a.mp4", "dataset": "ucf_crime"})
+
+    np.random.seed(42)
+    ds = CachedVideoDataset(
+        mpath, "fake/model", 2.0, cache_dir, max_len=256, training=True,
+        pseudo_label_dir=pseudo_dir, crop_mode="pseudo_peak",
+    )
+    hits = 0
+    for _ in range(20):
+        x, _, _, _, _, py, has_p = ds[0]
+        assert x.shape == (256, 16) and has_p is True
+        # Native-resolution contiguous slice has step == 1 everywhere
+        idxs = np.round(np.arctan2(x[:, 1].numpy(), x[:, 0].numpy()) * (1200.0 / np.pi))
+        assert np.all(np.diff(idxs) == 1.0)
+        if (py >= 0.9).sum().item() == 4:
+            hits += 1
+    assert hits >= 10
+
+
+def test_v6_train_cli_end_to_end_with_normal_memory_accel_semantic_moe(tmp_path):
+    from scripts.eval_temporal_mil import load_mil_checkpoint
+
+    cache_dir = tmp_path / "cache"
+    pseudo_dir = tmp_path / "pseudo"
+    pseudo_dir.mkdir()
+    rng = np.random.default_rng(11)
+    rows = []
+    for i in range(4):
+        for vid, cls in ((f"Normal_Videos_{i}", "Normal"), (f"Shoplifting00{i}_x264", "Shoplifting"), (f"Arson00{i}_x264", "Arson")):
+            save_embeddings(rng.standard_normal((16, 16)).astype(np.float16), "fake/model", vid, 2.0, cache_dir)
+            if cls != "Normal":
+                p = np.full(16, 0.1, dtype=np.float16)
+                p[6:10] = 0.95
+                np.save(pseudo_dir / f"{vid}.npy", p)
+            rows.append({"video_id": vid, "path": f"datasets/ucf/{cls}/{vid}.mp4", "dataset": "ucf_crime", "split": "train_kb"})
+
+    mpath = tmp_path / "ucf.csv"
+    with open(mpath, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=["video_id", "path", "dataset", "split"])
+        w.writeheader()
+        w.writerows(rows)
+
+    out_pt = tmp_path / "v6.pt"
+    rc = train_main([
+        "--model", "fake/model", "--fps", "2", "--cache-dir", str(cache_dir),
+        "--train-manifest", str(mpath), "--val-manifest", str(mpath),
+        "--use-motion-delta", "--use-accel-delta", "--num-normal-memory", "8", "--normal-memory-weight", "0.1",
+        "--num-experts", "4", "--moe-balance-weight", "0.05", "--semantic-moe-weight", "0.15",
+        "--pseudo-label-dir", str(pseudo_dir), "--pseudo-weight", "0.5", "--pseudo-class-balance",
+        "--crop-mode", "pseudo_peak", "--epochs", "2", "--batch-size", "4", "--hidden-dim", "16",
+        "--out", str(out_pt),
+    ])
+    assert rc == 0 and out_pt.is_file()
+    model, cfg = load_mil_checkpoint(out_pt, device="cpu")
+    assert cfg["use_accel_delta"] is True and cfg["num_normal_memory"] == 8
+    assert model.use_accel_delta is True and model.num_normal_memory == 8

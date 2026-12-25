@@ -140,3 +140,22 @@ def test_evaluate_temporal_mil_cli_end_to_end(tmp_path: Path):
     assert 0.0 <= payload["auc_micro"] <= 1.0
     assert payload["eval_params"]["ema_alpha"] == 0.5
     assert payload["eval_params"]["median_kernel"] == 3
+
+
+def test_normal_anchored_debias_prevents_majority_anomaly_inversion():
+    from scripts.eval_temporal_mil import normal_anchored_debias
+
+    normal_proto = np.array([[1.0, 0.0, 0.0, 0.0]], dtype=np.float32)
+    # 80% anomalous video ([0, 1, 0, 0]) + 20% normal ([1, 0, 0, 0])
+    embs = np.vstack([
+        np.tile([0.0, 1.0, 0.0, 0.0], (80, 1)),
+        np.tile([1.0, 0.0, 0.0, 0.0], (20, 1)),
+    ]).astype(np.float32)
+    out = normal_anchored_debias(embs, normal_anchor=normal_proto, beta=0.5, video_normal_frac=0.3)
+    assert out.shape == embs.shape and np.isfinite(out).all()
+    # Anomalous frames stay strongly aligned with [0, 1, 0, 0] (> 0.8), NOT zeroed/inverted!
+    assert float(out[:80, 1].mean()) > 0.8
+    # 100%-anomalous video falls back to normal_proto cleanly without inversion
+    all_abn = np.tile([0.0, 1.0, 0.0, 0.0], (20, 1)).astype(np.float32)
+    out_all = normal_anchored_debias(all_abn, normal_anchor=normal_proto, beta=0.5)
+    assert np.isfinite(out_all).all() and float(out_all[:, 1].mean()) > 0.8
