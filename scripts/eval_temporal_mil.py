@@ -86,6 +86,8 @@ def load_mil_checkpoint(
         dropout=float(cfg.get("dropout", 0.5)),
         use_motion_delta=bool(cfg.get("use_motion_delta", False)),
         use_bg_delta=bool(cfg.get("use_bg_delta", False)),
+        use_accel_delta=bool(cfg.get("use_accel_delta", False)),
+        num_normal_memory=int(cfg.get("num_normal_memory", 0)),
         num_domains=int(cfg.get("num_domains", 0)),
         num_experts=int(cfg.get("num_experts", 1)),
     ).to(device)

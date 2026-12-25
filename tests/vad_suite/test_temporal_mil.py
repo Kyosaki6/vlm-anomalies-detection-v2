@@ -341,3 +341,93 @@ def test_cached_video_dataset_loads_and_subsamples_pseudo_labels(tmp_path):
     assert bool(pseudo_mask[1].any()) is False
     assert float(pseudo_y[0, 0].item()) == pytest.approx(0.0, abs=1e-2)
     assert float(pseudo_y[0, -1].item()) == pytest.approx(1.0, abs=1e-2)
+
+
+def test_accel_delta_and_normal_memory_shapes_and_short_edge_cases(tmp_path):
+    import torch.nn.functional as F
+    from scripts.eval_temporal_mil import load_mil_checkpoint
+
+    model = TemporalMILModel(
+        in_dim=32,
+        hidden_dim=16,
+        num_layers=1,
+        num_heads=2,
+        dropout=0.0,
+        use_motion_delta=True,
+        use_accel_delta=True,
+        num_normal_memory=8,
+        num_experts=4,
+    )
+    for t_len in (1, 2, 12):
+        x = F.normalize(torch.randn(2, t_len, 32), p=2, dim=-1)
+        mask = torch.ones(2, t_len, dtype=torch.bool)
+        logits, aligned = model(x, mask=mask)
+        assert logits.shape == (2, t_len)
+        assert aligned.shape == (2, t_len, 32)
+        assert torch.isfinite(logits).all() and torch.isfinite(aligned).all()
+        mem_loss = model.normal_memory_loss(x, torch.tensor([0.0, 1.0]), mask=mask)
+        assert torch.isfinite(mem_loss) and mem_loss.ndim == 0
+
+    # Round-trip checkpoint save/load with v6 fields
+    ckpt_path = tmp_path / "v6_mil.pt"
+    torch.save(
+        {
+            "state_dict": model.state_dict(),
+            "config": {
+                "in_dim": 32,
+                "hidden_dim": 16,
+                "num_layers": 1,
+                "num_heads": 2,
+                "dropout": 0.0,
+                "use_motion_delta": True,
+                "use_accel_delta": True,
+                "num_normal_memory": 8,
+                "num_experts": 4,
+            },
+        },
+        ckpt_path,
+    )
+    loaded, _ = load_mil_checkpoint(ckpt_path, device="cpu")
+    assert loaded.use_accel_delta is True
+    assert loaded.num_normal_memory == 8
+
+
+def test_normal_memory_does_not_invert_all_anomalous_video():
+    model = TemporalMILModel(in_dim=16, hidden_dim=8, num_layers=1, num_heads=2, dropout=0.0, num_normal_memory=4)
+    with torch.no_grad():
+        model.normal_memory.zero_()
+        model.normal_memory[:, 0] = 1.0
+    x_abn = torch.zeros(1, 10, 16)
+    x_abn[:, :, 0] = -1.0
+    x_norm = torch.zeros(1, 10, 16)
+    x_norm[:, :, 0] = 1.0
+    dev_abn = model.compute_normal_memory_deviation(x_abn)
+    dev_norm = model.compute_normal_memory_deviation(x_norm)
+    assert float(dev_abn.norm(dim=-1).mean().item()) > float(dev_norm.norm(dim=-1).mean().item()) + 0.5
+
+
+def test_semantic_moe_routing_loss_and_class_balanced_pseudo_loss():
+    from vad.models.temporal_mil import class_balanced_pseudo_distill_loss, semantic_moe_routing_loss
+
+    gates = torch.tensor(
+        [[[0.9, 0.05, 0.03, 0.02]] * 6, [[0.02, 0.9, 0.05, 0.03]] * 6],
+        dtype=torch.float32,
+        requires_grad=True,
+    )
+    names = ["Normal", "Fighting", "Shoplifting", "Arson", "RoadAccidents"]
+    mh = torch.tensor([[0, 1, 0, 0, 0], [0, 0, 1, 0, 0]], dtype=torch.float32)
+    loss_good = semantic_moe_routing_loss(gates, mh, names)
+    loss_bad = semantic_moe_routing_loss(gates.flip(0), mh, names)
+    assert float(loss_good.item()) < float(loss_bad.item())
+    loss_good.backward()
+    assert gates.grad is not None and torch.isfinite(gates.grad).all()
+
+    logits = torch.tensor([[1.5, -1.5, 0.0, 1.5], [-1.5, 1.5, 0.0, -1.5]], requires_grad=True)
+    pseudo = torch.tensor([[0.95, 0.05, 0.5, 0.95], [0.95, 0.05, 0.5, 0.95]])
+    pmask = torch.ones(2, 4, dtype=torch.bool)
+    sw = torch.tensor([1.0, 4.0])
+    l_bal = class_balanced_pseudo_distill_loss(logits, pseudo, pmask, sample_weights=sw, conf_margin=0.2)
+    l_unif = class_balanced_pseudo_distill_loss(logits, pseudo, pmask, sample_weights=None, conf_margin=0.2)
+    assert torch.isfinite(l_bal) and float(l_bal.item()) > float(l_unif.item())
+    l_bal.backward()
+    assert logits.grad is not None and torch.isfinite(logits.grad).all()

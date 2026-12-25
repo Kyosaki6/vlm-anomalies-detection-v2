@@ -10,9 +10,32 @@ Operates on frozen SigLIP 2-SO400M snippet embeddings (T, D):
 """
 from __future__ import annotations
 
+from typing import Sequence
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+SEMANTIC_REGIME_MAP: dict[str, int] = {
+    # Regime 0: Violent / High-Motion
+    "Fighting": 0,
+    "Assault": 0,
+    "Abuse": 0,
+    "Riot": 0,
+    "Shooting": 0,
+    "Robbery": 0,
+    # Regime 1: Covert / Property
+    "Shoplifting": 1,
+    "Stealing": 1,
+    "Burglary": 1,
+    "Vandalism": 1,
+    # Regime 2: Hazard / Flash
+    "Arson": 2,
+    "Explosion": 2,
+    # Regime 3: Kinematic Burst / Prolonged
+    "RoadAccidents": 3,
+    "Arrest": 3,
+}
 
 
 class LocalGlobalTemporalBlock(nn.Module):
@@ -60,16 +83,22 @@ class TemporalMILModel(nn.Module):
         dropout: float = 0.5,
         use_motion_delta: bool = False,
         use_bg_delta: bool = False,
+        use_accel_delta: bool = False,
+        num_normal_memory: int = 0,
         num_domains: int = 0,
         num_experts: int = 1,
     ):
         super().__init__()
         if int(num_experts) < 1:
             raise ValueError(f"num_experts must be >= 1, got {num_experts}")
+        if int(num_normal_memory) < 0:
+            raise ValueError(f"num_normal_memory must be >= 0, got {num_normal_memory}")
         self.in_dim = in_dim
         self.hidden_dim = hidden_dim
         self.use_motion_delta = bool(use_motion_delta)
         self.use_bg_delta = bool(use_bg_delta)
+        self.use_accel_delta = bool(use_accel_delta)
+        self.num_normal_memory = int(num_normal_memory)
         self.num_domains = int(num_domains)
         self.num_experts = int(num_experts)
         self._last_moe_gates: torch.Tensor | None = None
@@ -103,6 +132,32 @@ class TemporalMILModel(nn.Module):
         else:
             self.bg_proj = None
             self.bg_gate = None
+
+        if self.use_accel_delta:
+            self.accel_proj = nn.Sequential(
+                nn.Linear(in_dim, hidden_dim),
+                nn.LayerNorm(hidden_dim),
+                nn.GELU(),
+                nn.Dropout(dropout),
+            )
+            self.accel_gate = nn.Parameter(torch.tensor(0.15))
+        else:
+            self.accel_proj = None
+            self.accel_gate = None
+
+        if self.num_normal_memory > 0:
+            self.normal_memory = nn.Parameter(F.normalize(torch.randn(self.num_normal_memory, in_dim), p=2, dim=-1))
+            self.mem_proj = nn.Sequential(
+                nn.Linear(in_dim, hidden_dim),
+                nn.LayerNorm(hidden_dim),
+                nn.GELU(),
+                nn.Dropout(dropout),
+            )
+            self.mem_gate = nn.Parameter(torch.tensor(0.2))
+        else:
+            self.normal_memory = None
+            self.mem_proj = None
+            self.mem_gate = None
 
         self.blocks = nn.ModuleList(
             [LocalGlobalTemporalBlock(hidden_dim, num_heads=num_heads, dropout=dropout) for _ in range(num_layers)]
@@ -182,6 +237,23 @@ class TemporalMILModel(nn.Module):
                 bg = x.mean(dim=1, keepdim=True)
                 bg_diff = x - bg
                 h = h + self.bg_gate * self.bg_proj(bg_diff)
+        if self.use_accel_delta and self.accel_proj is not None and self.accel_gate is not None:
+            accel = torch.zeros_like(x)
+            if x.shape[1] > 2:
+                accel[:, 1:-1] = x[:, 2:] - 2.0 * x[:, 1:-1] + x[:, :-2]
+            if mask is not None:
+                w = mask.unsqueeze(-1).to(dtype=x.dtype)
+                accel = accel * w
+                h = (h + self.accel_gate * self.accel_proj(accel)) * w
+            else:
+                h = h + self.accel_gate * self.accel_proj(accel)
+        if self.num_normal_memory > 0 and self.normal_memory is not None and self.mem_proj is not None and self.mem_gate is not None:
+            mem_dev = self.compute_normal_memory_deviation(x)
+            if mask is not None:
+                w = mask.unsqueeze(-1).to(dtype=x.dtype)
+                h = (h + self.mem_gate * self.mem_proj(mem_dev * w)) * w
+            else:
+                h = h + self.mem_gate * self.mem_proj(mem_dev)
         for blk in self.blocks:
             h = blk(h, key_padding_mask=key_padding_mask)
         h_cls = h
@@ -205,6 +277,59 @@ class TemporalMILModel(nn.Module):
             logits = self.c_head(h_cls).squeeze(-1)
         aligned = F.normalize(x + self.a_gate * self.a_head(h), p=2, dim=-1)
         return logits, aligned
+
+    def compute_normal_memory_deviation(self, x: torch.Tensor, temperature: float = 0.1) -> torch.Tensor:
+        """Compute deviation (x - normal_recon) against learned normal memory prototypes (UR-DMU style)."""
+        if self.normal_memory is None:
+            raise RuntimeError("compute_normal_memory_deviation called with num_normal_memory=0")
+        m = F.normalize(self.normal_memory, p=2, dim=-1)
+        x_unit = F.normalize(x, p=2, dim=-1)
+        attn = F.softmax((x_unit @ m.T) / float(temperature), dim=-1)
+        recon = attn @ m
+        return x_unit - recon
+
+    def normal_memory_loss(
+        self,
+        x: torch.Tensor,
+        labels: torch.Tensor,
+        mask: torch.Tensor | None = None,
+        temperature: float = 0.1,
+        margin: float = 0.3,
+        diversity_weight: float = 0.05,
+    ) -> torch.Tensor:
+        """UR-DMU normal memory loss: reconstruct normal videos closely, push abnormal peaks away."""
+        if self.normal_memory is None:
+            return x.sum() * 0.0
+        m = F.normalize(self.normal_memory, p=2, dim=-1)
+        x_unit = F.normalize(x, p=2, dim=-1)
+        attn = F.softmax((x_unit @ m.T) / float(temperature), dim=-1)
+        recon = F.normalize(attn @ m, p=2, dim=-1)
+        cos_sim = (x_unit * recon).sum(dim=-1)  # (B, T)
+
+        norm_terms: list[torch.Tensor] = []
+        abn_terms: list[torch.Tensor] = []
+        for i in range(x.shape[0]):
+            ci = cos_sim[i, mask[i]] if mask is not None else cos_sim[i]
+            if ci.numel() == 0:
+                continue
+            if float(labels[i].item()) < 0.5:
+                norm_terms.append((1.0 - ci).mean())
+            else:
+                k = max(1, int(round(ci.numel() * 0.1)))
+                # Lowest-similarity tokens (most anomalous) should stay below `margin`
+                low_vals, _ = torch.topk(ci, k=k, largest=False)
+                abn_terms.append(F.relu(low_vals - float(margin)).mean())
+
+        loss = x.new_tensor(0.0)
+        if norm_terms:
+            loss = loss + torch.stack(norm_terms).mean()
+        if abn_terms:
+            loss = loss + 0.5 * torch.stack(abn_terms).mean()
+        if m.shape[0] > 1 and diversity_weight > 0.0:
+            gram = m @ m.T
+            eye = torch.eye(m.shape[0], device=m.device, dtype=m.dtype)
+            loss = loss + float(diversity_weight) * ((gram - eye) ** 2).mean()
+        return loss
 
 
 def moe_load_balance_loss(
@@ -419,3 +544,83 @@ def pseudo_label_distill_loss(
         return logits.sum() * 0.0
     targets = pseudo_targets[active].to(dtype=logits.dtype).clamp(0.0, 1.0)
     return F.binary_cross_entropy_with_logits(logits[active], targets)
+
+
+def semantic_moe_routing_loss(
+    gates: torch.Tensor,
+    class_multihot: torch.Tensor,
+    class_names: Sequence[str],
+    mask: torch.Tensor | None = None,
+    logits: torch.Tensor | None = None,
+    top_k_frac: float = 0.25,
+) -> torch.Tensor:
+    """Weakly guide 4-expert MoE router into 4 semantic anomaly regimes on train_kb (training only)."""
+    if gates.ndim != 3:
+        raise ValueError(f"Expected 3-D gates (B, T, E), got shape {tuple(gates.shape)}")
+    num_experts = int(gates.shape[-1])
+    if num_experts != 4:
+        return gates.sum() * 0.0
+
+    regime_by_idx = [SEMANTIC_REGIME_MAP.get(str(c), -1) for c in class_names]
+    losses: list[torch.Tensor] = []
+    eps = 1e-6
+
+    for i in range(gates.shape[0]):
+        active_cls = torch.nonzero(class_multihot[i] > 0.0, as_tuple=False).reshape(-1).tolist()
+        regimes = sorted({regime_by_idx[c] for c in active_cls if 0 <= c < len(regime_by_idx) and regime_by_idx[c] >= 0})
+        if not regimes:
+            continue
+        gi = gates[i, mask[i]] if mask is not None else gates[i]
+        if gi.shape[0] == 0:
+            continue
+        if logits is not None:
+            li = logits[i, mask[i]] if mask is not None else logits[i]
+            k = max(1, int(round(li.numel() * float(top_k_frac))))
+            _, top_idx = torch.topk(li, k=k)
+            pooled = gi[top_idx].mean(dim=0)
+        else:
+            pooled = gi.mean(dim=0)
+        target = gates.new_zeros(num_experts)
+        for r in regimes:
+            target[r] = 1.0 / float(len(regimes))
+        log_p = torch.log(pooled.clamp_min(eps))
+        losses.append(-(target * log_p).sum())
+
+    if not losses:
+        return gates.sum() * 0.0
+    return torch.stack(losses).mean()
+
+
+def class_balanced_pseudo_distill_loss(
+    logits: torch.Tensor,
+    pseudo_targets: torch.Tensor,
+    pseudo_mask: torch.Tensor,
+    sample_weights: torch.Tensor | None = None,
+    conf_margin: float = 0.2,
+) -> torch.Tensor:
+    """Per-sample class-weighted confidence-masked BCE distillation loss."""
+    if not (isinstance(conf_margin, (int, float)) and torch.isfinite(torch.tensor(float(conf_margin)))):
+        raise ValueError(f"conf_margin must be finite, got {conf_margin}")
+    if conf_margin < 0.0 or conf_margin >= 0.5:
+        raise ValueError(f"conf_margin must be in [0, 0.5), got {conf_margin}")
+    if logits.shape != pseudo_targets.shape or logits.shape != pseudo_mask.shape:
+        raise ValueError(
+            f"Shape mismatch: logits={tuple(logits.shape)}, "
+            f"pseudo_targets={tuple(pseudo_targets.shape)}, pseudo_mask={tuple(pseudo_mask.shape)}"
+        )
+    if sample_weights is None:
+        return pseudo_label_distill_loss(logits, pseudo_targets, pseudo_mask, conf_margin=conf_margin)
+    if sample_weights.ndim != 1 or sample_weights.shape[0] != logits.shape[0]:
+        raise ValueError(f"sample_weights must have shape ({logits.shape[0]},), got {tuple(sample_weights.shape)}")
+
+    active = pseudo_mask.bool() & ((pseudo_targets - 0.5).abs() >= float(conf_margin))
+    if not bool(active.any().item()):
+        return logits.sum() * 0.0
+
+    per_tok = F.binary_cross_entropy_with_logits(
+        logits, pseudo_targets.to(dtype=logits.dtype).clamp(0.0, 1.0), reduction="none"
+    )
+    sw = sample_weights.to(device=logits.device, dtype=logits.dtype).clamp_min(0.0).unsqueeze(1)
+    weights = active.to(dtype=logits.dtype) * sw
+    denom = weights.sum().clamp_min(1e-8)
+    return (per_tok * weights).sum() / denom
