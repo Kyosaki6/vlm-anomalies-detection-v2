@@ -229,3 +229,53 @@ def test_merge_verdict_caches_modes_and_validation(tmp_path: Path):
     )
     with pytest.raises(ValueError, match="Invalid p_vlm"):
         merge_verdict_caches([c1, bad], mode="max")
+
+
+def test_mine_rag_kb_uses_vlm_pseudo_labels_to_localize_clean_anomaly_peaks(tmp_path: Path):
+    from scripts.mine_rag_kb import mine_rag_knowledge_base
+
+    model, ckpt, _, _, _, _, _, _ = _setup_mini_pipeline(tmp_path, dim=16)
+    cache_dir = tmp_path / "mine_cache"
+    pseudo_dir = tmp_path / "mine_pseudo"
+    pseudo_dir.mkdir()
+
+    # 40 snippets @ 2fps = 20s video. True anomaly is at 14s..18s (indices 28..35)
+    e_abn = np.zeros((40, 16), dtype=np.float32)
+    e_abn[:28, 1] = 1.0
+    e_abn[28:36, 0] = 1.0
+    e_abn[36:, 1] = 1.0
+    save_embeddings(e_abn, "fake/siglip2", "Shoplifting001_x264", 2.0, cache_dir)
+    pseudo = np.full(40, 0.05, dtype=np.float16)
+    pseudo[28:36] = 0.96
+    np.save(pseudo_dir / "Shoplifting001_x264.npy", pseudo)
+
+    e_norm = np.zeros((40, 16), dtype=np.float32)
+    e_norm[:, 1] = 1.0
+    save_embeddings(e_norm, "fake/siglip2", "Normal_Videos001_x264", 2.0, cache_dir)
+
+    kb_csv = tmp_path / "train_kb.csv"
+    with open(kb_csv, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=["video_id", "path", "dataset"])
+        w.writeheader()
+        w.writerow({"video_id": "Shoplifting001_x264", "path": "Shoplifting/a.mp4", "dataset": "ucf_crime"})
+        w.writerow({"video_id": "Normal_Videos001_x264", "path": "Normal/n.mp4", "dataset": "ucf_crime"})
+
+    out_rag = tmp_path / "rag_v6"
+    store = mine_rag_knowledge_base(
+        checkpoint_path=ckpt,
+        train_kb_manifest=kb_csv,
+        out_dir=out_rag,
+        cache_dir=cache_dir,
+        max_peaks_per_video=1,
+        window_s=4.0,
+        n_normal_clusters=4,
+        n_hard_normals=2,
+        pseudo_label_dir=pseudo_dir,
+        pseudo_blend=0.85,
+        device="cpu",
+    )
+    assert len(store.records) == 1
+    rec = store.records[0]
+    assert rec.class_label == "Shoplifting"
+    # Peak window must land around 14s..18s where VLM pseudo-label is 0.96
+    assert 12.0 <= rec.t_start <= 16.5 and rec.t_end >= 16.0

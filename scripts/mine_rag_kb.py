@@ -87,6 +87,9 @@ def mine_rag_knowledge_base(
     n_normal_clusters: int = 4096,
     n_hard_normals: int = 1000,
     use_aligned_embeddings: bool = True,
+    pseudo_label_dir: str | Path | None = None,
+    min_pseudo_score: float = 0.75,
+    pseudo_blend: float = 0.7,
     device: str | None = None,
     seed: int = 42,
 ) -> MultimodalRAGStore:
@@ -98,6 +101,10 @@ def mine_rag_knowledge_base(
     fps = sample_fps if sample_fps is not None else float(ckpt_cfg.get("fps", 2.0))
     beta_default = debias_beta if debias_beta is not None else float(ckpt_cfg.get("debias_beta", 0.5))
     beta_by_ds = ckpt_cfg.get("debias_beta_by_dataset", {})
+    dom_map = ckpt_cfg.get("domain_to_idx", {})
+    pseudo_dir_path = Path(pseudo_label_dir) if pseudo_label_dir is not None else None
+    if not (0.0 <= float(pseudo_blend) <= 1.0):
+        raise ValueError(f"pseudo_blend must be in [0, 1], got {pseudo_blend}")
 
     forbidden: set[str] = set()
     for tp in _split_csv_paths(test_manifest):
@@ -130,8 +137,9 @@ def mine_rag_knowledge_base(
             continue
 
         raw_embs = load_embeddings(mid, vid, fps, cache_dir).astype(np.float32)
+        dom_id = int(dom_map.get(dataset, 0)) if getattr(model, "num_domains", 0) > 0 else None
         probs, aligned = score_embeddings_mil(
-            model, raw_embs, device=dev, debias_beta=beta, return_aligned=True
+            model, raw_embs, device=dev, debias_beta=beta, return_aligned=True, domain_id=dom_id
         )
         feat = aligned if use_aligned_embeddings else l2_normalize(raw_embs)
 
@@ -142,15 +150,25 @@ def mine_rag_knowledge_base(
         else:
             n_abn_videos += 1
             cls_label = _infer_class_label(vid, row.get("path", ""), dataset, row.get("labels", ""))
+            mine_scores = probs
+            eff_min_peak = min_peak_score
+            if pseudo_dir_path is not None and float(pseudo_blend) > 0.0:
+                p_file = pseudo_dir_path / f"{vid}.npy"
+                if p_file.is_file():
+                    p_arr = np.load(p_file).astype(np.float64)
+                    if p_arr.ndim == 1 and len(p_arr) == len(probs) and np.isfinite(p_arr).all():
+                        p_arr = np.clip(p_arr, 0.0, 1.0)
+                        mine_scores = (1.0 - float(pseudo_blend)) * probs + float(pseudo_blend) * p_arr
+                        eff_min_peak = min(min_peak_score, float(min_pseudo_score) * float(pseudo_blend))
             peaks = mine_peak_windows(
-                probs, sample_fps=fps, max_peaks=max_peaks_per_video,
-                window_s=window_s, min_score=min_peak_score,
+                mine_scores, sample_fps=fps, max_peaks=max_peaks_per_video,
+                window_s=window_s, min_score=eff_min_peak,
             )
             # Always keep at least the single top peak for every anomalous train_kb video
             if not peaks:
-                peaks = mine_peak_windows(probs, sample_fps=fps, max_peaks=1, window_s=window_s, min_score=0.0)
+                peaks = mine_peak_windows(mine_scores, sample_fps=fps, max_peaks=1, window_s=window_s, min_score=0.0)
             for k_idx, (s_idx, e_idx, peak_score) in enumerate(peaks):
-                weights = np.maximum(probs[s_idx:e_idx], 1e-4)
+                weights = np.maximum(mine_scores[s_idx:e_idx], 1e-4)
                 pooled = np.average(feat[s_idx:e_idx], axis=0, weights=weights).astype(np.float32)
                 pooled = l2_normalize(pooled)[0]
                 emb_idx = len(abn_embs)
@@ -240,6 +258,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--n-normal-clusters", type=int, default=4096)
     p.add_argument("--n-hard-normals", type=int, default=1000)
     p.add_argument("--raw-embeddings", action="store_true", help="Use raw SigLIP embeddings instead of A-Branch aligned")
+    p.add_argument("--pseudo-label-dir", default=None, help="Optional dir of train_kb VLM pseudo-labels for clean snippet mining")
+    p.add_argument("--min-pseudo-score", type=float, default=0.75)
+    p.add_argument("--pseudo-blend", type=float, default=0.7)
     p.add_argument("--device", default=None)
     p.add_argument("--seed", type=int, default=42)
     args = p.parse_args(argv)
@@ -259,6 +280,9 @@ def main(argv: list[str] | None = None) -> int:
         n_normal_clusters=args.n_normal_clusters,
         n_hard_normals=args.n_hard_normals,
         use_aligned_embeddings=not args.raw_embeddings,
+        pseudo_label_dir=args.pseudo_label_dir,
+        min_pseudo_score=args.min_pseudo_score,
+        pseudo_blend=args.pseudo_blend,
         device=args.device,
         seed=args.seed,
     )
