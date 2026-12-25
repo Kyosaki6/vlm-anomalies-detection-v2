@@ -78,7 +78,7 @@
   - `class_balanced_pseudo_distill_loss(logits: torch.Tensor, pseudo_targets: torch.Tensor, pseudo_mask: torch.Tensor, sample_weights: torch.Tensor | None = None, conf_margin: float = 0.2) -> torch.Tensor`
   - Updated `load_mil_checkpoint` in `scripts/eval_temporal_mil.py` reading `use_accel_delta` (default `False`) and `num_normal_memory` (default `0`).
 
-- [ ] **Step 1: Write failing tests in `tests/vad_suite/test_temporal_mil.py`**
+- [x] **Step 1: Write failing tests in `tests/vad_suite/test_temporal_mil.py`**
 
 ```python
 def test_accel_delta_and_normal_memory_shapes_and_short_edge_cases():
@@ -128,12 +128,12 @@ def test_semantic_moe_routing_loss_and_class_balanced_pseudo_loss():
     assert torch.isfinite(l_bal) and l_bal > 0.0
 ```
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `python3 -m pytest tests/vad_suite/test_temporal_mil.py -k "accel_delta or normal_memory or semantic_moe" -v`  
 Expected: FAIL (`TypeError: unexpected keyword argument 'use_accel_delta'` / `ImportError`).
 
-- [ ] **Step 3: Implement in `vad/models/temporal_mil.py` and `scripts/eval_temporal_mil.py`**
+- [x] **Step 3: Implement in `vad/models/temporal_mil.py` and `scripts/eval_temporal_mil.py`**
 
   - In `TemporalMILModel.__init__`:
     - Add `use_accel_delta: bool = False`: creates `self.accel_proj` (`Linear(in_dim, hidden_dim) + LayerNorm + GELU + Dropout`) + `self.accel_gate = nn.Parameter(torch.tensor(0.15))`. In `forward`, compute `accel = zeros_like(x)`; for `T > 2`, `accel[:, 1:-1] = x[:, 2:] - 2.0 * x[:, 1:-1] + x[:, :-2]`, and fuse `h = h + self.accel_gate * self.accel_proj(accel)`.
@@ -149,12 +149,12 @@ Expected: FAIL (`TypeError: unexpected keyword argument 'use_accel_delta'` / `Im
   - Implement `class_balanced_pseudo_distill_loss(...)`: per-sample confidence-masked BCE weighted by `sample_weights` (defaults to uniform `1.0`, so `sample_weights=None` reduces identically to `pseudo_label_distill_loss`).
   - Update `load_mil_checkpoint` in `scripts/eval_temporal_mil.py` to read `use_accel_delta` and `num_normal_memory` from `cfg` with defaults `False` and `0`.
 
-- [ ] **Step 4: Run tests to verify GREEN**
+- [x] **Step 4: Run tests to verify GREEN**
 
 Run: `python3 -m pytest tests/vad_suite/test_temporal_mil.py tests/vad_suite/test_eval_temporal_mil.py -v`  
 Expected: PASS (all existing + new tests green, backward-compatible with legacy checkpoints).
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add vad/models/temporal_mil.py scripts/eval_temporal_mil.py tests/vad_suite/test_temporal_mil.py
@@ -179,7 +179,7 @@ git commit -m "feat(mil): add normal-anchored memory, 2nd-order accel delta, sem
   - CLI flags in `scripts/train_temporal_mil.py`: `--use-accel-delta`, `--num-normal-memory`, `--normal-memory-weight`, `--semantic-moe-weight`, `--crop-mode`, `--pseudo-class-balance`
   - `normal_anchored_debias(embs: np.ndarray, normal_anchor: np.ndarray | None, beta: float = 0.5, video_normal_frac: float = 0.3) -> np.ndarray` in `scripts/eval_temporal_mil.py` (when `normal_anchor` prototypes `(M, D)` are provided, estimates background from the `video_normal_frac` frames closest to `normal_anchor`, falling back to nearest `normal_anchor` prototype if all frames are distant!).
 
-- [ ] **Step 1: Write failing tests in `tests/vad_suite/test_joint_temporal_mil.py` and `tests/vad_suite/test_eval_temporal_mil.py`**
+- [x] **Step 1: Write failing tests in `tests/vad_suite/test_joint_temporal_mil.py` and `tests/vad_suite/test_eval_temporal_mil.py`**
 
 ```python
 def test_pseudo_peak_crop_preserves_native_2fps_burst_in_long_video(tmp_path):
@@ -197,12 +197,12 @@ def test_normal_anchored_debias_prevents_majority_anomaly_inversion():
     assert np.isfinite(out).all()
 ```
 
-- [ ] **Step 2: Run tests to verify RED**
+- [x] **Step 2: Run tests to verify RED**
 
 Run: `python3 -m pytest tests/vad_suite/test_joint_temporal_mil.py tests/vad_suite/test_eval_temporal_mil.py -k "pseudo_peak or normal_anchored_debias" -v`  
 Expected: FAIL.
 
-- [ ] **Step 3: Implement in `scripts/train_temporal_mil.py` and `scripts/eval_temporal_mil.py`**
+- [x] **Step 3: Implement in `scripts/train_temporal_mil.py` and `scripts/eval_temporal_mil.py`**
 
   - In `CachedVideoDataset.__getitem__`: when `crop_mode == "pseudo_peak"` and `self.training` and `n > self.max_len`:
     - If `has_pseudo` and `(pseudo_arr >= 0.7).any()`: with prob `0.75`, center a **contiguous native-resolution slice** `[s, s + max_len]` around a random confident peak index (jittered by `±max_len // 4`); with prob `0.25`, take a random contiguous slice (hard negative context).
@@ -211,12 +211,12 @@ Expected: FAIL.
   - In training loop: compute per-sample inverse-frequency `pseudo_sample_weights` when `--pseudo-class-balance` is set, add `normal_memory_weight * model.normal_memory_loss(...)` when `num_normal_memory > 0`, and add `semantic_moe_weight * semantic_moe_routing_loss(...)` when `num_experts == 4` and `semantic_moe_weight > 0`. Save `use_accel_delta` and `num_normal_memory` into `ckpt["config"]`.
   - In `scripts/eval_temporal_mil.py`: implement `normal_anchored_debias(...)` and allow `score_embeddings_mil` to use `model.normal_memory` automatically when `debias_beta == 0.0` (since the model handles normal-anchored deviation internally) or via `--normal-anchor-debias` for legacy checkpoints.
 
-- [ ] **Step 4: Run tests to verify GREEN**
+- [x] **Step 4: Run tests to verify GREEN**
 
 Run: `python3 -m pytest tests/vad_suite/test_joint_temporal_mil.py tests/vad_suite/test_eval_temporal_mil.py -v`  
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add scripts/train_temporal_mil.py scripts/eval_temporal_mil.py tests/vad_suite/test_joint_temporal_mil.py tests/vad_suite/test_eval_temporal_mil.py
@@ -240,7 +240,7 @@ git commit -m "feat(train): add native-2fps pseudo_peak crops, normal-anchored d
   - `calibrate_within_video_pseudo_scores(raw_scores: np.ndarray, baseline_q: float = 0.25, gain: float = 2.0) -> np.ndarray`: computes logit contrast against the video's own `baseline_q` quantile clip (only when `len(raw_scores) >= 3` and `max(raw_scores) >= 0.20` so genuinely dead videos aren't hallucinated) and maps cleanly back into `[0, 1]`.
   - CLI flags: `--class-conditioned`, `--sop-yaml`, `--relative-norm`, plus full `xd_violence` manifest support (`--classes RoadAccidents,Shooting,Abuse` matches XD `B6`, `B2`, `B5` via `parse_xd_filename_labels`).
 
-- [ ] **Step 1: Write failing tests in `tests/vad_suite/test_generate_train_pseudo_labels.py`**
+- [x] **Step 1: Write failing tests in `tests/vad_suite/test_generate_train_pseudo_labels.py`**
 
 ```python
 def test_class_conditioned_prompt_injects_sop_cues_and_rejects_normal():
@@ -270,24 +270,24 @@ def test_within_video_relative_calibration_sharpens_subtle_peaks_safely():
     assert float(calibrate_within_video_pseudo_scores(flat).max()) < 0.5
 ```
 
-- [ ] **Step 2: Run tests to verify RED**
+- [x] **Step 2: Run tests to verify RED**
 
 Run: `python3 -m pytest tests/vad_suite/test_generate_train_pseudo_labels.py -k "class_conditioned or xd_violence or relative_calibration" -v`  
 Expected: FAIL.
 
-- [ ] **Step 3: Implement in `scripts/generate_train_pseudo_labels.py`**
+- [x] **Step 3: Implement in `scripts/generate_train_pseudo_labels.py`**
 
   - Add `infer_video_classes(row) -> list[str]` handling both UCF prefixes and XD `labels` column / `parse_xd_filename_labels`. Update `filter_rows_by_classes` to match if ANY active class is in `wanted` (skipping pure `Normal`).
   - Implement `build_class_conditioned_prompt` reading `configs/graphrag_sop.yaml` (`utf-8-sig`) and building a focused temporal-localization Yes/No prompt telling Qwen3-VL the known training-video event type(s), visual cues, and normal-activity differentiator.
   - Implement `calibrate_within_video_pseudo_scores` in logit space (`logit(p) - quantile(logit(p), baseline_q)` scaled by `gain` with safe clamping to `[1e-4, 1 - 1e-4]`).
   - Ensure `assert_no_manifest_overlap` STILL runs unconditionally before any scoring when `--class-conditioned` is enabled, and log `"mode": "class_conditioned"` in the resumable verdict JSONL so old blind caches never mix silently with class-conditioned caches!
 
-- [ ] **Step 4: Run tests to verify GREEN**
+- [x] **Step 4: Run tests to verify GREEN**
 
 Run: `python3 -m pytest tests/vad_suite/test_generate_train_pseudo_labels.py -v`  
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add scripts/generate_train_pseudo_labels.py tests/vad_suite/test_generate_train_pseudo_labels.py
@@ -310,7 +310,7 @@ git commit -m "feat(train): add class-conditioned SOP teacher and relative calib
   - `mine_rag_knowledge_base(..., pseudo_label_dir: str | Path | None = None, min_pseudo_score: float = 0.75, pseudo_blend: float = 0.7)`
   - CLI flags in `scripts/mine_rag_kb.py`: `--pseudo-label-dir`, `--min-pseudo-score`, `--pseudo-blend`.
 
-- [ ] **Step 1: Write failing test in `tests/vad_suite/test_c2_c3_scripts.py`**
+- [x] **Step 1: Write failing test in `tests/vad_suite/test_c2_c3_scripts.py`**
 
 ```python
 def test_mine_rag_kb_uses_vlm_pseudo_labels_to_localize_clean_anomaly_peaks(tmp_path):
@@ -319,23 +319,23 @@ def test_mine_rag_kb_uses_vlm_pseudo_labels_to_localize_clean_anomaly_peaks(tmp_
     ...
 ```
 
-- [ ] **Step 2: Run test to verify RED**
+- [x] **Step 2: Run test to verify RED**
 
 Run: `python3 -m pytest tests/vad_suite/test_c2_c3_scripts.py -k "vlm_pseudo_labels" -v`  
 Expected: FAIL.
 
-- [ ] **Step 3: Implement in `scripts/mine_rag_kb.py`**
+- [x] **Step 3: Implement in `scripts/mine_rag_kb.py`**
 
   - When `pseudo_label_dir` is provided and `<vid>.npy` exists with matching length `T` and finite `[0, 1]` values: blend `mine_scores = (1.0 - pseudo_blend) * probs + pseudo_blend * pseudo_arr` before calling `mine_peak_windows(mine_scores, ...)` and pooling `feat[s_idx:e_idx]` weighted by `mine_scores`.
   - Also pass `domain_id` cleanly (`0` for `ucf_crime`, `1` for `xd_violence` if `num_domains > 0`) and `debias_beta=0.0` when checkpoint has `num_normal_memory > 0`.
   - Keep strict `forbidden` test-manifest overlap check intact.
 
-- [ ] **Step 4: Run tests to verify GREEN**
+- [x] **Step 4: Run tests to verify GREEN**
 
 Run: `python3 -m pytest tests/vad_suite/test_c2_c3_scripts.py tests/vad_suite/test_rag_store.py -v`  
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add scripts/mine_rag_kb.py tests/vad_suite/test_c2_c3_scripts.py
@@ -363,7 +363,7 @@ git commit -m "feat(rag): mine VLM-verified pseudo-labeled A-branch key-snippets
   - `pick_baseline_normal_timestamp(snippet_scores: np.ndarray, sample_fps: float, clip_start_s: float, clip_end_s: float) -> float | None` (returns timestamp of lowest-scoring snippet outside `[clip_start_s - 2, clip_end_s + 2]`, or `None` if clip covers entire video).
   - `Qwen3SoftVerifier.score_clip(..., has_baseline_frame: bool = False)` and CLI flags `--motion-roi-zoom`, `--low-light-clahe`, `--baseline-normal-frame` in `scripts/eval_c3_soft_vlm.py`.
 
-- [ ] **Step 1: Write failing tests in `tests/vad_suite/test_visual_prompt.py`**
+- [x] **Step 1: Write failing tests in `tests/vad_suite/test_visual_prompt.py`**
 
 ```python
 def test_find_motion_roi_box_localizes_small_moving_patch_and_handles_static():
@@ -400,23 +400,23 @@ def test_make_dual_view_and_baseline_timestamp():
     assert ts == pytest.approx(0.5) or ts == pytest.approx(6.5)
 ```
 
-- [ ] **Step 2: Run test to verify RED**
+- [x] **Step 2: Run test to verify RED**
 
 Run: `python3 -m pytest tests/vad_suite/test_visual_prompt.py -v`  
 Expected: FAIL (`ModuleNotFoundError: No module named 'vad.verify.visual_prompt'`).
 
-- [ ] **Step 3: Implement `vad/verify/visual_prompt.py` and wire into `vad/verify/qwen3_soft.py` + `scripts/eval_c3_soft_vlm.py`**
+- [x] **Step 3: Implement `vad/verify/visual_prompt.py` and wire into `vad/verify/qwen3_soft.py` + `scripts/eval_c3_soft_vlm.py`**
 
   - Implement the 4 pure functions in `vad/verify/visual_prompt.py` using OpenCV/PIL/NumPy. Convert non-RGB frames via `.convert("RGB")`.
   - In `Qwen3SoftVerifier`: accept optional `has_baseline_frame: bool = False` in `score_clip` / `score_clip_decomposed` — when `True`, prepend a single line to the user prompt: `"Note: Image 1 is the normal baseline view of this same camera; Images 2..N are the chronological candidate event (with full context + zoomed motion ROI if side-by-side). Judge whether a real anomalous change occurs relative to Image 1."`
   - In `scripts/eval_c3_soft_vlm.py`: add opt-in CLI flags `--motion-roi-zoom`, `--low-light-clahe`, `--baseline-normal-frame` (all default `False` for 100% backward compatibility). Apply CLAHE → Motion-ROI Dual-View → optional baseline prepend right before calling `verifier.score_clip(...)`.
 
-- [ ] **Step 4: Run tests to verify GREEN**
+- [x] **Step 4: Run tests to verify GREEN**
 
 Run: `python3 -m pytest tests/vad_suite/test_visual_prompt.py tests/vad_suite/test_qwen3_soft.py tests/vad_suite/test_c2_c3_scripts.py -v`  
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add vad/verify/visual_prompt.py vad/verify/qwen3_soft.py scripts/eval_c3_soft_vlm.py tests/vad_suite/test_visual_prompt.py tests/vad_suite/test_qwen3_soft.py
@@ -442,7 +442,7 @@ git commit -m "feat(vlm): add motion-ROI 2x dual-view zoom, low-light CLAHE, and
   - `Qwen3SoftVerifier(..., vera_priors: dict[str, float] | None = None)`: inside `score_clip_decomposed`, adjusts each question's logit difference `(ly - ln) - prior_offset(q)` before sigmoid & `max`/`noisy_or` aggregation (unknown keys default to `0.0`).
   - `scripts/calibrate_vera_priors.py --val-manifest manifests/ucf_val_tune.csv --forbidden-manifests manifests/ucf_test.csv,manifests/xd_test.csv --out configs/vera_priors.json`.
 
-- [ ] **Step 1: Write failing tests in `tests/vad_suite/test_qwen3_soft.py` and `tests/vad_suite/test_prompt_domain.py`**
+- [x] **Step 1: Write failing tests in `tests/vad_suite/test_qwen3_soft.py` and `tests/vad_suite/test_prompt_domain.py`**
 
 ```python
 def test_vera_prior_subtraction_suppresses_biased_question_safely():
@@ -457,23 +457,23 @@ def test_calibrate_vera_priors_blocks_test_manifest_leakage(tmp_path):
     ...
 ```
 
-- [ ] **Step 2: Run tests to verify RED**
+- [x] **Step 2: Run tests to verify RED**
 
 Run: `python3 -m pytest tests/vad_suite/test_qwen3_soft.py tests/vad_suite/test_prompt_domain.py -k "vera_prior" -v`  
 Expected: FAIL.
 
-- [ ] **Step 3: Implement `scripts/calibrate_vera_priors.py` and wire `vera_priors` into `vad/verify/qwen3_soft.py` + `scripts/eval_c3_soft_vlm.py`**
+- [x] **Step 3: Implement `scripts/calibrate_vera_priors.py` and wire `vera_priors` into `vad/verify/qwen3_soft.py` + `scripts/eval_c3_soft_vlm.py`**
 
   - In `vad/verify/qwen3_soft.py`: return `(key, question)` pairs from an internal helper `_build_graphrag_guiding_items(...)` (keeping `build_graphrag_guiding_questions` signature unchanged!). Subtract `float(self.vera_priors.get(key, 0.0))` from `(ly - ln)` before `yes_no_probability`.
   - In `scripts/calibrate_vera_priors.py`: enforce `assert_no_manifest_overlap` against `ucf_test.csv,xd_test.csv`, sample `N` normal clips (default `40`) from `--val-manifest` normal videos, record `median(ly - ln)` per `VERA_BASE_QUESTIONS` key, and write `configs/vera_priors.json` atomically.
   - Wire `--vera-priors` in `scripts/eval_c3_soft_vlm.py`.
 
-- [ ] **Step 4: Run tests to verify GREEN**
+- [x] **Step 4: Run tests to verify GREEN**
 
 Run: `python3 -m pytest tests/vad_suite/test_qwen3_soft.py tests/vad_suite/test_prompt_domain.py -v`  
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add scripts/calibrate_vera_priors.py vad/verify/qwen3_soft.py scripts/eval_c3_soft_vlm.py tests/vad_suite/test_qwen3_soft.py tests/vad_suite/test_prompt_domain.py
@@ -499,7 +499,7 @@ git commit -m "feat(vlm): add leakage-guarded val_tune VERA logit prior calibrat
   - `compute_rag_bridge_features(embs: np.ndarray, mil_probs: np.ndarray, rag_store: MultimodalRAGStore, bridge_classes: Sequence[str] = ("Burglary", "Stealing", "Fighting", "Assault")) -> np.ndarray` returning `(len(bridge_classes),)` mean top-5 cosine similarity against UCF Vision-RAG KB class prototypes.
   - CLI flags in `scripts/eval_datastec.py`: `--dual-stream-bg` (keeps raw mean + debiased peak/triphase!), `--triphase-pool`, `--pose-physics-dir`, `--rag-bridge-dir`.
 
-- [ ] **Step 1: Write failing tests in `tests/vad_suite/test_pose_physics.py` and `tests/vad_suite/test_eval_datastec.py`**
+- [x] **Step 1: Write failing tests in `tests/vad_suite/test_pose_physics.py` and `tests/vad_suite/test_eval_datastec.py`**
 
 ```python
 def test_pose_physics_separates_fall_from_sleeping_and_handles_empty():
@@ -521,12 +521,12 @@ def test_triphase_pool_captures_pre_to_post_state_change():
     assert np.linalg.norm(tri_fall[3 * d :]) > np.linalg.norm(tri_static[3 * d :]) + 0.5
 ```
 
-- [ ] **Step 2: Run tests to verify RED**
+- [x] **Step 2: Run tests to verify RED**
 
 Run: `python3 -m pytest tests/vad_suite/test_pose_physics.py tests/vad_suite/test_eval_datastec.py -k "pose_physics or triphase or rag_bridge" -v`  
 Expected: FAIL.
 
-- [ ] **Step 3: Implement `vad/features/pose_physics.py` and wire into `scripts/eval_datastec.py`**
+- [x] **Step 3: Implement `vad/features/pose_physics.py` and wire into `scripts/eval_datastec.py`**
 
   - In `vad/features/pose_physics.py`: implement pure-NumPy `compute_pose_physics_from_tracks` (no GPU/ultralytics required for unit tests), atomic `.npy` cache helpers (`load_pose_physics` / `save_pose_physics`), and an optional lazy `extract_pose_physics_yolo(video_path, sample_fps=2.0)` that uses `yolo11n-pose.pt` if `ultralytics` is installed (and raises a clear `RuntimeError` if called without `ultralytics`, never fabricates!).
   - In `scripts/eval_datastec.py`:
@@ -534,12 +534,12 @@ Expected: FAIL.
     - When `--dual-stream-bg` is set: concatenate raw mean embedding (`mean(raw_embs)`) with debiased attention-pooled embedding (`attention_pool(debias(embs, beta), probs)`) so `Sleeping_On_Duty` retains static scene/posture while `Stealing`/`Unauthorized_Access` get camera-debiased action descriptors.
     - Standardize `pose_physics` and `rag_bridge` features strictly inside each CV training fold (`tr_idx` mean/std only!).
 
-- [ ] **Step 4: Run tests to verify GREEN**
+- [x] **Step 4: Run tests to verify GREEN**
 
 Run: `python3 -m pytest tests/vad_suite/test_pose_physics.py tests/vad_suite/test_eval_datastec.py -v`  
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add vad/features/__init__.py vad/features/pose_physics.py scripts/eval_datastec.py tests/vad_suite/test_pose_physics.py tests/vad_suite/test_eval_datastec.py
@@ -565,7 +565,7 @@ git commit -m "feat(datastec): add dual-stream raw+debiased, tri-phase pooling, 
   - `disambiguate_pair_vlm(verifier, frames, class_a, class_b) -> tuple[str, float]` returning `(chosen_class, p_a)` via single-token `A/B` (or `Yes/No` for `class_a`) soft logit!
   - CLI flags: `--mil-checkpoint` in `scripts/classify_datastec_vlm.py`; `--pairwise-vlm-cache` + `--pairwise-margin 0.25` in `scripts/eval_datastec.py` (triggers pairwise tie-break ONLY when MLP top-2 classes form a registered confused pair AND `p_top1 - p_top2 < margin`, inside OOF evaluation with zero label leakage!).
 
-- [ ] **Step 1: Write failing tests in `tests/vad_suite/test_classify_datastec_vlm.py` and `tests/vad_suite/test_eval_datastec.py`**
+- [x] **Step 1: Write failing tests in `tests/vad_suite/test_classify_datastec_vlm.py` and `tests/vad_suite/test_eval_datastec.py`**
 
 ```python
 def test_find_mil_peak_window_ignores_early_headlight_noise():
@@ -579,22 +579,22 @@ def test_pairwise_vlm_tiebreak_only_fires_on_ambiguous_confused_pairs():
     ...
 ```
 
-- [ ] **Step 2: Run tests to verify RED**
+- [x] **Step 2: Run tests to verify RED**
 
 Run: `python3 -m pytest tests/vad_suite/test_classify_datastec_vlm.py tests/vad_suite/test_eval_datastec.py -k "mil_peak_window or pairwise_vlm" -v`  
 Expected: FAIL.
 
-- [ ] **Step 3: Implement in `scripts/classify_datastec_vlm.py` and `scripts/eval_datastec.py`**
+- [x] **Step 3: Implement in `scripts/classify_datastec_vlm.py` and `scripts/eval_datastec.py`**
 
   - Implement `find_mil_peak_window_s` (using smoothed 3-frame MIL peak so isolated 1-frame glitches don't hijack the zoom) and wire `--mil-checkpoint` + `--low-light-clahe` into `classify_datastec_vlm.py`.
   - Implement `--mode pairwise` in `classify_datastec_vlm.py` writing resumable JSONL `{video_id, pair, chosen, p_first}` for `("Stealing", "Unauthorized_Access")` and `("Fallen_Person", "Sleeping_On_Duty")`, and wire `--pairwise-vlm-cache` / `--pairwise-margin` into `eval_datastec.py` OOF prediction.
 
-- [ ] **Step 4: Run full offline CPU test suite to verify GREEN**
+- [x] **Step 4: Run full offline CPU test suite to verify GREEN**
 
 Run: `python3 -m pytest -q`  
 Expected: **100% passing (970+ passed), 0 skipped, 0 GPU/model downloads**.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add scripts/classify_datastec_vlm.py scripts/eval_datastec.py tests/vad_suite/test_classify_datastec_vlm.py tests/vad_suite/test_eval_datastec.py

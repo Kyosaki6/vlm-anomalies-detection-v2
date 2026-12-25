@@ -126,6 +126,9 @@ def test_eval_c2_rag_cli_end_to_end(tmp_path: Path):
     assert payload["n_videos"] == 2
     assert 0.0 <= payload["auc_micro"] <= 1.0
     assert payload["val_tune"]["n_val_videos"] == 2
+    assert "per_class" in payload and "per_video" in payload
+    assert "auc_macro_mean_per_video" in payload
+    assert len(payload["per_video"]) == 2
 
 
 def test_eval_c3_soft_vlm_caches_verdicts_and_fuses(tmp_path: Path):
