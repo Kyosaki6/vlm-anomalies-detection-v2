@@ -59,3 +59,35 @@ def test_pose_physics_separates_fall_from_sleeping_and_handles_empty(tmp_path):
     out = save_pose_physics(f_fall, "stec_v1", tmp_path)
     loaded = load_pose_physics("stec_v1", tmp_path)
     assert out.is_file() and np.allclose(loaded, f_fall, atol=1e-6)
+
+
+def test_silhouette_physics_opencv_separates_fall_from_static_sleeping():
+    from vad.features.pose_physics import compute_silhouette_physics_from_frames
+
+    # Synthetic 120x120 frames: static gray background + white person silhouette
+    fall_frames = []
+    sleep_frames = []
+    for t in range(14):
+        bg_f = np.full((120, 120, 3), 40, dtype=np.uint8)
+        bg_s = np.full((120, 120, 3), 40, dtype=np.uint8)
+        # Fall: upright tall rectangle (t<5) -> drops down & turns horizontal wide rectangle (t>=6)
+        if t < 5:
+            bg_f[20:75, 50:68] = 230  # h=55, w=18 (tall upright)
+        elif t == 5:
+            bg_f[55:90, 45:80] = 230  # dropping
+        else:
+            bg_f[85:100, 35:95] = 230  # h=15, w=60 (prone horizontal motionless)
+        fall_frames.append(bg_f)
+
+        # Sleeping: motionless seated silhouette throughout
+        bg_s[45:85, 48:72] = 230
+        sleep_frames.append(bg_s)
+
+    pf = compute_silhouette_physics_from_frames(fall_frames, fps=2.0)
+    ps = compute_silhouette_physics_from_frames(sleep_frames, fps=2.0)
+    assert pf.shape == (POSE_PHYSICS_DIM,) and ps.shape == (POSE_PHYSICS_DIM,)
+    assert np.isfinite(pf).all() and np.isfinite(ps).all()
+    # Fall has much higher downward drop velocity [1] and aspect-ratio drop [2]; Sleeping has higher full-clip stillness [4]
+    assert float(pf[1]) > float(ps[1]) + 0.1
+    assert float(pf[2]) > float(ps[2]) + 0.2
+    assert float(ps[4]) > float(pf[4])

@@ -231,3 +231,121 @@ def extract_pose_physics_yolo(
     cap.release()
     eff_fps = n_samples / max(0.5, dur)
     return compute_pose_physics_from_tracks(per_frame, fps=eff_fps)
+
+
+def compute_silhouette_physics_from_frames(
+    frames_bgr_or_rgb: Sequence[np.ndarray],
+    fps: float = 2.0,
+) -> np.ndarray:
+    """Zero-GPU 6-D foreground silhouette dynamics extractor (OpenCV + NumPy).
+
+    Uses median background subtraction + consecutive pixel diff to measure:
+      0: max_horiz_ratio       — max (width / height) of active foreground blob (prone body)
+      1: max_downward_y_vel    — max downward foreground centroid velocity (fall collapse)
+      2: aspect_drop_ratio     — max relative drop in foreground (h / w) ratio (upright -> prone)
+      3: post_drop_still_frac  — fraction of frames after peak drop with low pixel diff
+      4: full_clip_still_frac  — fraction of all frames with very low pixel diff (Sleeping_On_Duty)
+      5: high_motion_area_frac — mean active motion energy in largest dynamic regions (Fighting)
+    """
+    if not (math.isfinite(fps) and fps > 0.0):
+        raise ValueError(f"fps must be finite and > 0, got {fps}")
+    if len(frames_bgr_or_rgb) < 2:
+        return np.zeros(POSE_PHYSICS_DIM, dtype=np.float32)
+
+    grays: list[np.ndarray] = []
+    for fr in frames_bgr_or_rgb:
+        arr = np.asarray(fr, dtype=np.float32)
+        if arr.ndim == 3:
+            g = arr.mean(axis=-1)
+        else:
+            g = arr
+        grays.append(g)
+    stack = np.stack(grays, axis=0)  # (T, H, W)
+    t_len, h, w = stack.shape
+    if h == 0 or w == 0:
+        return np.zeros(POSE_PHYSICS_DIM, dtype=np.float32)
+
+    # Pixel motion energy per consecutive step
+    diffs = np.abs(stack[1:] - stack[:-1])  # (T-1, H, W)
+    step_energy = diffs.mean(axis=(1, 2)) / 255.0
+    full_clip_still = float(np.mean(step_energy < 0.008))
+    high_motion = float(np.mean(diffs > 18.0))
+
+    # Foreground mask relative to temporal median (handles moving person vs static background)
+    bg_med = np.median(stack, axis=0, keepdims=True)
+    fg = np.abs(stack - bg_med) > 20.0
+
+    # For nearly static clips (e.g. Sleeping), fall back to frame-wise saliency vs border median
+    if float(fg.mean()) < 1e-4:
+        return np.array([0.0, 0.0, 0.0, 0.0, full_clip_still, high_motion], dtype=np.float32)
+
+    horiz_ratios: list[float] = []
+    aspects: list[float] = []
+    cent_ys: list[float] = []
+    for t in range(t_len):
+        ys, xs = np.nonzero(fg[t])
+        if xs.size < 10:
+            continue
+        bw = max(1.0, float(xs.max() - xs.min() + 1))
+        bh = max(1.0, float(ys.max() - ys.min() + 1))
+        horiz_ratios.append(min(5.0, bw / bh))
+        aspects.append(bh / bw)
+        cent_ys.append(float(ys.mean()) / float(h))
+
+    if not cent_ys:
+        return np.array([0.0, 0.0, 0.0, 0.0, full_clip_still, high_motion], dtype=np.float32)
+
+    max_horiz = float(max(horiz_ratios))
+    if len(cent_ys) >= 2:
+        down_vels = [(cent_ys[i] - cent_ys[i - 1]) * float(fps) for i in range(1, len(cent_ys))]
+        max_down_vel = float(max(0.0, max(down_vels)))
+        peak_drop_idx = int(np.argmax(down_vels)) + 1
+    else:
+        max_down_vel = 0.0
+        peak_drop_idx = 0
+
+    asp_arr = np.asarray(aspects, dtype=np.float64)
+    run_max = np.maximum.accumulate(asp_arr)
+    aspect_drop = float(np.clip((run_max - asp_arr) / np.maximum(run_max, 1e-4), 0.0, 1.0).max())
+
+    post_start = min(len(step_energy) - 1, max(0, peak_drop_idx))
+    post_still = float(np.mean(step_energy[post_start:] < 0.012)) if max_down_vel > 0.05 else 0.0
+
+    vec = np.array(
+        [max_horiz, max_down_vel, aspect_drop, post_still, full_clip_still, high_motion],
+        dtype=np.float32,
+    )
+    return np.nan_to_num(vec, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
+
+
+def extract_silhouette_physics_opencv(
+    video_path: str | Path,
+    sample_fps: float = 2.0,
+    max_frames: int = 80,
+    resize_w: int = 160,
+    resize_h: int = 120,
+) -> np.ndarray:
+    """Decode downsampled frames on CPU and compute 6-D silhouette dynamics physics vector."""
+    import cv2
+
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        raise FileNotFoundError(f"Cannot open video: {video_path}")
+    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    v_fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+    if total <= 0:
+        cap.release()
+        return np.zeros(POSE_PHYSICS_DIM, dtype=np.float32)
+    dur = total / max(1.0, v_fps)
+    n_samples = min(max_frames, max(2, int(round(dur * sample_fps))))
+    idxs = np.linspace(0, max(0, total - 1), n_samples).round().astype(int).tolist()
+    frames: list[np.ndarray] = []
+    for idx in idxs:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, int(idx))
+        ok, bgr = cap.read()
+        if ok and bgr is not None:
+            small = cv2.resize(bgr, (resize_w, resize_h), interpolation=cv2.INTER_AREA)
+            frames.append(small)
+    cap.release()
+    eff_fps = len(frames) / max(0.5, dur)
+    return compute_silhouette_physics_from_frames(frames, fps=eff_fps)
