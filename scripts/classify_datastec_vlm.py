@@ -26,10 +26,29 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from scripts.eval_datastec import map_datastec_folder_to_event  # noqa: E402
+from scripts.eval_temporal_mil import load_mil_checkpoint, score_embeddings_mil  # noqa: E402
 from vad.embed.cache import DEFAULT_CACHE_DIR, has_cached, load_embeddings  # noqa: E402
 from vad.verify.qwen3_soft import DEFAULT_QWEN3_MODEL_ID, JsonRunner, Qwen3SoftVerifier  # noqa: E402
+from vad.verify.visual_prompt import enhance_low_light_clahe  # noqa: E402
 
 DEFAULT_EMBED_MODEL_ID = "google/siglip2-so400m-patch14-384"
+
+PAIRWISE_DISAMBIG_PROMPTS: dict[tuple[str, str], tuple[str, str]] = {
+    ("Stealing", "Unauthorized_Access"): (
+        "You are a precision CCTV incident disambiguator separating Stealing from Unauthorized_Access. "
+        "Answer with a single word: Yes if the person steals/takes property, or No if they only trespass/climb/enter without taking items.",
+        "Look closely at these chronological CCTV frames. Is the person taking, pocketing, carrying away an object/package, "
+        "or tampering with a parked vehicle/property (Stealing = Yes), rather than ONLY climbing/jumping a fence/gate or entering "
+        "a restricted area without stealing an item (Unauthorized_Access = No)? Reply Yes or No.",
+    ),
+    ("Fallen_Person", "Sleeping_On_Duty"): (
+        "You are a precision CCTV incident disambiguator separating Fallen_Person from Sleeping_On_Duty. "
+        "Answer with a single word: Yes if a person falls or lies incapacitated on the floor/ground, or No if a guard/worker is sleeping seated/at a post.",
+        "Look closely at these chronological CCTV frames. Does a person slip, trip, collapse, or lie fallen on the floor/walkway "
+        "(Fallen_Person = Yes), rather than a guard/worker sitting or leaning motionless asleep at a desk/chair/post "
+        "(Sleeping_On_Duty = No)? Reply Yes or No.",
+    ),
+}
 
 STEC_VLM_CLASSES = (
     "Normal",
@@ -98,6 +117,56 @@ def find_peak_motion_window_s(
     end_s = min(dur, start_s + window_s)
     start_s = max(0.0, end_s - window_s)
     return (round(float(start_s), 3), round(float(end_s), 3))
+
+
+def find_mil_peak_window_s(
+    mil_probs: np.ndarray,
+    sample_fps: float,
+    window_s: float = 8.0,
+) -> tuple[float, float]:
+    """Locate 8s window centered on smoothed TemporalMIL peak (avoids headlight L2 velocity noise)."""
+    if not (math.isfinite(sample_fps) and sample_fps > 0.0):
+        raise ValueError(f"sample_fps must be finite and > 0, got {sample_fps}")
+    if not (math.isfinite(window_s) and window_s > 0.0):
+        raise ValueError(f"window_s must be finite and > 0, got {window_s}")
+    p = np.asarray(mil_probs, dtype=np.float32).reshape(-1)
+    if p.size == 0 or not np.isfinite(p).all():
+        raise ValueError("mil_probs must be non-empty and finite")
+    dur = float(p.size / sample_fps)
+    if dur <= window_s or p.size <= 1:
+        return (0.0, round(dur, 3))
+    if p.size >= 3:
+        smooth = np.convolve(p, np.array([0.25, 0.5, 0.25], dtype=np.float32), mode="same")
+    else:
+        smooth = p
+    peak_idx = int(np.argmax(smooth))
+    t_peak = (peak_idx + 0.5) / sample_fps
+    half = window_s / 2.0
+    start_s = max(0.0, t_peak - half)
+    end_s = min(dur, start_s + window_s)
+    start_s = max(0.0, end_s - window_s)
+    return (round(float(start_s), 3), round(float(end_s), 3))
+
+
+def disambiguate_pair_vlm(
+    verifier: Qwen3SoftVerifier,
+    frames: Sequence[Any],
+    class_a: str,
+    class_b: str,
+) -> tuple[str, float]:
+    """Run single-token Yes/No GraphRAG pairwise disambiguation between two confused S-TEC classes."""
+    key = (class_a, class_b)
+    if key in PAIRWISE_DISAMBIG_PROMPTS:
+        sys_p, usr_p = PAIRWISE_DISAMBIG_PROMPTS[key]
+        p_a = verifier.score_clip_with_prompt(frames, sys_p, usr_p)
+        return (class_a if p_a >= 0.5 else class_b), float(p_a)
+    rev_key = (class_b, class_a)
+    if rev_key in PAIRWISE_DISAMBIG_PROMPTS:
+        sys_p, usr_p = PAIRWISE_DISAMBIG_PROMPTS[rev_key]
+        p_b = verifier.score_clip_with_prompt(frames, sys_p, usr_p)
+        p_a = 1.0 - float(p_b)
+        return (class_a if p_a >= 0.5 else class_b), float(p_a)
+    raise ValueError(f"Unsupported pairwise disambiguation pair: ({class_a!r}, {class_b!r})")
 
 
 def _peak_zoom_frame_loader(
@@ -221,18 +290,39 @@ def classify_datastec_videos(
     cache_dir: str | Path = DEFAULT_CACHE_DIR,
     embed_model: str = DEFAULT_EMBED_MODEL_ID,
     embed_fps: float = 2.0,
+    mil_checkpoint: str | Path | None = None,
+    low_light_clahe: bool = False,
+    mode: str = "classify",
 ) -> dict[str, Any]:
-    """Run resumable Qwen3-VL multi-class classification over Data_stec manifest rows."""
+    """Run resumable Qwen3-VL multi-class classification or pairwise disambiguation over Data_stec."""
     if only_labelled and only_unknown:
         raise ValueError("Cannot set both only_labelled and only_unknown")
+    if mode not in ("classify", "pairwise"):
+        raise ValueError(f"mode must be 'classify' or 'pairwise', got {mode!r}")
 
     out_path = Path(out_jsonl)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    cached = load_vlm_class_cache(out_path)
+    cached = load_vlm_class_cache(out_path) if mode == "classify" else {}
+    cached_pairs: set[tuple[str, str, str]] = set()
+    if mode == "pairwise" and out_path.is_file():
+        with open(out_path, encoding="utf-8-sig") as f_in:
+            for ln in f_in:
+                ln = ln.strip()
+                if not ln:
+                    continue
+                d = json.loads(ln)
+                pr = d.get("pair", ["", ""])
+                cached_pairs.add((str(d["video_id"]), str(pr[0]), str(pr[1])))
+
+    mil_model = None
+    mil_beta = 0.0
+    if mil_checkpoint is not None:
+        mil_model, mil_cfg = load_mil_checkpoint(mil_checkpoint, device="cpu")
+        mil_beta = float(mil_cfg.get("debias_beta", 0.0))
 
     verifier = (
         Qwen3SoftVerifier(model_id=model_id, device=device, quantization=quantization, json_runner=json_runner)
-        if json_runner is None
+        if (json_runner is None or mode == "pairwise")
         else None
     )
     runner = json_runner if json_runner is not None else verifier._run_json_real  # type: ignore[union-attr]
@@ -247,6 +337,25 @@ def classify_datastec_videos(
     skipped_unreadable = 0
     unknown_records: list[dict[str, Any]] = []
 
+    def _load_video_frames(row: dict[str, str], vid: str) -> list[Any]:
+        if peak_zoom and frame_loader is None and has_cached(embed_model, vid, embed_fps, cache_dir):
+            embs = load_embeddings(embed_model, vid, embed_fps, cache_dir)
+            dur_s = float(len(embs) / embed_fps)
+            if dur_s > zoom_window_s:
+                if mil_model is not None:
+                    probs = score_embeddings_mil(mil_model, embs, device="cpu", debias_beta=mil_beta)
+                    z_start, z_end = find_mil_peak_window_s(probs, sample_fps=embed_fps, window_s=zoom_window_s)
+                else:
+                    z_start, z_end = find_peak_motion_window_s(embs, sample_fps=embed_fps, window_s=zoom_window_s)
+                f_list = _peak_zoom_frame_loader(row["path"], n_frames, z_start, z_end)
+            else:
+                f_list = loader(row["path"], n_frames)
+        else:
+            f_list = loader(row["path"], n_frames)
+        if low_light_clahe and f_list and hasattr(f_list[0], "size"):
+            f_list = [enhance_low_light_clahe(im) for im in f_list]
+        return f_list
+
     for r in rows:
         vid = str(r["video_id"]).strip()
         raw_folder = r.get("split") or r.get("path", "")
@@ -258,20 +367,34 @@ def classify_datastec_videos(
             continue
         total += 1
 
+        if mode == "pairwise":
+            assert verifier is not None
+            needed_pairs = [
+                pair for pair in PAIRWISE_DISAMBIG_PROMPTS if (vid, pair[0], pair[1]) not in cached_pairs
+            ]
+            if not needed_pairs:
+                continue
+            try:
+                frames = _load_video_frames(r, vid)
+            except (FileNotFoundError, RuntimeError):
+                if not skip_unreadable:
+                    raise
+                skipped_unreadable += 1
+                continue
+            for ca, cb in needed_pairs:
+                chosen, p_first = disambiguate_pair_vlm(verifier, frames, ca, cb)
+                rec = {"video_id": vid, "pair": [ca, cb], "chosen": chosen, "p_first": round(p_first, 5)}
+                with open(out_path, "a", encoding="utf-8") as f_out:
+                    f_out.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                cached_pairs.add((vid, ca, cb))
+                newly += 1
+            continue
+
         if vid in cached:
             rec = cached[vid]
         else:
             try:
-                if peak_zoom and frame_loader is None and has_cached(embed_model, vid, embed_fps, cache_dir):
-                    embs = load_embeddings(embed_model, vid, embed_fps, cache_dir)
-                    dur_s = float(len(embs) / embed_fps)
-                    if dur_s > zoom_window_s:
-                        z_start, z_end = find_peak_motion_window_s(embs, sample_fps=embed_fps, window_s=zoom_window_s)
-                        frames = _peak_zoom_frame_loader(r["path"], n_frames, z_start, z_end)
-                    else:
-                        frames = loader(r["path"], n_frames)
-                else:
-                    frames = loader(r["path"], n_frames)
+                frames = _load_video_frames(r, vid)
             except (FileNotFoundError, RuntimeError):
                 if not skip_unreadable:
                     raise
@@ -337,7 +460,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--only-labelled", action="store_true")
     p.add_argument("--only-unknown", action="store_true")
     p.add_argument("--skip-unreadable", action="store_true", help="Skip corrupt/unreadable videos instead of aborting")
-    p.add_argument("--peak-zoom", action="store_true", help="Zoom sampling onto peak-motion window using cached embeddings")
+    p.add_argument("--peak-zoom", action="store_true", help="Zoom sampling onto peak-motion or MIL-peak window using cached embeddings")
+    p.add_argument("--mil-checkpoint", default=None, help="Optional TemporalMIL checkpoint for MIL-guided peak zoom")
+    p.add_argument("--low-light-clahe", action="store_true", help="Enhance dark CCTV frames via LAB CLAHE before VLM scoring")
+    p.add_argument("--mode", default="classify", choices=["classify", "pairwise"], help="7-class JSON classification or GraphRAG pairwise disambiguation")
     p.add_argument("--zoom-window-s", type=float, default=8.0, help="Peak-motion zoom window length in seconds")
     p.add_argument("--cache-dir", default=str(DEFAULT_CACHE_DIR))
     p.add_argument("--embed-model", default=DEFAULT_EMBED_MODEL_ID)
@@ -360,6 +486,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         cache_dir=args.cache_dir,
         embed_model=args.embed_model,
         embed_fps=args.embed_fps,
+        mil_checkpoint=args.mil_checkpoint,
+        low_light_clahe=args.low_light_clahe,
+        mode=args.mode,
         n_frames=args.n_frames,
         model_id=args.model,
         device=args.device,

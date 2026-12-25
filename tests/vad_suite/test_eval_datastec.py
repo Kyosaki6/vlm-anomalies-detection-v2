@@ -645,3 +645,62 @@ def test_debias_video_embeddings_cancels_static_camera_background():
     for bad in (-0.1, 1.1, float("nan"), float("inf")):
         with pytest.raises(ValueError, match="beta"):
             debias_video_embeddings(vid_a, beta=bad)
+
+
+def test_triphase_pool_and_rag_bridge_and_pairwise_tiebreak(tmp_path: Path):
+    from scripts.eval_datastec import (
+        apply_pairwise_vlm_tiebreak,
+        compute_rag_bridge_features,
+        triphase_pool_video_embedding,
+    )
+    from vad.rag.store import MultimodalRAGStore, PastEventRecord
+
+    dim = 16
+    # Standing (axis 0) -> Fall peak (axis 1) -> Lying (axis 2) vs static (axis 0)
+    e_fall = np.zeros((12, dim), dtype=np.float32)
+    e_fall[:5, 0] = 1.0
+    e_fall[5:7, 1] = 1.0
+    e_fall[7:, 2] = 1.0
+    probs = np.array([0.1] * 5 + [0.95, 0.9] + [0.2] * 5, dtype=np.float32)
+
+    e_static = np.zeros((12, dim), dtype=np.float32)
+    e_static[:, 0] = 1.0
+
+    tri_fall = triphase_pool_video_embedding(e_fall, probs)
+    tri_static = triphase_pool_video_embedding(e_static, probs)
+    assert tri_fall.shape == (4 * dim,) and np.isfinite(tri_fall).all()
+    assert float(np.linalg.norm(tri_fall[3 * dim :])) > float(np.linalg.norm(tri_static[3 * dim :])) + 0.5
+
+    # RAG bridge features against synthetic UCF Burglary / Stealing KB
+    abn = np.zeros((2, dim), dtype=np.float32)
+    abn[0, 1] = 1.0  # Burglary
+    abn[1, 3] = 1.0  # Stealing
+    recs = [
+        PastEventRecord("Burg0_p0", "Burg0", "Burglary", 0.0, 5.0, 0.9, 0),
+        PastEventRecord("Steal0_p0", "Steal0", "Stealing", 0.0, 5.0, 0.9, 1),
+    ]
+    norm = np.zeros((2, dim), dtype=np.float32)
+    norm[:, 0] = 1.0
+    store = MultimodalRAGStore.build(abn, recs, norm)
+    br = compute_rag_bridge_features(e_fall, probs, store, bridge_classes=("Burglary", "Stealing", "Fighting"))
+    assert br.shape == (3,) and float(br[0]) > float(br[1]) + 0.3
+
+    # Pairwise VLM tie-break fires ONLY on ambiguous confused pair (margin < 0.25)
+    classes = ["Fallen_Person", "Normal", "Sleeping_On_Duty", "Stealing", "Unauthorized_Access"]
+    logits = np.array(
+        [
+            [0.0, 0.0, 0.0, 1.05, 0.95],  # ambiguous Stealing vs Unauthorized_Access -> tie-break!
+            [0.0, 0.0, 0.0, 3.00, 0.10],  # confident Stealing (margin >> 0.25) -> untouched!
+        ],
+        dtype=np.float32,
+    )
+    vids = ["vid_ambig", "vid_conf"]
+    pairwise_cache = {
+        ("vid_ambig", ("Stealing", "Unauthorized_Access")): ("Unauthorized_Access", 0.15),
+        ("vid_conf", ("Stealing", "Unauthorized_Access")): ("Unauthorized_Access", 0.10),
+    }
+    preds = apply_pairwise_vlm_tiebreak(
+        logits, classes, vids, pairwise_cache=pairwise_cache, margin=0.25
+    )
+    assert classes[int(preds[0])] == "Unauthorized_Access"
+    assert classes[int(preds[1])] == "Stealing"

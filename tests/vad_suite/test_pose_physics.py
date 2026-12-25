@@ -1,0 +1,61 @@
+# -*- coding: utf-8 -*-
+"""Offline CPU tests for vad/features/pose_physics.py (Task 7)."""
+from __future__ import annotations
+
+import numpy as np
+import pytest
+
+from vad.features.pose_physics import (
+    POSE_PHYSICS_DIM,
+    compute_pose_physics_from_tracks,
+    load_pose_physics,
+    save_pose_physics,
+)
+
+
+def _make_person_frame(cx: float, cy: float, w: float, h: float, torso_dx: float = 0.0, torso_dy: float = -0.25, head_dy: float = -0.35):
+    return {
+        "bbox": [cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2],
+        "hip": [cx, cy],
+        "shoulder": [cx + torso_dx, cy + torso_dy],
+        "head": [cx + torso_dx, cy + head_dy],
+    }
+
+
+def test_pose_physics_separates_fall_from_sleeping_and_handles_empty(tmp_path):
+    # Track A (Fall): upright (0..3) -> rapid hip drop & horizontal flip (4..5) -> motionless prone (6..11)
+    fall_frames = []
+    for t in range(12):
+        if t < 4:
+            fall_frames.append([_make_person_frame(0.5, 0.45, 0.14, 0.40, torso_dx=0.0, torso_dy=-0.20, head_dy=-0.30)])
+        elif t == 4:
+            fall_frames.append([_make_person_frame(0.52, 0.68, 0.24, 0.24, torso_dx=0.14, torso_dy=-0.10, head_dy=-0.14)])
+        else:
+            fall_frames.append([_make_person_frame(0.55, 0.85, 0.38, 0.12, torso_dx=0.22, torso_dy=-0.02, head_dy=-0.03)])
+
+    # Track B (Sleeping): seated slumped motionless throughout (head near shoulder height, minimal velocity)
+    sleep_frames = [
+        [_make_person_frame(0.5, 0.55, 0.18, 0.26, torso_dx=0.04, torso_dy=-0.14, head_dy=-0.16)]
+        for _ in range(12)
+    ]
+
+    f_fall = compute_pose_physics_from_tracks(fall_frames, fps=2.0)
+    f_sleep = compute_pose_physics_from_tracks(sleep_frames, fps=2.0)
+    assert f_fall.shape == (POSE_PHYSICS_DIM,) and f_sleep.shape == (POSE_PHYSICS_DIM,)
+    assert np.isfinite(f_fall).all() and np.isfinite(f_sleep).all()
+    # [0]=max_torso_tilt, [1]=max_down_hip_vel, [2]=aspect_drop, [3]=post_drop_still, [4]=head_slump_still, [5]=multi_prox_vel
+    assert float(f_fall[0]) > float(f_sleep[0]) + 0.3
+    assert float(f_fall[1]) > float(f_sleep[1]) + 0.2
+    assert float(f_fall[2]) > float(f_sleep[2]) + 0.2
+    assert float(f_sleep[4]) > float(f_fall[4])
+
+    # Empty 0-person / 1-frame clips -> deterministic finite 6-D vector
+    f_empty = compute_pose_physics_from_tracks([], fps=2.0)
+    assert f_empty.shape == (POSE_PHYSICS_DIM,) and np.isfinite(f_empty).all()
+    f_one = compute_pose_physics_from_tracks([[]], fps=2.0)
+    assert f_one.shape == (POSE_PHYSICS_DIM,) and np.isfinite(f_one).all()
+
+    # Atomic save/load round-trip
+    out = save_pose_physics(f_fall, "stec_v1", tmp_path)
+    loaded = load_pose_physics("stec_v1", tmp_path)
+    assert out.is_file() and np.allclose(loaded, f_fall, atol=1e-6)

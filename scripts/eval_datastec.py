@@ -22,7 +22,7 @@ import unicodedata
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import numpy as np
 import torch
@@ -33,7 +33,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from scripts.eval_temporal_mil import load_mil_checkpoint, score_embeddings_mil  # noqa: E402
 from vad.embed.cache import DEFAULT_CACHE_DIR, has_cached, load_embeddings  # noqa: E402
 from vad.eval.metrics import roc_auc  # noqa: E402
+from vad.features.pose_physics import POSE_PHYSICS_DIM, load_pose_physics  # noqa: E402
 from vad.graph.graphrag import SurveillanceGraphRAG  # noqa: E402
+from vad.rag.store import MultimodalRAGStore  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_OUT = ROOT / "results" / "eval_D1_datastec.json"
@@ -225,6 +227,113 @@ def attention_pool_video_embedding(
     max_v = arr.max(axis=0)
     attn_v = (w[:, None] * arr).sum(axis=0)
     return np.concatenate([mean_v, max_v, attn_v], axis=0).astype(np.float32)
+
+
+def triphase_pool_video_embedding(
+    embs: np.ndarray,
+    mil_probs: np.ndarray,
+    peak_half_width: int = 2,
+) -> np.ndarray:
+    """Tri-Phase [e_pre, e_peak, e_post, e_post - e_pre] pooling around argmax(mil_probs) -> (4*D,)."""
+    arr = np.asarray(embs, dtype=np.float32)
+    probs = np.asarray(mil_probs, dtype=np.float32).reshape(-1)
+    if arr.ndim != 2 or arr.shape[0] == 0 or probs.size != arr.shape[0]:
+        raise ValueError(f"Invalid shapes for triphase_pool: embs={arr.shape}, probs={probs.shape}")
+    if not (np.isfinite(arr).all() and np.isfinite(probs).all()):
+        raise ValueError("embs and mil_probs must be finite")
+    u = arr / np.maximum(np.linalg.norm(arr, axis=-1, keepdims=True), 1e-8)
+    t_len = u.shape[0]
+    p_idx = int(np.argmax(probs))
+    lo = max(0, p_idx - int(peak_half_width))
+    hi = min(t_len, p_idx + int(peak_half_width) + 1)
+    e_peak = u[lo:hi].mean(axis=0)
+    e_pre = u[:lo].mean(axis=0) if lo > 0 else u[: max(1, p_idx + 1)].mean(axis=0)
+    e_post = u[hi:].mean(axis=0) if hi < t_len else u[max(0, p_idx) :].mean(axis=0)
+    e_diff = e_post - e_pre
+    return np.concatenate([e_pre, e_peak, e_post, e_diff], axis=0).astype(np.float32)
+
+
+def compute_rag_bridge_features(
+    embs: np.ndarray,
+    mil_probs: np.ndarray,
+    rag_store: MultimodalRAGStore,
+    bridge_classes: Sequence[str] = ("Burglary", "Stealing", "Fighting", "Assault"),
+    top_k: int = 5,
+    temperature: float = 0.25,
+) -> np.ndarray:
+    """Cross-dataset Vision-RAG prototype bridge: mean top-k cosine sim per UCF anomaly class."""
+    arr = np.asarray(embs, dtype=np.float32)
+    w = _mil_attention_weights(mil_probs, temperature=temperature)
+    u = arr / np.maximum(np.linalg.norm(arr, axis=-1, keepdims=True), 1e-8)
+    query = (w[:, None] * u).sum(axis=0)
+    query = query / max(float(np.linalg.norm(query)), 1e-8)
+
+    out = np.zeros(len(bridge_classes), dtype=np.float32)
+    abn_idx = rag_store.abnormal_vis
+    if abn_idx is None or abn_idx.ntotal == 0:
+        return out
+    abn_mat = np.asarray(abn_idx.reconstruct_n(0, abn_idx.ntotal), dtype=np.float32)
+    by_cls: dict[str, list[int]] = defaultdict(list)
+    for rec in rag_store.records:
+        if 0 <= int(rec.vis_emb_idx) < len(abn_mat):
+            by_cls[str(rec.class_label)].append(int(rec.vis_emb_idx))
+    for i, cname in enumerate(bridge_classes):
+        idxs = by_cls.get(str(cname), [])
+        if not idxs:
+            continue
+        sub = abn_mat[idxs]
+        sub_u = sub / np.maximum(np.linalg.norm(sub, axis=-1, keepdims=True), 1e-8)
+        sims = sub_u @ query
+        k = min(int(top_k), sims.size)
+        out[i] = float(np.sort(sims)[-k:].mean())
+    return out
+
+
+def load_pairwise_vlm_cache(jsonl_path: str | Path) -> dict[tuple[str, tuple[str, str]], tuple[str, float]]:
+    """Load pairwise VLM disambiguation JSONL -> {(video_id, (cls_a, cls_b)): (chosen, p_first)}."""
+    p = Path(jsonl_path)
+    if not p.is_file():
+        raise FileNotFoundError(f"Pairwise VLM cache not found: {p}")
+    out: dict[tuple[str, tuple[str, str]], tuple[str, float]] = {}
+    with open(p, encoding="utf-8-sig") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            d = json.loads(line)
+            vid = str(d["video_id"]).strip()
+            pair_raw = d["pair"]
+            pair_key = tuple(sorted((str(pair_raw[0]), str(pair_raw[1]))))
+            out[(vid, (pair_key[0], pair_key[1]))] = (str(d["chosen"]), float(d["p_first"]))
+    return out
+
+
+def apply_pairwise_vlm_tiebreak(
+    mlp_logits: np.ndarray,
+    classes: Sequence[str],
+    video_ids: Sequence[str],
+    pairwise_cache: dict[tuple[str, tuple[str, str]], tuple[str, float]],
+    margin: float = 0.25,
+    base_preds: np.ndarray | None = None,
+) -> np.ndarray:
+    """Invoke pairwise VLM tie-break ONLY when MLP top-2 form a cached confused pair with prob margin < margin."""
+    logits = np.asarray(mlp_logits, dtype=np.float64)
+    probs = _softmax_rows(logits)
+    preds = np.argmax(logits, axis=-1).astype(np.int64) if base_preds is None else np.asarray(base_preds, dtype=np.int64).copy()
+    if logits.shape[1] < 2:
+        return preds
+    cls_to_idx = {str(c): i for i, c in enumerate(classes)}
+    for i, vid in enumerate(video_ids):
+        order = np.argsort(-probs[i])
+        top1_i, top2_i = int(order[0]), int(order[1])
+        if float(probs[i, top1_i] - probs[i, top2_i]) >= float(margin):
+            continue
+        c1, c2 = str(classes[top1_i]), str(classes[top2_i])
+        pk = tuple(sorted((c1, c2)))
+        hit = pairwise_cache.get((str(vid), (pk[0], pk[1])))
+        if hit is not None and hit[0] in cls_to_idx:
+            preds[i] = cls_to_idx[hit[0]]
+    return preds
 
 
 def compute_temporal_motion_features(
@@ -593,6 +702,8 @@ def cross_validate_datastec_head(
     video_ids: Sequence[str] | None = None,
     vlm_preds: dict[str, tuple[str, float]] | None = None,
     vlm_fallback_conf: float = 0.70,
+    pairwise_cache: dict[tuple[str, tuple[str, str]], tuple[str, float]] | None = None,
+    pairwise_margin: float = 0.25,
 ) -> dict[str, Any]:
     """Stratified k-fold out-of-fold evaluation for DataStecMultiClassHead.
 
@@ -722,6 +833,16 @@ def cross_validate_datastec_head(
                     vlm_c_idx = cls_to_idx[vlm_cls]
                     if counts[vlm_c_idx] < low_shot_threshold:
                         preds_np[local_i] = vlm_c_idx
+        if pairwise_cache is not None and video_ids is not None:
+            val_vids = [video_ids[i] for i in val_idx]
+            preds_np = apply_pairwise_vlm_tiebreak(
+                logits_np,
+                classes,
+                val_vids,
+                pairwise_cache=pairwise_cache,
+                margin=pairwise_margin,
+                base_preds=preds_np,
+            )
         oof_preds[val_idx] = preds_np
         evaluated_mask[val_idx] = True
 
@@ -774,6 +895,12 @@ def evaluate_datastec(
     use_motion_features: bool = False,
     debias_video_bg: bool = False,
     debias_video_bg_beta: float = 0.7,
+    dual_stream_bg: bool = False,
+    triphase_pool: bool = False,
+    pose_physics_dir: str | Path | None = None,
+    rag_bridge_dir: str | Path | None = None,
+    pairwise_vlm_cache_path: str | Path | None = None,
+    pairwise_margin: float = 0.25,
     proto_embs: np.ndarray | None = None,
     cv_folds: int = 5,
     exclude_unknown: bool = False,
@@ -805,6 +932,8 @@ def evaluate_datastec(
 
     ext_labels = load_external_labels(external_labels_path) if external_labels_path is not None else {}
     vlm_preds = load_vlm_predictions(vlm_fallback_preds_path) if vlm_fallback_preds_path is not None else None
+    pairwise_cache = load_pairwise_vlm_cache(pairwise_vlm_cache_path) if pairwise_vlm_cache_path is not None else None
+    rag_bridge_store = MultimodalRAGStore.load(rag_bridge_dir) if rag_bridge_dir is not None else None
     proto_names = sorted(STEC_CLASS_PROMPTS.keys())
 
     grag = SurveillanceGraphRAG()
@@ -847,15 +976,33 @@ def evaluate_datastec(
         video_scores.append(vid_score)
         video_is_anom.append(is_anom)
         per_category_scores[ev_label].append(vid_score)
-        embs_head = debias_video_embeddings(embs, beta=debias_video_bg_beta) if debias_video_bg else embs
-        feat = attention_pool_video_embedding(embs_head, probs)
+        if dual_stream_bg:
+            raw_mean = embs.mean(axis=0).astype(np.float32)
+            embs_deb = debias_video_embeddings(embs, beta=debias_video_bg_beta)
+            feat_parts = [raw_mean, attention_pool_video_embedding(embs_deb, probs)]
+            if triphase_pool:
+                feat_parts.append(triphase_pool_video_embedding(embs_deb, probs))
+            feat = np.concatenate(feat_parts, axis=0).astype(np.float32)
+        else:
+            embs_head = debias_video_embeddings(embs, beta=debias_video_bg_beta) if debias_video_bg else embs
+            feat = attention_pool_video_embedding(embs_head, probs)
+            if triphase_pool:
+                feat = np.concatenate([feat, triphase_pool_video_embedding(embs_head, probs)], axis=0).astype(np.float32)
         if active_protos is not None:
             pfeat = compute_prototype_features(embs, probs, active_protos)
             feat = np.concatenate([feat, pfeat], axis=0).astype(np.float32)
             proto_attn_sims.append(pfeat[len(proto_names):])
         pooled_feats.append(feat)
+        aux_parts: list[np.ndarray] = []
         if use_motion_features:
-            motion_feats_list.append(compute_temporal_motion_features(embs, probs))
+            aux_parts.append(compute_temporal_motion_features(embs, probs))
+        if pose_physics_dir is not None:
+            pvec = load_pose_physics(vid, pose_physics_dir)
+            aux_parts.append(pvec if pvec is not None else np.zeros(POSE_PHYSICS_DIM, dtype=np.float32))
+        if rag_bridge_store is not None:
+            aux_parts.append(compute_rag_bridge_features(embs, probs, rag_bridge_store))
+        if aux_parts:
+            motion_feats_list.append(np.concatenate(aux_parts, axis=0).astype(np.float32))
         mapped_labels.append(ev_label)
         evaluated_vids.append(vid)
         if vid_score >= threshold:
@@ -917,6 +1064,8 @@ def evaluate_datastec(
                     video_ids=head_vids,
                     vlm_preds=vlm_preds,
                     vlm_fallback_conf=vlm_fallback_conf,
+                    pairwise_cache=pairwise_cache,
+                    pairwise_margin=pairwise_margin,
                 )
                 head_res[f"cv_{cv_folds}fold"] = cv_res
 
@@ -964,6 +1113,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--use-motion-features", action="store_true", help="Append fold-standardized 6-D temporal motion & stillness features")
     p.add_argument("--debias-video-bg", action="store_true", help="Subtract per-video background mean from embeddings before multiclass head pooling")
     p.add_argument("--debias-video-bg-beta", type=float, default=0.7, help="Background subtraction strength in [0, 1] for --debias-video-bg")
+    p.add_argument("--dual-stream-bg", action="store_true", help="Keep raw mean + debiased attention-pooled descriptors (preserves static Sleeping while debiasing night Stealing/Unauth)")
+    p.add_argument("--triphase-pool", action="store_true", help="Append Tri-Phase [e_pre, e_peak, e_post, e_post - e_pre] state-change descriptor")
+    p.add_argument("--pose-physics-dir", default=None, help="Optional dir of cached 6-D pose physics .npy vectors")
+    p.add_argument("--rag-bridge-dir", default=None, help="Optional UCF Vision-RAG FAISS KB dir for cross-dataset prototype bridge")
+    p.add_argument("--pairwise-vlm-cache", default=None, help="Optional JSONL of pairwise GraphRAG VLM tie-breaks")
+    p.add_argument("--pairwise-margin", type=float, default=0.25, help="Max MLP top1-top2 prob margin to trigger pairwise VLM tie-break")
     p.add_argument("--cv-folds", type=int, default=5, help="Stratified k-fold CV (0 disables CV)")
     p.add_argument(
         "--exclude-unknown",
@@ -1023,6 +1178,12 @@ def main(argv: list[str] | None = None) -> int:
         use_motion_features=args.use_motion_features,
         debias_video_bg=args.debias_video_bg,
         debias_video_bg_beta=args.debias_video_bg_beta,
+        dual_stream_bg=args.dual_stream_bg,
+        triphase_pool=args.triphase_pool,
+        pose_physics_dir=args.pose_physics_dir,
+        rag_bridge_dir=args.rag_bridge_dir,
+        pairwise_vlm_cache_path=args.pairwise_vlm_cache,
+        pairwise_margin=args.pairwise_margin,
         cv_folds=args.cv_folds,
         exclude_unknown=args.exclude_unknown,
         external_labels_path=args.external_labels,

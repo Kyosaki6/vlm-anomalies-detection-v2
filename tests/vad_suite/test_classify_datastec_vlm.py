@@ -137,3 +137,28 @@ def test_find_peak_motion_window_s_localizes_burst_and_handles_short_video():
         find_peak_motion_window_s(embs, sample_fps=0.0, window_s=8.0)
     with pytest.raises(ValueError):
         find_peak_motion_window_s(embs, sample_fps=2.0, window_s=-1.0)
+
+
+def test_find_mil_peak_window_and_pairwise_disambiguate():
+    from scripts.classify_datastec_vlm import (
+        PAIRWISE_DISAMBIG_PROMPTS,
+        disambiguate_pair_vlm,
+        find_mil_peak_window_s,
+    )
+    from vad.verify.qwen3_soft import Qwen3SoftVerifier
+
+    # 60s video @ 2fps; MIL peak at indices 80..85 (40s..42.5s)
+    probs = np.full(120, 0.05, dtype=np.float32)
+    probs[80:86] = 0.92
+    s, e = find_mil_peak_window_s(probs, sample_fps=2.0, window_s=8.0)
+    assert 36.5 <= s <= 38.5 and 44.5 <= e <= 46.5
+    assert ("Stealing", "Unauthorized_Access") in PAIRWISE_DISAMBIG_PROMPTS
+    assert ("Fallen_Person", "Sleeping_On_Duty") in PAIRWISE_DISAMBIG_PROMPTS
+
+    v_yes = Qwen3SoftVerifier(logit_runner=lambda sys_p, usr_p, f: (3.0, -1.0))
+    chosen_a, p_a = disambiguate_pair_vlm(v_yes, ["f1", "f2"], "Stealing", "Unauthorized_Access")
+    assert chosen_a == "Stealing" and p_a > 0.90
+
+    v_no = Qwen3SoftVerifier(logit_runner=lambda sys_p, usr_p, f: (-3.0, 1.0))
+    chosen_b, p_b = disambiguate_pair_vlm(v_no, ["f1", "f2"], "Stealing", "Unauthorized_Access")
+    assert chosen_b == "Unauthorized_Access" and p_b < 0.10
