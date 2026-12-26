@@ -65,9 +65,9 @@
 | Run | Result JSON | Dataset | Micro AUC `[95% CI]` | Micro AP | Macro VidAUC | FA/hr | Key Per-Class Highlights |
 |---|---|---|---:|---:|---:|---:|---|
 | `C1_v6a_arch_joint` | `eval_C1_v6a_arch_joint_ucf.json` | UCF (290) | 87.58% `[82.30, 91.65]` | 37.23% | 74.45% | 4.16 | `Stealing 92.39%`, `Abuse 83.75%`, `Arrest 83.22%`, `Arson 69.78%` |
-| `C1_v6a_replay` | `eval_C1_v6a_replay_ucf.json` | UCF (290) | 88.34% `[83.92, 92.08]` | 37.82% | 74.94% | 4.83 | `Stealing 92.27% / 70.81% AP`, `Robbery 89.52%`, `Abuse 86.83%`, `RoadAccidents 75.50%`, `Assault 75.56% / 64.76% AP` |
+| `C1_v6a_replay` | `eval_C1_v6a_replay_ucf.json` | UCF (290) | 88.34% `[83.92, 92.08]` | **38.31%** | 74.94% | 4.83 | `Stealing 92.27% / 70.81% AP`, `Robbery 89.52%`, `Abuse 86.83%`, `RoadAccidents 75.50%`, `Assault 75.56% / 64.76% AP` |
 | `C1_v6a_arch_joint` | `eval_C1_v6a_arch_joint_xd.json` | XD (799) | 94.43% `[93.38, 95.33]` | 79.45% | 82.81% | **2.62** | `Abuse 84.55%`, `Shooting 84.01%`, `Riot 84.23%`, `Fighting 88.93%` |
-| **`C1_v6a_replay`** | `eval_C1_v6a_replay_xd.json` | **XD (799)** | 94.39% `[93.31, 95.33]` | 79.66% | **83.31%** | 4.21 | **`Abuse 86.34%`**, **`Shooting 84.48%`**, **`Riot 85.04% / 93.31% AP`**, **`Fighting 89.25%`**, `Explosion 85.79%` |
+| **`C1_v6a_replay`** | `eval_C1_v6a_replay_xd.json` | **XD (799)** | 94.39% `[93.31, 95.33]` | 78.40% | **83.31%** | 4.21 | **`Abuse 86.34%`**, **`Shooting 84.48%`**, **`Riot 85.04% / 93.31% AP`**, **`Fighting 89.25%`**, `Explosion 85.79%` |
 
 ---
 
