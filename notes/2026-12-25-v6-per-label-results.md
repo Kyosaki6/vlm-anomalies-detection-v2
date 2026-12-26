@@ -52,12 +52,22 @@
 | `D1_v6_dual_141` (neg) | `eval_D1_v6_dual_141_datastec.json` | 141 | 0.7305 | 0.5522 | 0.6626 | 0.6111 | 0.6757 | 0.8696 | 0.3077 | **0.8491** | 0.0000 |
 | `D1_v6_ragbridge_141` | `eval_D1_v6_ragbridge_141_datastec.json` | 141 | 0.7801 | 0.6508 | 0.7810 | 0.6286 | 0.7606 | **0.9767** | 0.7059 | 0.8333 | 0.0000 |
 | `D1_v6_phys_rag5c_141` | `eval_D1_v6_phys_rag5c_141_datastec.json` | 141 | 0.7730 | 0.6508 | 0.7809 | **0.6452** | 0.7246 | **0.9767** | **0.7368** | 0.8214 | 0.0000 |
-| **`D1_v6_phys_ragjoint_141`** | `eval_D1_v6_phys_ragjoint_141_datastec.json` | **141** | **0.7872** | **0.6531** | **0.7837** | **0.6452** | **0.7826** | **0.9767** | 0.7000 | 0.8142 | 0.0000 |
+| `D1_v6_phys_ragjoint_141` | `eval_D1_v6_phys_ragjoint_141_datastec.json` | 141 | **0.7872** | 0.6531 | 0.7837 | **0.6452** | **0.7826** | **0.9767** | 0.7000 | 0.8142 | 0.0000 |
+| **`D1_v6_pairwise_141` (GPU Phase 5)** | `eval_D1_v6_pairwise_141_datastec.json` | **141** | **0.7872** | **0.6574** | **0.7889** | **0.6452** | 0.7714 | **0.9767** | **0.7368** | 0.8142 | 0.0000 |
 | `D1_v4_curated` (base) | `eval_D1_v4_curated_datastec.json` | 167 | — | 0.5830 | — | 0.6000 | — | — | — | 0.6210 | 0.1250 |
 | `D1_v6_dual_167` (neg) | `eval_D1_v6_dual_167_datastec.json` | 167 | 0.5868 | 0.4603 | 0.4603 | 0.5581 | **0.6750** | 0.8085 | 0.0000 | 0.6555 | 0.0645 |
 | **`D1_v6_ragbridge_167`** | `eval_D1_v6_ragbridge_167_datastec.json` | **167** | 0.6228 | **0.5947** | **0.5947** | **0.6250** | 0.6494 | **0.9302** | **0.5556** | 0.6207 | **0.1875** |
 | **`D1_v6_phys_ragjoint_167`** | `eval_D1_v6_phys_ragjoint_167_datastec.json` | **167** | **0.6407** | 0.5831 | 0.5831 | 0.5652 | 0.6667 | 0.9091 | 0.5263 | **0.6885** | 0.1429 |
 | `D1_v6_phys_ragjoint_194` (neg) | `eval_D1_v6_phys_ragjoint_194_datastec.json` | 194 | 0.5567 | 0.5221 | 0.5221 | 0.5714 | 0.6575 | 0.6364 | 0.5455 | 0.5280 | **0.1935** |
+
+### 2.3 GPU Wave 1 (`C1_v6a_arch_joint` & `C1_v6a_replay` — v6 Architecture Pre-CC-Distillation)
+
+| Run | Result JSON | Dataset | Micro AUC `[95% CI]` | Micro AP | Macro VidAUC | FA/hr | Key Per-Class Highlights |
+|---|---|---|---:|---:|---:|---:|---|
+| `C1_v6a_arch_joint` | `eval_C1_v6a_arch_joint_ucf.json` | UCF (290) | 87.58% `[82.30, 91.65]` | 37.23% | 74.45% | 4.16 | `Stealing 92.39%`, `Abuse 83.75%`, `Arrest 83.22%`, `Arson 69.78%` |
+| `C1_v6a_replay` | `eval_C1_v6a_replay_ucf.json` | UCF (290) | 88.34% `[83.92, 92.08]` | 37.82% | 74.94% | 4.83 | `Stealing 92.27% / 70.81% AP`, `Robbery 89.52%`, `Abuse 86.83%`, `RoadAccidents 75.50%`, `Assault 75.56% / 64.76% AP` |
+| `C1_v6a_arch_joint` | `eval_C1_v6a_arch_joint_xd.json` | XD (799) | 94.43% `[93.38, 95.33]` | 79.45% | 82.81% | **2.62** | `Abuse 84.55%`, `Shooting 84.01%`, `Riot 84.23%`, `Fighting 88.93%` |
+| **`C1_v6a_replay`** | `eval_C1_v6a_replay_xd.json` | **XD (799)** | 94.39% `[93.31, 95.33]` | 79.66% | **83.31%** | 4.21 | **`Abuse 86.34%`**, **`Shooting 84.48%`**, **`Riot 85.04% / 93.31% AP`**, **`Fighting 89.25%`**, `Explosion 85.79%` |
 
 ---
 

@@ -361,3 +361,41 @@ Foreign `sd_repro_job_wp*` jobs finished; two clean idle readings separated by 1
 | Result | `tailscale ping` → `no matching peer`; `ssh -o BatchMode=yes -o ConnectTimeout=8 gx10@100.104.163.47` → `Connection timed out` |
 | Root cause | Workstation Tailscale profile is currently switched away from the tailnet containing `aitopatom-d4ac` (previously `fedora` was `100.122.43.111` on that tailnet). |
 | Verdict | **no-go** (do not modify host Tailscale config autonomously; requires user to switch back to the GB10 tailnet and confirm a clean two-reading idle `go` gate before running `v6a` eval and Phases 1–5 GPU jobs) |
+
+## 2026-12-25 21:03 no-go (GB10 reconnected via `c337`, GPU still busy at 95%)
+
+| Field | Value |
+|---|---|
+| Timestamp | 2026-12-25T21:03:10+07:00, read from the box (`date -Iseconds`) |
+| Host | `aitopatom-d4ac`, reached as `gx10@100.104.163.47` port 22 |
+| GPU util | 95% |
+| Temperature | 74 C |
+| Memory | `[N/A]` (GB10 unified memory). Host `free -h`: 121 GiB total, 90 GiB available |
+| Resident PIDs | `615833` `/home/gx10/acl2027_cutover/.venv/bin/python` (15467 MiB); `625945` `/home/gx10/projects/mixedwm/.venv/bin/python` (2291 MiB); `625964` `/home/gx10/projects/mixedwm/.venv/bin/python` (2293 MiB) |
+| Verdict | **no-go** (for GPU launches; CPU-only `CUDA_VISIBLE_DEVICES=""` eval of `temporal_mil_v6a_arch_joint_so400m.pt` ran cleanly) |
+
+## 2026-12-25 22:38 go
+
+Two clean idle readings separated by 10m 50s, zero foreign compute processes resident.
+
+| Field | Value |
+|---|---|
+| Timestamp | 2026-12-25T22:38:15+07:00, read from the box (`date -Iseconds`) |
+| Host | `aitopatom-d4ac`, reached as `gx10@100.104.163.47` port 22 |
+| GPU util | 0% (first reading at `22:27:25+07:00` was also 0%, 56 C) |
+| Temperature | 47 C |
+| Memory | `[N/A]` (GB10 unified memory). Host `free -h`: 121 GiB total, 114 GiB available |
+| Resident PIDs | none (`nvidia-smi --query-compute-apps` returned 0 rows on both readings) |
+| Verdict | **go** (clears v6 GPU execution: `v6a_replay` + Phase 5 `Data_stec` pairwise VLM + Phase 1 class-conditioned pseudo-labeling + Phase 2 `C1_v6` + Phase 3 `C2_v6` + Phase 4 `C3_v6` visual prompting & VERA priors) |
+
+## 2026-12-26 07:31 no-go (foreign compute active after server restart)
+
+| Field | Value |
+|---|---|
+| Timestamp | 2026-12-26T07:31:56+07:00, read from the box (`date -Iseconds`) |
+| Host | `aitopatom-d4ac`, reached as `gx10@100.104.163.47` port 22 |
+| GPU util | 82% (Reading #1 at `07:21:03+07:00` was `0%`, `45 °C`, but foreign jobs started within the 10-minute window) |
+| Temperature | 68 C |
+| Memory | `[N/A]` (GB10 unified memory). Host `free -h`: 121 GiB total, 72 GiB available |
+| Resident PIDs | `835695` `/home/gx10/claude_tmp/ecd_env/bin/python` (7841 MiB); `839100`, `839110`, `839111` `/home/gx10/projects/mixedwm/.venv/bin/python` (5732 MiB each) |
+| Verdict | **no-go** (do not launch GPU jobs or kill foreign PIDs; 330/399 Phase 1A UCF CC videos / `4,323` clips already safely cached in `cache/pseudo_labels_v6_cc/ucf_verdicts_cc.jsonl` for instant resume once GB10 clears) |
