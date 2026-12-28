@@ -206,3 +206,48 @@ def test_classify_datastec_pairwise_mode_resumable_and_nonnegative_cached_count(
     assert s2["newly_classified"] == 0
     assert s2["cached_reused"] == 4
     assert calls["n"] == 4
+
+
+def test_classify_datastec_respects_external_labels_for_only_labelled_and_only_unknown(tmp_path: Path):
+    from scripts.classify_datastec_vlm import classify_datastec_videos
+
+    manifest = tmp_path / "stec_ext.csv"
+    with open(manifest, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=["video_id", "path", "split", "dataset"])
+        w.writeheader()
+        w.writerow({"video_id": "v_lbl", "path": str(tmp_path / "v_lbl.mp4"), "split": "NGÃ", "dataset": "data_stec"})
+        w.writerow({"video_id": "v_ext", "path": str(tmp_path / "v_ext.mp4"), "split": "SmartHome Bench LLM", "dataset": "data_stec"})
+        w.writerow({"video_id": "v_oos", "path": str(tmp_path / "v_oos.mp4"), "split": "SmartHome Bench LLM", "dataset": "data_stec"})
+
+    ext_csv = tmp_path / "ext.csv"
+    ext_csv.write_text("video_id,event_type\nv_ext,Unauthorized_Access\n", encoding="utf-8")
+
+    seen_lbl: list[str] = []
+
+    def fake_json(sys_p: str, usr_p: str, frames):
+        seen_lbl.append(frames[0])
+        return '{"event_type": "Normal", "confidence": 0.9, "caption": "ok"}'
+
+    s_lbl = classify_datastec_videos(
+        manifest_path=manifest,
+        out_jsonl=tmp_path / "lbl.jsonl",
+        only_labelled=True,
+        external_labels_path=ext_csv,
+        json_runner=fake_json,
+        frame_loader=lambda vp, n: [Path(vp).stem] * n,
+    )
+    assert s_lbl["total_videos"] == 2
+    assert set(seen_lbl) == {"v_lbl", "v_ext"}
+
+    seen_unk: list[str] = []
+    s_unk = classify_datastec_videos(
+        manifest_path=manifest,
+        out_jsonl=tmp_path / "unk.jsonl",
+        only_unknown=True,
+        external_labels_path=ext_csv,
+        json_runner=lambda sp, up, f: (seen_unk.append(f[0]) or '{"event_type": "Unknown", "confidence": 0.8, "caption": "oos"}'),
+        frame_loader=lambda vp, n: [Path(vp).stem] * n,
+    )
+    assert s_unk["total_videos"] == 1
+    assert seen_unk == ["v_oos"]
+

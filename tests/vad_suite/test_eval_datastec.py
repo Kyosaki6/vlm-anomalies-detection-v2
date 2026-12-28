@@ -704,3 +704,56 @@ def test_triphase_pool_and_rag_bridge_and_pairwise_tiebreak(tmp_path: Path):
     )
     assert classes[int(preds[0])] == "Unauthorized_Access"
     assert classes[int(preds[1])] == "Stealing"
+
+
+def test_evaluate_datastec_exclude_unknown_also_excludes_unknown_from_auc(tmp_path: Path):
+    """--exclude-unknown must exclude Unknown from zero_shot_video_auc and binary counts, not just the head."""
+    dim = 16
+    model = TemporalMILModel(in_dim=dim, hidden_dim=8, num_layers=1, num_heads=2, dropout=0.0)
+    ckpt = tmp_path / "mil.pt"
+    torch.save(
+        {
+            "state_dict": model.state_dict(),
+            "config": {
+                "in_dim": dim, "hidden_dim": 8, "num_layers": 1, "num_heads": 2, "dropout": 0.0,
+                "model_id": "fake/siglip2", "fps": 2.0, "debias_beta": 0.5,
+            },
+        },
+        ckpt,
+    )
+    cache_dir = tmp_path / "cache"
+    rng = np.random.default_rng(42)
+    rows = []
+    # 2 Stealing, 2 Normal, and 10 Unknown (SmartHome Bench LLM)
+    for i in range(2):
+        save_embeddings(rng.normal(loc=1.5, scale=0.1, size=(6, dim)).astype(np.float32), "fake/siglip2", f"s_{i}", 2.0, cache_dir)
+        save_embeddings(rng.normal(loc=-1.5, scale=0.1, size=(6, dim)).astype(np.float32), "fake/siglip2", f"n_{i}", 2.0, cache_dir)
+        rows.append({"video_id": f"s_{i}", "path": "Ăn trộm/v.mp4", "dataset": "data_stec", "split": "Ăn trộm", "n_frames": "", "fps": ""})
+        rows.append({"video_id": f"n_{i}", "path": "Security_guard_standing/v.mp4", "dataset": "data_stec", "split": "Security_guard_standing", "n_frames": "", "fps": ""})
+    for i in range(10):
+        save_embeddings(rng.normal(loc=5.0, scale=0.1, size=(6, dim)).astype(np.float32), "fake/siglip2", f"u_{i}", 2.0, cache_dir)
+        rows.append({"video_id": f"u_{i}", "path": "SmartHome Bench LLM/v.mp4", "dataset": "data_stec", "split": "SmartHome Bench LLM", "n_frames": "", "fps": ""})
+
+    manifest = tmp_path / "stec_auc.csv"
+    with open(manifest, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=["video_id", "path", "dataset", "split", "n_frames", "fps"])
+        w.writeheader()
+        w.writerows(rows)
+
+    res_ex = evaluate_datastec(manifest, ckpt, cache_dir=cache_dir, exclude_unknown=True, device="cpu")
+    res_inc = evaluate_datastec(manifest, ckpt, cache_dir=cache_dir, exclude_unknown=False, device="cpu")
+
+    # Under exclude_unknown=True, binary anomaly counts must ONLY include labelled videos (2 anom + 2 normal)
+    assert res_ex["n_evaluated"] == 14
+    assert res_ex["n_unknown_excluded"] == 10
+    assert res_ex["n_anomalous"] == 2
+    assert res_ex["n_normal"] == 2
+    assert res_ex["unknown_folder_breakdown"] == {"SmartHome Bench LLM": 10}
+    # Clean labelled AUC must match whether exclude_unknown is True or False
+    assert res_ex["zero_shot_video_auc"] == res_inc["zero_shot_video_auc_labelled"]
+    assert res_ex["zero_shot_video_auc_all_incl_unknown"] == res_inc["zero_shot_video_auc"]
+    # Under exclude_unknown=False, legacy counts stay backward-compatible while exposing labelled AUC too
+    assert res_inc["n_unknown_excluded"] == 0
+    assert res_inc["n_anomalous"] == 12
+    assert res_inc["n_normal"] == 2
+

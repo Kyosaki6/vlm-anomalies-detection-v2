@@ -49,7 +49,7 @@ lấy mẫu theo **video** (`n_bootstraps=1000`, `seed=42`), và đã kiểm tra
 | Tập dữ liệu | Cấu hình | Kết quả chính | Ghi chú & giới hạn đã biết |
 |---|---|---|---|
 | **XD-Violence** (799 video đa nhãn) | `C1_v5c_distill_all_xd` (**Tier-1 only, 0 VLM calls**) / `C2_v5c_pseudo_xd` (**Vision-RAG**) | **94.89%** micro AUC `[93.92, 95.71]`, **82.41%** micro AP, **2.49 FA/hour** (`C2_v5c_pseudo_xd`: **94.21%** AUC, **75.55%** AP, **2.90 FA/hr**, `w2_rag=0.3`) | Kỷ lục mới trên XD-Violence, vượt cả mốc Tier-2 VLM trước (`C3_v3b_asym`: `93.62%` AUC / `75.68%` AP); `C2_v5c_pseudo_ucf` đạt **88.72%** AUC / **37.95%** AP / **2.50 FA/hr** với `w2_rag=0.1` |
-| **`Data_stec` (`D1_v6`)** (miền an ninh thương mại S-TEC) | Zero-shot + 5-fold OOF (`--exclude-unknown`, 141 video có nhãn chuẩn, +6-D vật lý hình bóng + 4-D cầu RAG + phân giải cặp VLM) | Zero-shot video AUC **92.95%**; OOF Acc **0.7872**, Macro F1 6 lớp **0.6574** (5 lớp `n≥10`: **0.7889**); `Normal` **0.9767**, `Stealing` **0.8142** (`0.8333` RAG-bridge), `Fighting` **0.7714** (`0.7826`), `Sleeping_On_Duty` **0.7368**, `Fallen_Person` **0.6452** | Tập 167 tinh chọn đạt kỷ lục **0.5947** Macro F1 (`ragbridge_167`) và **0.6407** OOF Acc (`phys_ragjoint_167`); `406` video trong `SmartHome Bench LLM` vẫn cần duyệt thủ công |
+| **`Data_stec` (`D1_v6`)** (miền an ninh thương mại S-TEC) | Zero-shot + 5-fold OOF (`--exclude-unknown`, 141 video gốc & **378 video nhãn chuẩn SmartHome-Bench GT**, +6-D vật lý hình bóng + 4-D cầu RAG + phân giải cặp VLM) | Tập 141: OOF Acc **0.7872**, Macro F1 6 lớp **0.6574** (5 lớp `n≥10`: **0.7889**), zero-shot AUC sạch **72.26%**; Tập **378 GT** (`eval_D1_v6_smarthome_gt_378_datastec.json`): OOF Acc **0.7804**, `Normal` **0.9171** (`n=194`), `Stealing` **0.7668** (`n=101`), `Fighting` **0.6667**, `Unauthorized_Access` **0.2069** (`n=16`) | Đã khớp **406/406** clip `SmartHome Bench LLM` với nhãn gốc `SmartHome-Bench` (`results/datastec_smarthome_gt_labels.csv`: **237** nhãn S-TEC chuẩn + **169** clip ngoài phạm vi động vật/thú cưng được tách sạch); số `92.95%` cũ bị phồng do lỗi `--exclude-unknown` chưa loại `Unknown` khỏi AUC |
 
 Dữ liệu đã tính sẵn trong repo: 290 kết quả tầng 1 zero-shot (`results/run_A4c/`), 307 cửa sổ đã được VLM
 thật kiểm chứng (`results/verify/`, 129 xác nhận), **101 cảnh báo trong 72 video**, các file đánh giá
@@ -139,8 +139,9 @@ danh sách cảnh báo kèm lực lượng ứng cứu) và tab **Overview** (b�
     `Robbery (-15.01%)`, `Abuse (-7.32%)`; `Shoplifting` còn thấp (`61.73%` VidAUC).
   - `C2` FAISS RAG đạt **85.68%** AUC trên UCF-Crime và **91.27%** AUC (`62.12%` AP) trên XD-Violence
     (unified KB).
-  - `Data_stec` `D1` (5-fold OOF trên 141 video có nhãn chuẩn, tách riêng 406 video chưa gán nhãn trong
-    `SmartHome Bench LLM`) nâng `Stealing` F1 từ `31.58%` lên **83.02%** và zero-shot video AUC lên **92.95%**.
+  - `Data_stec` `D1` (5-fold OOF trên 141 video có nhãn gốc, và mở rộng lên **378 video** sau khi khớp 406/406 clip
+    `SmartHome Bench LLM` với nhãn gốc SmartHome-Bench) nâng `Stealing` F1 từ `31.58%` lên **83.02%** (`141`) /
+    **76.68%** (`378`), OOF Acc **78.72%** (`141`) / **78.04%** (`378`), và zero-shot video AUC sạch **72.26%** (`141`).
 
 ## Clip demo
 

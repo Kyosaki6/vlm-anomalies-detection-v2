@@ -1011,8 +1011,27 @@ def evaluate_datastec(
     if not video_scores:
         raise RuntimeError(f"No cached Data_stec embeddings found for manifest={manifest_path}, model={mid}, fps={fps}")
 
-    raw_auc = roc_auc(video_scores, video_is_anom)
-    vid_auc = None if math.isnan(raw_auc) else round(float(raw_auc), 4)
+    raw_auc_all = roc_auc(video_scores, video_is_anom)
+    vid_auc_all = None if math.isnan(raw_auc_all) else round(float(raw_auc_all), 4)
+
+    labelled_idx = [i for i, lbl in enumerate(mapped_labels) if lbl != "Unknown"]
+    labelled_scores = [video_scores[i] for i in labelled_idx]
+    labelled_is_anom = [video_is_anom[i] for i in labelled_idx]
+    raw_auc_labelled = roc_auc(labelled_scores, labelled_is_anom) if labelled_scores else float("nan")
+    vid_auc_labelled = None if math.isnan(raw_auc_labelled) else round(float(raw_auc_labelled), 4)
+
+    if exclude_unknown:
+        n_unknown_excluded = len(video_scores) - len(labelled_scores)
+        n_anomalous_out = int(sum(labelled_is_anom))
+        n_normal_out = int(len(labelled_is_anom) - n_anomalous_out)
+        flagged_out = int(sum(s >= threshold for s in labelled_scores))
+        vid_auc = vid_auc_labelled
+    else:
+        n_unknown_excluded = 0
+        n_anomalous_out = int(sum(video_is_anom))
+        n_normal_out = int(len(video_is_anom) - n_anomalous_out)
+        flagged_out = flagged_count
+        vid_auc = vid_auc_all
 
     category_summary = {}
     for cat, scs in sorted(per_category_scores.items()):
@@ -1075,9 +1094,12 @@ def evaluate_datastec(
         "checkpoint": str(checkpoint_path),
         "n_evaluated": len(video_scores),
         "n_skipped": skipped,
-        "n_anomalous": int(sum(video_is_anom)),
-        "n_normal": int(len(video_is_anom) - sum(video_is_anom)),
+        "n_unknown_excluded": n_unknown_excluded,
+        "n_anomalous": n_anomalous_out,
+        "n_normal": n_normal_out,
         "zero_shot_video_auc": vid_auc,
+        "zero_shot_video_auc_labelled": vid_auc_labelled,
+        "zero_shot_video_auc_all_incl_unknown": vid_auc_all,
         "threshold": threshold,
         "use_text_prototypes": bool(active_protos is not None),
         "use_motion_features": bool(use_motion_features),
@@ -1088,7 +1110,7 @@ def evaluate_datastec(
         "low_shot_proto_alpha": float(low_shot_proto_alpha),
         "proto_temp": float(proto_temp),
         "proto_norm": str(proto_norm),
-        "flagged_above_threshold": flagged_count,
+        "flagged_above_threshold": flagged_out,
         "category_counts": dict(Counter(mapped_labels)),
         "unknown_folder_breakdown": dict(unknown_folders.most_common(50)),
         "category_summary": category_summary,
@@ -1123,7 +1145,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument(
         "--exclude-unknown",
         action="store_true",
-        help="Exclude unlabelled Unknown videos when training/cross-validating the multi-class head",
+        help="Exclude unlabelled Unknown videos from binary zero-shot AUC and multi-class head training/CV",
     )
     p.add_argument(
         "--external-labels",

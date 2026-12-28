@@ -25,7 +25,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from scripts.eval_datastec import map_datastec_folder_to_event  # noqa: E402
+from scripts.eval_datastec import load_external_labels, map_datastec_folder_to_event  # noqa: E402
 from scripts.eval_temporal_mil import load_mil_checkpoint, score_embeddings_mil  # noqa: E402
 from vad.embed.cache import DEFAULT_CACHE_DIR, has_cached, load_embeddings  # noqa: E402
 from vad.verify.qwen3_soft import DEFAULT_QWEN3_MODEL_ID, JsonRunner, LogitRunner, Qwen3SoftVerifier  # noqa: E402
@@ -277,6 +277,7 @@ def classify_datastec_videos(
     export_review_csv: str | Path | None = None,
     only_labelled: bool = False,
     only_unknown: bool = False,
+    external_labels_path: str | Path | None = None,
     n_frames: int = 12,
     model_id: str = DEFAULT_QWEN3_MODEL_ID,
     device: str | None = None,
@@ -338,6 +339,8 @@ def classify_datastec_videos(
     with open(manifest_path, newline="", encoding="utf-8-sig") as f:
         rows = list(csv.DictReader(f))
 
+    ext_labels = load_external_labels(external_labels_path) if external_labels_path is not None else {}
+
     total = 0
     newly = 0
     cached_reused = 0
@@ -369,7 +372,10 @@ def classify_datastec_videos(
     for r in rows:
         vid = str(r["video_id"]).strip()
         raw_folder = r.get("split") or r.get("path", "")
-        mapped_lbl, _ = map_datastec_folder_to_event(raw_folder)
+        if vid in ext_labels:
+            mapped_lbl = ext_labels[vid]
+        else:
+            mapped_lbl, _ = map_datastec_folder_to_event(raw_folder)
         is_unk = mapped_lbl == "Unknown"
         if only_labelled and is_unk:
             continue
@@ -471,6 +477,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--export-review-csv", default=None)
     p.add_argument("--only-labelled", action="store_true")
     p.add_argument("--only-unknown", action="store_true")
+    p.add_argument(
+        "--external-labels",
+        default=None,
+        help="Optional CSV (video_id,event_type) overriding Unknown folder labels before --only-labelled/--only-unknown filtering",
+    )
     p.add_argument("--skip-unreadable", action="store_true", help="Skip corrupt/unreadable videos instead of aborting")
     p.add_argument("--peak-zoom", action="store_true", help="Zoom sampling onto peak-motion or MIL-peak window using cached embeddings")
     p.add_argument("--mil-checkpoint", default=None, help="Optional TemporalMIL checkpoint for MIL-guided peak zoom")
@@ -492,6 +503,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         export_review_csv=args.export_review_csv,
         only_labelled=args.only_labelled,
         only_unknown=args.only_unknown,
+        external_labels_path=args.external_labels,
         skip_unreadable=args.skip_unreadable,
         peak_zoom=args.peak_zoom,
         zoom_window_s=args.zoom_window_s,
