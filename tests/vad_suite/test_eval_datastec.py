@@ -882,4 +882,51 @@ def test_evaluate_datastec_deduplicate_domain_filter_and_domain_breakdown(tmp_pa
         evaluate_datastec(manifest, ckpt, cache_dir=cache_dir, device="cpu", domain_filter="nonexistent_domain")
 
 
+def test_compute_normal_reference_scores_recovers_domain_shifted_auc_and_handles_edge_cases():
+    from scripts.eval_datastec import compute_normal_reference_scores
+
+    rng = np.random.default_rng(99)
+    # Simulate Ring doorbell domain: Normal frames cluster around +e0, Anomalous frames have a burst around +e1
+    # while raw MIL gives ~0.90 to BOTH (coin-flip raw AUC = 0.5)
+    embs = []
+    is_anom = []
+    mil_scores = []
+    for _ in range(8):
+        base = np.zeros((10, 8), dtype=np.float32)
+        base[:, 0] = 1.0
+        base += rng.normal(0.0, 0.05, size=(10, 8)).astype(np.float32)
+        embs.append(base)
+        is_anom.append(False)
+        mil_scores.append(0.90)
+    for _ in range(8):
+        base = np.zeros((10, 8), dtype=np.float32)
+        base[:, 0] = 1.0
+        base[4:7, 0] = 0.0
+        base[4:7, 1] = 1.0
+        base += rng.normal(0.0, 0.05, size=(10, 8)).astype(np.float32)
+        embs.append(base)
+        is_anom.append(True)
+        mil_scores.append(0.90)
+
+    res = compute_normal_reference_scores(embs, is_anom, calib_frac=0.25, seed=42, mil_scores=mil_scores)
+    assert res["calibrated"] is True
+    assert res["protocol"] == "training_free_normal_reference"
+    assert res["n_calib_normal"] == 2
+    assert res["n_eval_normal"] == 6
+    assert res["n_eval_anomalous"] == 8
+    assert res["raw_mil_eval_auc"] == pytest.approx(0.5, abs=1e-4)
+    assert res["normref_video_auc"] > 0.95
+
+    # Review Focus #4: < 2 normal videos -> graceful uncalibrated result, no crash, no leak
+    tiny = compute_normal_reference_scores(embs[:1] + embs[8:10], [False, True, True], calib_frac=0.25, seed=42)
+    assert tiny["calibrated"] is False
+    assert tiny["normref_video_auc"] is None
+    assert tiny["reason"] is not None
+
+    # Hostile calib_frac rejected
+    with pytest.raises(ValueError):
+        compute_normal_reference_scores(embs, is_anom, calib_frac=1.0)
+
+
+
 

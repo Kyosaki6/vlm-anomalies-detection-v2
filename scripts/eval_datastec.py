@@ -937,6 +937,118 @@ def cross_validate_datastec_head(
     return out_cv
 
 
+def compute_normal_reference_scores(
+    video_embs: Sequence[np.ndarray],
+    is_anomalous: Sequence[bool],
+    *,
+    calib_frac: float = 0.25,
+    top_k_frac: float = 0.125,
+    seed: int = 42,
+    mil_scores: Sequence[float] | None = None,
+    mil_blend: float = 0.5,
+    max_bank_frames: int = 4096,
+) -> dict[str, Any]:
+    """Leak-free training-free + normal-reference scoring for domain-shifted cameras.
+
+    Reserves a deterministic ``calib_frac`` subset of ``Normal`` videos as a normal-reference
+    frame bank (strictly excluded from evaluation), then scores every remaining video by top-k
+    mean cosine distance ``(1 - max_sim)`` to the normal bank.
+    """
+    if not (isinstance(calib_frac, (int, float)) and math.isfinite(float(calib_frac)) and 0.0 < float(calib_frac) < 1.0):
+        raise ValueError(f"calib_frac must be finite and in (0, 1), got {calib_frac}")
+    if not (isinstance(mil_blend, (int, float)) and math.isfinite(float(mil_blend)) and 0.0 <= float(mil_blend) <= 1.0):
+        raise ValueError(f"mil_blend must be finite and in [0, 1], got {mil_blend}")
+    if len(video_embs) != len(is_anomalous):
+        raise ValueError(f"video_embs length {len(video_embs)} != is_anomalous length {len(is_anomalous)}")
+    if mil_scores is not None and len(mil_scores) != len(video_embs):
+        raise ValueError(f"mil_scores length {len(mil_scores)} != video_embs length {len(video_embs)}")
+
+    normal_idxs = [i for i, flag in enumerate(is_anomalous) if not flag]
+    anom_idxs = [i for i, flag in enumerate(is_anomalous) if flag]
+    if len(normal_idxs) < 2 or len(anom_idxs) == 0:
+        return {
+            "protocol": "training_free_normal_reference",
+            "calibrated": False,
+            "n_calib_normal": 0,
+            "n_eval_normal": len(normal_idxs),
+            "n_eval_anomalous": len(anom_idxs),
+            "normref_video_auc": None,
+            "blended_video_auc": None,
+            "raw_mil_eval_auc": None,
+            "reason": "Need >= 2 Normal videos and >= 1 Anomalous video for leak-free calibration split",
+        }
+
+    rng = np.random.default_rng(seed)
+    perm_norm = list(normal_idxs)
+    rng.shuffle(perm_norm)
+    n_calib = max(1, min(len(perm_norm) - 1, int(round(len(perm_norm) * float(calib_frac)))))
+    calib_set = set(perm_norm[:n_calib])
+    eval_idxs = [i for i in range(len(video_embs)) if i not in calib_set]
+
+    bank_parts: list[np.ndarray] = []
+    for idx in sorted(calib_set):
+        arr = np.asarray(video_embs[idx], dtype=np.float32)
+        if arr.ndim != 2 or arr.shape[0] == 0 or not np.isfinite(arr).all():
+            raise ValueError(f"Invalid calibration embeddings at index {idx}: shape={arr.shape}")
+        u = arr / np.maximum(np.linalg.norm(arr, axis=-1, keepdims=True), 1e-8)
+        bank_parts.append(u)
+    bank = np.concatenate(bank_parts, axis=0)
+    if bank.shape[0] > max_bank_frames:
+        sel = np.linspace(0, bank.shape[0] - 1, num=max_bank_frames, dtype=np.int64)
+        bank = bank[sel]
+    bank_t = bank.T
+
+    normref_scores: list[float] = []
+    eval_is_anom: list[bool] = []
+    for idx in eval_idxs:
+        arr = np.asarray(video_embs[idx], dtype=np.float32)
+        if arr.ndim != 2 or arr.shape[0] == 0 or not np.isfinite(arr).all():
+            raise ValueError(f"Invalid evaluation embeddings at index {idx}: shape={arr.shape}")
+        u = arr / np.maximum(np.linalg.norm(arr, axis=-1, keepdims=True), 1e-8)
+        sims = u @ bank_t
+        dists = 1.0 - sims.max(axis=1)
+        k = max(1, int(round(len(dists) * top_k_frac)))
+        normref_scores.append(float(np.sort(dists)[-k:].mean()))
+        eval_is_anom.append(bool(is_anomalous[idx]))
+
+    nr_auc_raw = roc_auc(normref_scores, eval_is_anom)
+    nr_auc = None if math.isnan(nr_auc_raw) else round(float(nr_auc_raw), 4)
+
+    raw_mil_eval_auc: float | None = None
+    blended_auc: float | None = None
+    if mil_scores is not None:
+        eval_mil = np.asarray([float(mil_scores[i]) for i in eval_idxs], dtype=np.float64)
+        eval_nr = np.asarray(normref_scores, dtype=np.float64)
+        m_auc_raw = roc_auc(eval_mil, eval_is_anom)
+        raw_mil_eval_auc = None if math.isnan(m_auc_raw) else round(float(m_auc_raw), 4)
+        # Rank-normalize both streams on eval_idxs for scale-invariant blending
+        def _rank01(x: np.ndarray) -> np.ndarray:
+            if x.size <= 1 or float(x.max() - x.min()) <= 1e-12:
+                return np.full_like(x, 0.5, dtype=np.float64)
+            order = np.argsort(x, kind="mergesort")
+            ranks = np.empty_like(x, dtype=np.float64)
+            ranks[order] = np.linspace(0.0, 1.0, num=x.size, dtype=np.float64)
+            return ranks
+
+        blend = (1.0 - float(mil_blend)) * _rank01(eval_nr) + float(mil_blend) * _rank01(eval_mil)
+        b_auc_raw = roc_auc(blend, eval_is_anom)
+        blended_auc = None if math.isnan(b_auc_raw) else round(float(b_auc_raw), 4)
+
+    return {
+        "protocol": "training_free_normal_reference",
+        "calibrated": True,
+        "calib_frac": float(calib_frac),
+        "n_calib_normal": int(n_calib),
+        "n_eval_normal": int(len(normal_idxs) - n_calib),
+        "n_eval_anomalous": int(len(anom_idxs)),
+        "bank_frames": int(bank.shape[0]),
+        "normref_video_auc": nr_auc,
+        "blended_video_auc": blended_auc,
+        "raw_mil_eval_auc": raw_mil_eval_auc,
+        "reason": None,
+    }
+
+
 def evaluate_datastec(
     manifest_path: str | Path,
     checkpoint_path: str | Path,
@@ -972,6 +1084,8 @@ def evaluate_datastec(
     domain_filter: str | None = None,
     strict_guard_policy: bool = False,
     group_cv: bool = False,
+    calibrate_normal_proto: bool = False,
+    normal_calib_frac: float = 0.25,
     device: str | None = None,
     seed: int = 42,
 ) -> dict[str, Any]:
@@ -1049,6 +1163,7 @@ def evaluate_datastec(
     evaluated_vids: list[str] = []
     evaluated_domains: list[str] = []
     evaluated_groups: list[str] = []
+    evaluated_raw_embs: list[np.ndarray] = []
     unknown_folders: Counter[str] = Counter()
     external_labels_applied = 0
     flagged_count = 0
@@ -1106,6 +1221,8 @@ def evaluate_datastec(
         evaluated_vids.append(vid)
         evaluated_domains.append(r["source_domain"])
         evaluated_groups.append(r["cv_group"])
+        if calibrate_normal_proto:
+            evaluated_raw_embs.append(embs)
         if vid_score >= threshold:
             flagged_count += 1
 
@@ -1213,6 +1330,18 @@ def evaluate_datastec(
                 )
                 head_res[f"cv_{cv_folds}fold"] = cv_res
 
+    normref_res = None
+    if calibrate_normal_proto:
+        nr_idx = labelled_idx if exclude_unknown else list(range(len(video_scores)))
+        normref_res = compute_normal_reference_scores(
+            [evaluated_raw_embs[i] for i in nr_idx],
+            [video_is_anom[i] for i in nr_idx],
+            calib_frac=normal_calib_frac,
+            top_k_frac=top_k_frac,
+            seed=seed,
+            mil_scores=[video_scores[i] for i in nr_idx],
+        )
+
     return {
         "dataset": "Data_stec",
         "manifest": str(manifest_path),
@@ -1232,6 +1361,7 @@ def evaluate_datastec(
         "zero_shot_video_auc_labelled": vid_auc_labelled,
         "zero_shot_video_auc_all_incl_unknown": vid_auc_all,
         "domain_breakdown": domain_breakdown,
+        "normal_reference_calibration": normref_res,
         "threshold": threshold,
         "use_text_prototypes": bool(active_protos is not None),
         "use_motion_features": bool(use_motion_features),
@@ -1334,6 +1464,17 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Group-aware stratified CV so staged consecutive slices never split across train and val",
     )
+    p.add_argument(
+        "--calibrate-normal-proto",
+        action="store_true",
+        help="Evaluate training-free + normal-reference AUC using a leak-free normal video bank",
+    )
+    p.add_argument(
+        "--normal-calib-frac",
+        type=float,
+        default=0.25,
+        help="Fraction of Normal videos reserved as the normal-reference bank (excluded from AUC)",
+    )
     p.add_argument("--head-out", default="checkpoints/datastec_multiclass_head.pt")
     p.add_argument("--device", default=None)
     p.add_argument("--seed", type=int, default=42)
@@ -1371,6 +1512,8 @@ def main(argv: list[str] | None = None) -> int:
         domain_filter=args.domain_filter,
         strict_guard_policy=args.strict_guard_policy,
         group_cv=args.group_cv,
+        calibrate_normal_proto=args.calibrate_normal_proto,
+        normal_calib_frac=args.normal_calib_frac,
         device=args.device,
         seed=args.seed,
     )
