@@ -49,10 +49,16 @@ def _norm_key(text: str) -> str:
     return re.sub(r"[\s_\-/\\]+", " ", folded).strip()
 
 
-def map_datastec_folder_to_event(split_or_path: str) -> tuple[str, bool]:
+def map_datastec_folder_to_event(
+    split_or_path: str,
+    *,
+    strict_guard_policy: bool = False,
+) -> tuple[str, bool]:
     """Map a Data_stec folder/path name to (canonical S-TEC EventType, is_anomalous).
 
     Returns ("Normal", False) for benign baseline folders, or (EventType, True) for incident folders.
+    When ``strict_guard_policy=True``, guard policy violation folders (smoking, unprofessional
+    posture, sitting on motorbike) map to ``("Guard_Policy_Violation", True)`` instead of ``Normal``.
     """
     k = _norm_key(split_or_path)
     if any(tok in k for tok in ("an trom", "trom cap", "steal", "theft", "shoplift")):
@@ -92,6 +98,10 @@ def map_datastec_folder_to_event(split_or_path: str) -> tuple[str, bool]:
         # Non-sleeping guard activity folders without explicit anomaly cue default to Normal
         if any(tok in k for tok in ("phone", "absent", "leaving")):
             return "Sleeping_On_Duty", True
+        if strict_guard_policy and any(
+            tok in k for tok in ("smoking", "smoke", "unprofessional", "posture", "motorbike", "sitting")
+        ):
+            return "Guard_Policy_Violation", True
         return "Normal", False
     return "Unknown", True
 
@@ -138,6 +148,10 @@ STEC_CLASS_PROMPTS: dict[str, list[str]] = {
     "Fire_Leak_Damage": [
         "CCTV footage of fire flames, heavy smoke, or arson burning inside or outside a building",
         "surveillance video of a smoke cloud, water leak, or visible property damage hazard",
+    ],
+    "Guard_Policy_Violation": [
+        "CCTV footage of a uniformed security guard smoking a cigarette, lounging on a motorbike, or slouching unprofessionally while on duty",
+        "surveillance video of a security guard violating post discipline by sitting casually or smoking instead of patrolling",
     ],
 }
 

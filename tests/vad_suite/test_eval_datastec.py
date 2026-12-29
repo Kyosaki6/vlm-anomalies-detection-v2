@@ -757,3 +757,35 @@ def test_evaluate_datastec_exclude_unknown_also_excludes_unknown_from_auc(tmp_pa
     assert res_inc["n_anomalous"] == 12
     assert res_inc["n_normal"] == 2
 
+
+def test_map_datastec_folder_strict_guard_policy():
+    from scripts.eval_datastec import STEC_CLASS_PROMPTS
+
+    # Legacy default remains backward-compatible
+    assert map_datastec_folder_to_event("Security_guard_smoking") == ("Normal", False)
+    assert map_datastec_folder_to_event("Security_guard_unprofessional_posture") == ("Normal", False)
+    assert map_datastec_folder_to_event("Security_guard_sitting_in_motorbike") == ("Normal", False)
+
+    # strict_guard_policy=True stops mislabeling guard policy violations as Normal
+    assert map_datastec_folder_to_event("Security_guard_smoking", strict_guard_policy=True) == (
+        "Guard_Policy_Violation",
+        True,
+    )
+    assert map_datastec_folder_to_event("Security_guard_unprofessional_posture", strict_guard_policy=True) == (
+        "Guard_Policy_Violation",
+        True,
+    )
+    assert map_datastec_folder_to_event("Security_guard_sitting_in_motorbike", strict_guard_policy=True) == (
+        "Guard_Policy_Violation",
+        True,
+    )
+    assert map_datastec_folder_to_event("Security_guard_using_phone", strict_guard_policy=True) == (
+        "Sleeping_On_Duty",
+        True,
+    )
+    # Genuine benign guard folders remain Normal under strict mode
+    assert map_datastec_folder_to_event("Security_guard_standing", strict_guard_policy=True) == ("Normal", False)
+    assert map_datastec_folder_to_event("Patrol_Normal", strict_guard_policy=True) == ("Normal", False)
+    assert "Guard_Policy_Violation" in STEC_CLASS_PROMPTS
+
+
