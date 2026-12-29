@@ -31,6 +31,12 @@ import torch.nn as nn
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from scripts.eval_temporal_mil import load_mil_checkpoint, score_embeddings_mil  # noqa: E402
+from vad.datasets.datastec_hygiene import (  # noqa: E402
+    SOURCE_DOMAINS,
+    classify_source_domain,
+    deduplicate_datastec_records,
+    extract_cv_group,
+)
 from vad.embed.cache import DEFAULT_CACHE_DIR, has_cached, load_embeddings  # noqa: E402
 from vad.eval.metrics import roc_auc  # noqa: E402
 from vad.features.pose_physics import POSE_PHYSICS_DIM, load_pose_physics  # noqa: E402
@@ -718,6 +724,7 @@ def cross_validate_datastec_head(
     vlm_fallback_conf: float = 0.70,
     pairwise_cache: dict[tuple[str, tuple[str, str]], tuple[str, float]] | None = None,
     pairwise_margin: float = 0.25,
+    groups: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Stratified k-fold out-of-fold evaluation for DataStecMultiClassHead.
 
@@ -768,13 +775,44 @@ def cross_validate_datastec_head(
 
     rng = np.random.default_rng(seed)
     folds: list[list[int]] = [[] for _ in range(n_splits)]
-    cursor = 0
-    for c_idx in range(len(classes)):
-        idxs = np.where(y_all == c_idx)[0]
-        rng.shuffle(idxs)
-        for pos, sample_idx in enumerate(idxs):
-            folds[(cursor + pos) % n_splits].append(int(sample_idx))
-        cursor = (cursor + len(idxs)) % n_splits
+    group_cv_used = groups is not None
+    n_groups = 0
+    single_group_classes: list[str] = []
+
+    if groups is not None:
+        if len(groups) != n_samples:
+            raise ValueError(f"groups length {len(groups)} != {n_samples} labels")
+        group_to_idxs: dict[str, list[int]] = defaultdict(list)
+        cls_groups_seen: dict[int, set[str]] = defaultdict(set)
+        for sample_i, g_raw in enumerate(groups):
+            g = str(g_raw)
+            group_to_idxs[g].append(sample_i)
+            cls_groups_seen[int(y_all[sample_i])].add(g)
+        n_groups = len(group_to_idxs)
+        single_group_classes = sorted(
+            classes[c_i] for c_i in range(len(classes)) if len(cls_groups_seen.get(c_i, set())) <= 1
+        )
+        # Stratify groups by their majority class and assign whole groups round-robin
+        by_maj_cls: dict[int, list[str]] = defaultdict(list)
+        for g in sorted(group_to_idxs.keys()):
+            g_counts = np.bincount(y_all[group_to_idxs[g]], minlength=len(classes))
+            maj_c = int(np.argmax(g_counts))
+            by_maj_cls[maj_c].append(g)
+        cursor = 0
+        for c_idx in range(len(classes)):
+            g_list = list(by_maj_cls.get(c_idx, []))
+            rng.shuffle(g_list)
+            for pos, g in enumerate(g_list):
+                folds[(cursor + pos) % n_splits].extend(group_to_idxs[g])
+            cursor = (cursor + len(g_list)) % n_splits
+    else:
+        cursor = 0
+        for c_idx in range(len(classes)):
+            idxs = np.where(y_all == c_idx)[0]
+            rng.shuffle(idxs)
+            for pos, sample_idx in enumerate(idxs):
+                folds[(cursor + pos) % n_splits].append(int(sample_idx))
+            cursor = (cursor + len(idxs)) % n_splits
 
     dev = torch.device(device)
     oof_preds = np.full(n_samples, -1, dtype=np.int64)
@@ -884,14 +922,19 @@ def cross_validate_datastec_head(
             "f1": round(f1, 4),
         }
 
-    return {
+    out_cv: dict[str, Any] = {
         "n_splits": int(n_splits),
         "n_evaluated": int(len(eval_idx)),
         "classes": classes,
+        "group_cv_used": group_cv_used,
         "oof_accuracy": round(oof_acc, 4),
         "oof_macro_f1": round(float(np.mean(f1s)) if f1s else 0.0, 4),
         "oof_per_class": oof_per_class,
     }
+    if group_cv_used:
+        out_cv["n_groups"] = int(n_groups)
+        out_cv["single_group_classes"] = single_group_classes
+    return out_cv
 
 
 def evaluate_datastec(
@@ -925,6 +968,10 @@ def evaluate_datastec(
     low_shot_threshold: int = 5,
     proto_temp: float = 0.07,
     proto_norm: str = "raw",
+    deduplicate: bool = False,
+    domain_filter: str | None = None,
+    strict_guard_policy: bool = False,
+    group_cv: bool = False,
     device: str | None = None,
     seed: int = 42,
 ) -> dict[str, Any]:
@@ -932,6 +979,8 @@ def evaluate_datastec(
     t0 = time.time()
     if not (math.isfinite(low_shot_proto_alpha) and 0.0 <= low_shot_proto_alpha <= 1.0):
         raise ValueError(f"low_shot_proto_alpha must be in [0, 1], got {low_shot_proto_alpha}")
+    if domain_filter is not None and domain_filter != "all" and domain_filter not in SOURCE_DOMAINS:
+        raise ValueError(f"domain_filter must be None, 'all', or one of {SOURCE_DOMAINS}, got {domain_filter!r}")
     dev = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
     model, ckpt_cfg = load_mil_checkpoint(checkpoint_path, device=dev)
     mid = model_id or str(ckpt_cfg.get("model_id", "google/siglip2-so400m-patch14-384"))
@@ -952,7 +1001,43 @@ def evaluate_datastec(
 
     grag = SurveillanceGraphRAG()
     with open(manifest_path, newline="", encoding="utf-8-sig") as f:
-        rows = list(csv.DictReader(f))
+        raw_rows = list(csv.DictReader(f))
+
+    pre_records: list[dict[str, Any]] = []
+    for r in raw_rows:
+        vid = r["video_id"]
+        raw_folder = r.get("split") or r.get("path", "")
+        if vid in ext_labels:
+            ev_label = ext_labels[vid]
+            is_anom = ev_label != "Normal"
+            lbl_source = "external_gt"
+        else:
+            ev_label, is_anom = map_datastec_folder_to_event(
+                raw_folder, strict_guard_policy=strict_guard_policy
+            )
+            lbl_source = "unknown" if ev_label == "Unknown" else "folder"
+        pre_records.append(
+            {
+                "video_id": vid,
+                "path": r.get("path", ""),
+                "split": raw_folder,
+                "event_type": ev_label,
+                "is_anom": is_anom,
+                "label_source": lbl_source,
+                "source_domain": classify_source_domain(vid, r.get("path", ""), raw_folder),
+                "cv_group": extract_cv_group(vid, r.get("path", ""), raw_folder),
+            }
+        )
+
+    n_duplicates_removed = 0
+    n_label_conflicts = 0
+    if deduplicate:
+        pre_records, dropped_dupes = deduplicate_datastec_records(pre_records)
+        n_duplicates_removed = len(dropped_dupes)
+        n_label_conflicts = sum(1 for d in dropped_dupes if d["label_conflict"])
+
+    if domain_filter is not None and domain_filter != "all":
+        pre_records = [r for r in pre_records if r["source_domain"] == domain_filter]
 
     video_scores: list[float] = []
     video_is_anom: list[bool] = []
@@ -962,12 +1047,14 @@ def evaluate_datastec(
     proto_attn_sims: list[np.ndarray] = []
     mapped_labels: list[str] = []
     evaluated_vids: list[str] = []
+    evaluated_domains: list[str] = []
+    evaluated_groups: list[str] = []
     unknown_folders: Counter[str] = Counter()
     external_labels_applied = 0
     flagged_count = 0
     skipped = 0
 
-    for r in rows:
+    for r in pre_records:
         vid = r["video_id"]
         if not has_cached(mid, vid, fps, cache_dir):
             skipped += 1
@@ -978,13 +1065,11 @@ def evaluate_datastec(
         k = max(1, int(round(len(probs) * top_k_frac)))
         vid_score = float(np.sort(probs)[-k:].mean())
 
-        raw_folder = r.get("split") or r.get("path", "")
-        if vid in ext_labels:
-            ev_label = ext_labels[vid]
-            is_anom = ev_label != "Normal"
+        raw_folder = r["split"]
+        ev_label = r["event_type"]
+        is_anom = bool(r["is_anom"])
+        if r["label_source"] == "external_gt":
             external_labels_applied += 1
-        else:
-            ev_label, is_anom = map_datastec_folder_to_event(raw_folder)
         if ev_label == "Unknown":
             unknown_folders[raw_folder] += 1
         video_scores.append(vid_score)
@@ -1019,6 +1104,8 @@ def evaluate_datastec(
             motion_feats_list.append(np.concatenate(aux_parts, axis=0).astype(np.float32))
         mapped_labels.append(ev_label)
         evaluated_vids.append(vid)
+        evaluated_domains.append(r["source_domain"])
+        evaluated_groups.append(r["cv_group"])
         if vid_score >= threshold:
             flagged_count += 1
 
@@ -1057,6 +1144,27 @@ def evaluate_datastec(
             "graphrag_sop_mapped": has_sop,
         }
 
+    domain_breakdown: dict[str, dict[str, Any]] = {}
+    for dom in sorted(set(evaluated_domains)):
+        dom_all = [i for i, d in enumerate(evaluated_domains) if d == dom]
+        dom_eval = [i for i in dom_all if (not exclude_unknown or mapped_labels[i] != "Unknown")]
+        d_norm_s = [video_scores[i] for i in dom_eval if not video_is_anom[i]]
+        d_anom_s = [video_scores[i] for i in dom_eval if video_is_anom[i]]
+        d_auc_raw = (
+            roc_auc([video_scores[i] for i in dom_eval], [video_is_anom[i] for i in dom_eval])
+            if (d_norm_s and d_anom_s)
+            else float("nan")
+        )
+        domain_breakdown[dom] = {
+            "n_total": len(dom_all),
+            "n_labelled": sum(1 for i in dom_all if mapped_labels[i] != "Unknown"),
+            "n_normal": len(d_norm_s),
+            "n_anomalous": len(d_anom_s),
+            "mean_mil_normal": round(float(np.mean(d_norm_s)), 4) if d_norm_s else None,
+            "mean_mil_anomalous": round(float(np.mean(d_anom_s)), 4) if d_anom_s else None,
+            "zero_shot_video_auc": None if math.isnan(d_auc_raw) else round(float(d_auc_raw), 4),
+        }
+
     head_res = None
     if train_head:
         feat_mat = np.stack(pooled_feats, axis=0)
@@ -1064,6 +1172,7 @@ def evaluate_datastec(
         proto_mat = np.stack(proto_attn_sims, axis=0) if proto_attn_sims else None
         head_labels = mapped_labels
         head_vids = evaluated_vids
+        head_groups = evaluated_groups
         if exclude_unknown:
             keep_idx = [i for i, lbl in enumerate(mapped_labels) if lbl != "Unknown"]
             feat_mat = feat_mat[keep_idx]
@@ -1073,6 +1182,7 @@ def evaluate_datastec(
                 proto_mat = proto_mat[keep_idx]
             head_labels = [mapped_labels[i] for i in keep_idx]
             head_vids = [evaluated_vids[i] for i in keep_idx]
+            head_groups = [evaluated_groups[i] for i in keep_idx]
         if len(head_labels) == 0:
             head_res = {"trained": False, "reason": "No labelled samples remaining after excluding Unknown"}
         else:
@@ -1099,6 +1209,7 @@ def evaluate_datastec(
                     vlm_fallback_conf=vlm_fallback_conf,
                     pairwise_cache=pairwise_cache,
                     pairwise_margin=pairwise_margin,
+                    groups=head_groups if group_cv else None,
                 )
                 head_res[f"cv_{cv_folds}fold"] = cv_res
 
@@ -1111,9 +1222,16 @@ def evaluate_datastec(
         "n_unknown_excluded": n_unknown_excluded,
         "n_anomalous": n_anomalous_out,
         "n_normal": n_normal_out,
+        "deduplicate": bool(deduplicate),
+        "n_duplicates_removed": int(n_duplicates_removed),
+        "n_label_conflicts": int(n_label_conflicts),
+        "domain_filter": domain_filter,
+        "strict_guard_policy": bool(strict_guard_policy),
+        "group_cv": bool(group_cv),
         "zero_shot_video_auc": vid_auc,
         "zero_shot_video_auc_labelled": vid_auc_labelled,
         "zero_shot_video_auc_all_incl_unknown": vid_auc_all,
+        "domain_breakdown": domain_breakdown,
         "threshold": threshold,
         "use_text_prototypes": bool(active_protos is not None),
         "use_motion_features": bool(use_motion_features),
@@ -1195,6 +1313,27 @@ def main(argv: list[str] | None = None) -> int:
         choices=list(PROTO_NORM_MODES),
         help="Normalization applied to prototype similarities before softmax (raw, sample_zscore, train_zscore)",
     )
+    p.add_argument(
+        "--deduplicate",
+        action="store_true",
+        help="Deduplicate clips by canonical stem before AUC/CV (prefers external_gt > folder > unknown)",
+    )
+    p.add_argument(
+        "--domain-filter",
+        default=None,
+        choices=["all", *SOURCE_DOMAINS],
+        help="Restrict evaluation to a single physical camera/source domain",
+    )
+    p.add_argument(
+        "--strict-guard-policy",
+        action="store_true",
+        help="Map guard policy violation folders (smoking/posture/motorbike) to Guard_Policy_Violation instead of Normal",
+    )
+    p.add_argument(
+        "--group-cv",
+        action="store_true",
+        help="Group-aware stratified CV so staged consecutive slices never split across train and val",
+    )
     p.add_argument("--head-out", default="checkpoints/datastec_multiclass_head.pt")
     p.add_argument("--device", default=None)
     p.add_argument("--seed", type=int, default=42)
@@ -1228,6 +1367,10 @@ def main(argv: list[str] | None = None) -> int:
         low_shot_proto_alpha=args.low_shot_proto_alpha,
         proto_temp=args.proto_temp,
         proto_norm=args.proto_norm,
+        deduplicate=args.deduplicate,
+        domain_filter=args.domain_filter,
+        strict_guard_policy=args.strict_guard_policy,
+        group_cv=args.group_cv,
         device=args.device,
         seed=args.seed,
     )

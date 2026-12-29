@@ -789,3 +789,97 @@ def test_map_datastec_folder_strict_guard_policy():
     assert "Guard_Policy_Violation" in STEC_CLASS_PROMPTS
 
 
+def test_cross_validate_group_cv_never_splits_groups_and_reports_single_group_class():
+    from scripts.eval_datastec import cross_validate_datastec_head
+
+    rng = np.random.default_rng(11)
+    # 12 samples in 12 distinct groups for Normal/Stealing + 4 samples all in ONE group for Guard_Policy_Violation
+    feats = np.vstack([
+        rng.normal(loc=2.0, scale=0.2, size=(6, 8)),
+        rng.normal(loc=-2.0, scale=0.2, size=(6, 8)),
+        rng.normal(loc=0.0, scale=0.2, size=(4, 8)),
+    ]).astype(np.float32)
+    labels = ["Normal"] * 6 + ["Stealing"] * 6 + ["Guard_Policy_Violation"] * 4
+    groups = [f"n_{i}" for i in range(6)] + [f"s_{i}" for i in range(6)] + ["shoot_20260806"] * 4
+
+    cv = cross_validate_datastec_head(feats, labels, n_splits=3, epochs=60, seed=42, groups=groups)
+    assert cv["group_cv_used"] is True
+    assert cv["n_groups"] == 13
+    assert cv["single_group_classes"] == ["Guard_Policy_Violation"]
+    # Because all 4 Guard_Policy_Violation clips stay in one fold, train has 0 samples in that fold -> recall 0.0
+    assert cv["oof_per_class"]["Guard_Policy_Violation"]["recall"] == 0.0
+
+
+def test_evaluate_datastec_deduplicate_domain_filter_and_domain_breakdown(tmp_path: Path):
+    dim = 16
+    model = TemporalMILModel(in_dim=dim, hidden_dim=8, num_layers=1, num_heads=2, dropout=0.0)
+    ckpt = tmp_path / "mil.pt"
+    torch.save(
+        {
+            "state_dict": model.state_dict(),
+            "config": {
+                "in_dim": dim, "hidden_dim": 8, "num_layers": 1, "num_heads": 2, "dropout": 0.0,
+                "model_id": "fake/siglip2", "fps": 2.0, "debias_beta": 0.5,
+            },
+        },
+        ckpt,
+    )
+    cache_dir = tmp_path / "cache"
+    rng = np.random.default_rng(21)
+    rows = []
+
+    # Duplicate smartbench_0292 across Ăn trộm/ (folder=Stealing) and SmartHome Bench LLM (external_gt=Unauthorized_Access)
+    dup_vids = [
+        ("stec__n_tr_m__smartbench_0292_75d58ec2", "Ăn trộm/smartbench_0292.mp4", "Ăn trộm"),
+        ("stec_SmartHome_Bench_LLM__smartbench_0292_3d836d1c", "SmartHome Bench LLM/smartbench_0292.mp4", "SmartHome Bench LLM"),
+        ("stec_SmartHome_Bench_LLM__smartbench_0011_0d59e261", "SmartHome Bench LLM/smartbench_0011.mp4", "SmartHome Bench LLM"),
+        ("stec_SmartHome_Bench_LLM__smartbench_0019_8ed6f623", "SmartHome Bench LLM/smartbench_0019.mp4", "SmartHome Bench LLM"),
+        ("stec_SmartHome_Bench_LLM__smartbench_0234_2daa087d", "SmartHome Bench LLM/smartbench_0234.mp4", "SmartHome Bench LLM"),
+        ("stec_SmartHome_Bench_LLM__smartbench_0242_00b6fb8d", "SmartHome Bench LLM/smartbench_0242.mp4", "SmartHome Bench LLM"),
+        ("stec__nh_nhau__1_069_1_1ffaa30b", "Đánh nhau/1_069_1.mp4", "Đánh nhau"),
+        ("stec__nh_nhau__1_071_1_08978003", "Đánh nhau/1_071_1.mp4", "Đánh nhau"),
+    ]
+    for vid, path, split in dup_vids:
+        save_embeddings(rng.normal(size=(6, dim)).astype(np.float32), "fake/siglip2", vid, 2.0, cache_dir)
+        rows.append({"video_id": vid, "path": path, "dataset": "data_stec", "split": split, "n_frames": "", "fps": ""})
+
+    manifest = tmp_path / "stec_dedup.csv"
+    with open(manifest, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=["video_id", "path", "dataset", "split", "n_frames", "fps"])
+        w.writeheader()
+        w.writerows(rows)
+
+    ext_csv = tmp_path / "ext_gt.csv"
+    with open(ext_csv, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=["video_id", "event_type"])
+        w.writeheader()
+        w.writerows([
+            {"video_id": "stec_SmartHome_Bench_LLM__smartbench_0292_3d836d1c", "event_type": "Unauthorized_Access"},
+            {"video_id": "stec_SmartHome_Bench_LLM__smartbench_0011_0d59e261", "event_type": "Normal"},
+            {"video_id": "stec_SmartHome_Bench_LLM__smartbench_0019_8ed6f623", "event_type": "Normal"},
+            {"video_id": "stec_SmartHome_Bench_LLM__smartbench_0234_2daa087d", "event_type": "Stealing"},
+            {"video_id": "stec_SmartHome_Bench_LLM__smartbench_0242_00b6fb8d", "event_type": "Stealing"},
+        ])
+
+    res = evaluate_datastec(
+        manifest, ckpt, cache_dir=cache_dir, device="cpu",
+        exclude_unknown=True, external_labels_path=ext_csv,
+        deduplicate=True, domain_filter="smarthome_ring", train_head=False,
+    )
+    assert res["deduplicate"] is True
+    assert res["n_duplicates_removed"] == 1
+    assert res["n_label_conflicts"] == 1
+    assert res["domain_filter"] == "smarthome_ring"
+    assert res["n_evaluated"] == 5
+    assert res["category_counts"]["Unauthorized_Access"] == 1
+    assert res["category_counts"]["Stealing"] == 2
+    assert res["category_counts"]["Normal"] == 2
+    assert "smarthome_ring" in res["domain_breakdown"]
+    assert "parking_lot_bench" not in res["domain_breakdown"]
+
+    # Hostile domain_filter rejected
+    with pytest.raises(ValueError):
+        evaluate_datastec(manifest, ckpt, cache_dir=cache_dir, device="cpu", domain_filter="nonexistent_domain")
+
+
+
