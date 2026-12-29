@@ -129,8 +129,9 @@
   },
   "multiclass_head": {
     "trained": true,
-    "n_train": 268,
-    "n_val": 68,
+    "group_split_used": true,
+    "n_train": 273,
+    "n_val": 63,
     "classes": [
       "Fallen_Person",
       "Fighting",
@@ -141,20 +142,20 @@
       "Stealing",
       "Unauthorized_Access"
     ],
-    "val_accuracy": 0.8529,
-    "val_macro_f1": 0.655,
+    "val_accuracy": 0.7302,
+    "val_macro_f1": 0.395,
     "per_class": {
       "Fallen_Person": {
         "support": 4,
-        "precision": 0.5,
+        "precision": 0.2,
         "recall": 0.25,
-        "f1": 0.3333
+        "f1": 0.2222
       },
       "Fighting": {
         "support": 7,
-        "precision": 0.6667,
-        "recall": 0.8571,
-        "f1": 0.75
+        "precision": 0.4167,
+        "recall": 0.7143,
+        "f1": 0.5263
       },
       "Fire_Leak_Damage": {
         "support": 1,
@@ -163,34 +164,34 @@
         "f1": 0.0
       },
       "Guard_Policy_Violation": {
-        "support": 4,
-        "precision": 1.0,
-        "recall": 1.0,
-        "f1": 1.0
+        "support": 0,
+        "precision": 0.0,
+        "recall": 0.0,
+        "f1": 0.0
       },
       "Normal": {
         "support": 35,
-        "precision": 0.9444,
-        "recall": 0.9714,
-        "f1": 0.9577
+        "precision": 0.8919,
+        "recall": 0.9429,
+        "f1": 0.9167
       },
       "Sleeping_On_Duty": {
-        "support": 2,
-        "precision": 1.0,
-        "recall": 0.5,
-        "f1": 0.6667
+        "support": 1,
+        "precision": 0.0,
+        "recall": 0.0,
+        "f1": 0.0
       },
       "Stealing": {
         "support": 12,
-        "precision": 0.8182,
-        "recall": 0.75,
-        "f1": 0.7826
+        "precision": 0.75,
+        "recall": 0.5,
+        "f1": 0.6
       },
       "Unauthorized_Access": {
         "support": 3,
-        "precision": 0.6,
-        "recall": 1.0,
-        "f1": 0.75
+        "precision": 1.0,
+        "recall": 0.3333,
+        "f1": 0.5
       }
     },
     "checkpoint": "checkpoints/datastec_head_v7_dedup_strict.pt",
@@ -266,6 +267,6 @@
       ]
     }
   },
-  "elapsed_s": 87.83,
-  "timestamp": "2026-12-29T04:03:37+00:00"
+  "elapsed_s": 90.86,
+  "timestamp": "2026-12-29T04:12:55+00:00"
 }

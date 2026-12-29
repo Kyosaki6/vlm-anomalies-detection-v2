@@ -177,6 +177,9 @@ def load_records_from_manifest(
 
 def audit_datastec_hygiene(
     records: Sequence[Mapping[str, Any]],
+    *,
+    source_mode: str = "records",
+    caveats: Sequence[str] = (),
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Run full duplicate, label-conflict, source-domain, CV-group, and suspicious-filename audit."""
     kept, dropped = deduplicate_datastec_records(records)
@@ -205,6 +208,8 @@ def audit_datastec_hygiene(
     n_conflicts = sum(1 for d in dropped if d["label_conflict"])
 
     summary = {
+        "source_mode": str(source_mode),
+        "caveats": list(caveats),
         "n_total_records": len(records),
         "n_unique_stems": len(kept),
         "n_duplicates": len(dropped),
@@ -250,10 +255,18 @@ def main(argv: list[str] | None = None) -> int:
     ext_path = Path(args.external_labels) if args.external_labels else None
     if args.from_results:
         records = load_records_from_results(external_labels_csv=ext_path)
+        source_mode = "from_results"
+        caveats = [
+            "Offline --from-results reconstructs folder labels from sanitized video_id prefixes; "
+            "NGÃ and NGỦ both sanitize to stec_NG (17 clips mapped to Fallen_Person, hiding 1 NGÃ/NGỦ conflict), "
+            "and 1 unreadable corrupt MP4 (smartbench_0136) is absent from labelled/audit JSONL/CSV (547 vs 548 manifest rows)."
+        ]
     else:
         records = load_records_from_manifest(Path(args.manifest), external_labels_csv=ext_path)
+        source_mode = "manifest"
+        caveats = []
 
-    summary, dupes = audit_datastec_hygiene(records)
+    summary, dupes = audit_datastec_hygiene(records, source_mode=source_mode, caveats=caveats)
     _write_json_atomic(Path(args.out_json), summary)
     _write_csv_atomic(
         Path(args.out_dupes),

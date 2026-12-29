@@ -51,6 +51,8 @@ def test_audit_cli_from_results_on_real_committed_files_and_assert_clean_fails(t
     rc = main(["--from-results", "--out-json", str(out_json), "--out-dupes", str(out_dupes)])
     assert rc == 0
     data = json.loads(out_json.read_text(encoding="utf-8"))
+    assert data["source_mode"] == "from_results"
+    assert len(data["caveats"]) >= 1
     assert data["n_total_records"] == 547
     assert data["n_unique_stems"] == 505
     assert data["n_duplicates"] == 42

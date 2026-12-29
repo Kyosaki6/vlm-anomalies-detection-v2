@@ -577,6 +577,7 @@ def train_datastec_multiclass_head(
     device: torch.device | str = "cpu",
     save_path: Path | None = None,
     motion_features: np.ndarray | None = None,
+    groups: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Train a lightweight multi-class head on pooled Data_stec embeddings (trains in < 2 min)."""
     classes = sorted(set(labels))
@@ -589,12 +590,32 @@ def train_datastec_multiclass_head(
     rng = np.random.default_rng(seed)
     train_idx: list[int] = []
     val_idx: list[int] = []
-    for c_idx in range(len(classes)):
-        idxs = np.where(y_all == c_idx)[0]
-        rng.shuffle(idxs)
-        n_val = max(1, int(round(len(idxs) * val_ratio))) if len(idxs) >= 2 else 0
-        val_idx.extend(idxs[:n_val].tolist())
-        train_idx.extend(idxs[n_val:].tolist())
+    group_split_used = groups is not None
+    if groups is not None:
+        if len(groups) != len(labels):
+            raise ValueError(f"groups length {len(groups)} != {len(labels)} labels")
+        group_to_idxs: dict[str, list[int]] = defaultdict(list)
+        for sample_i, g_raw in enumerate(groups):
+            group_to_idxs[str(g_raw)].append(sample_i)
+        by_maj_cls: dict[int, list[str]] = defaultdict(list)
+        for g in sorted(group_to_idxs.keys()):
+            g_counts = np.bincount(y_all[group_to_idxs[g]], minlength=len(classes))
+            by_maj_cls[int(np.argmax(g_counts))].append(g)
+        for c_idx in range(len(classes)):
+            g_list = list(by_maj_cls.get(c_idx, []))
+            rng.shuffle(g_list)
+            n_val_g = max(1, int(round(len(g_list) * val_ratio))) if len(g_list) >= 2 else 0
+            for g in g_list[:n_val_g]:
+                val_idx.extend(group_to_idxs[g])
+            for g in g_list[n_val_g:]:
+                train_idx.extend(group_to_idxs[g])
+    else:
+        for c_idx in range(len(classes)):
+            idxs = np.where(y_all == c_idx)[0]
+            rng.shuffle(idxs)
+            n_val = max(1, int(round(len(idxs) * val_ratio))) if len(idxs) >= 2 else 0
+            val_idx.extend(idxs[:n_val].tolist())
+            train_idx.extend(idxs[n_val:].tolist())
 
     if not train_idx or not val_idx:
         return {"trained": False, "reason": "Insufficient samples for stratified train/val split"}
@@ -694,6 +715,7 @@ def train_datastec_multiclass_head(
 
     return {
         "trained": True,
+        "group_split_used": group_split_used,
         "n_train": len(train_idx),
         "n_val": len(val_idx),
         "classes": classes,
@@ -1021,14 +1043,23 @@ def compute_normal_reference_scores(
         eval_nr = np.asarray(normref_scores, dtype=np.float64)
         m_auc_raw = roc_auc(eval_mil, eval_is_anom)
         raw_mil_eval_auc = None if math.isnan(m_auc_raw) else round(float(m_auc_raw), 4)
-        # Rank-normalize both streams on eval_idxs for scale-invariant blending
+        # Mid-rank normalization on eval_idxs (average rank per tie group -> order-invariant on ties)
         def _rank01(x: np.ndarray) -> np.ndarray:
             if x.size <= 1 or float(x.max() - x.min()) <= 1e-12:
                 return np.full_like(x, 0.5, dtype=np.float64)
             order = np.argsort(x, kind="mergesort")
-            ranks = np.empty_like(x, dtype=np.float64)
-            ranks[order] = np.linspace(0.0, 1.0, num=x.size, dtype=np.float64)
-            return ranks
+            ordered = x[order]
+            mid_ranks = np.empty(ordered.size, dtype=np.float64)
+            i = 0
+            while i < ordered.size:
+                j = i
+                while j + 1 < ordered.size and ordered[j + 1] == ordered[i]:
+                    j += 1
+                mid_ranks[i : j + 1] = 0.5 * (i + j)
+                i = j + 1
+            out = np.empty_like(x, dtype=np.float64)
+            out[order] = mid_ranks / float(ordered.size - 1)
+            return out
 
         blend = (1.0 - float(mil_blend)) * _rank01(eval_nr) + float(mil_blend) * _rank01(eval_mil)
         b_auc_raw = roc_auc(blend, eval_is_anom)
@@ -1306,6 +1337,7 @@ def evaluate_datastec(
             head_res = train_datastec_multiclass_head(
                 feat_mat, head_labels, seed=seed, device=dev, save_path=head_out,
                 motion_features=motion_mat,
+                groups=head_groups if group_cv else None,
             )
             if cv_folds >= 2:
                 cv_res = cross_validate_datastec_head(

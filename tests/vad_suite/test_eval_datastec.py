@@ -928,5 +928,66 @@ def test_compute_normal_reference_scores_recovers_domain_shifted_auc_and_handles
         compute_normal_reference_scores(embs, is_anom, calib_frac=1.0)
 
 
+def test_compute_normal_reference_scores_blended_auc_is_order_invariant_on_tied_mil():
+    """Important #1: tied MIL scores (e.g. saturated at 1.0) must use mid-ranks so blend AUC is order-invariant."""
+    from scripts.eval_datastec import compute_normal_reference_scores
+
+    rng = np.random.default_rng(7)
+    # 2 normal calib + 4 eval normals + 4 eval anomalies; all eval MIL scores tied at 1.0
+    norm_embs = [np.tile(np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32), (6, 1)) + rng.normal(0, 0.01, (6, 4)).astype(np.float32) for _ in range(6)]
+    anom_embs = [np.tile(np.array([0.8, 0.6, 0.0, 0.0], dtype=np.float32), (6, 1)) + rng.normal(0, 0.01, (6, 4)).astype(np.float32) for _ in range(4)]
+
+    # Order A: normals first, then anomalies; all tied at MIL=1.0
+    res_a = compute_normal_reference_scores(
+        norm_embs + anom_embs,
+        [False] * 6 + [True] * 4,
+        calib_frac=0.33,
+        seed=42,
+        mil_scores=[1.0] * 10,
+        mil_blend=0.5,
+    )
+    # Order B: anomalies first, then normals; same tied MIL=1.0 (use same normal bank by keeping calib normals separate)
+    res_b = compute_normal_reference_scores(
+        anom_embs + norm_embs,
+        [True] * 4 + [False] * 6,
+        calib_frac=0.33,
+        seed=42,
+        mil_scores=[1.0] * 10,
+        mil_blend=0.5,
+    )
+    # With tied MIL=1.0, mid-ranks assign identical 0.5 to every video -> blend depends only on normref -> exact match!
+    assert res_a["blended_video_auc"] == pytest.approx(res_b["blended_video_auc"], abs=1e-4)
+    # Also test partial ties (4 tied at 1.0 across both classes + 2 lower normals)
+    embs_mix = norm_embs + anom_embs
+    mil_a = [0.1, 0.1, 0.2, 0.2, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+    mil_b = [1.0, 1.0, 1.0, 1.0, 0.1, 0.1, 0.2, 0.2, 1.0, 1.0]
+    r1 = compute_normal_reference_scores(embs_mix, [False] * 6 + [True] * 4, calib_frac=0.33, seed=42, mil_scores=mil_a, mil_blend=0.9)
+    r2 = compute_normal_reference_scores(anom_embs + norm_embs, [True] * 4 + [False] * 6, calib_frac=0.33, seed=42, mil_scores=mil_b, mil_blend=0.9)
+    assert r1["blended_video_auc"] == pytest.approx(r2["blended_video_auc"], abs=1e-4)
+
+
+def test_train_datastec_multiclass_head_group_aware_prevents_single_group_leakage():
+    """Important #2: train_datastec_multiclass_head with groups= must not split a single shoot across train and val."""
+    from scripts.eval_datastec import train_datastec_multiclass_head
+
+    rng = np.random.default_rng(17)
+    feats = np.vstack([
+        rng.normal(loc=2.0, scale=0.2, size=(10, 8)),
+        rng.normal(loc=-2.0, scale=0.2, size=(10, 8)),
+        rng.normal(loc=0.0, scale=0.2, size=(6, 8)),
+    ]).astype(np.float32)
+    labels = ["Normal"] * 10 + ["Stealing"] * 10 + ["Guard_Policy_Violation"] * 6
+    groups = [f"n_{i}" for i in range(10)] + [f"s_{i}" for i in range(10)] + ["shoot_20260806"] * 6
+
+    res = train_datastec_multiclass_head(feats, labels, epochs=40, seed=42, groups=groups)
+    assert res["group_split_used"] is True
+    # All 6 Guard_Policy_Violation clips must be EITHER all in train (val support == 0) OR all in val (recall == 0.0)
+    gp = res["per_class"]["Guard_Policy_Violation"]
+    assert gp["support"] in (0, 6)
+    if gp["support"] == 6:
+        assert gp["recall"] == 0.0
+
+
+
 
 
