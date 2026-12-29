@@ -49,7 +49,7 @@ lấy mẫu theo **video** (`n_bootstraps=1000`, `seed=42`), và đã kiểm tra
 | Tập dữ liệu | Cấu hình | Kết quả chính | Ghi chú & giới hạn đã biết |
 |---|---|---|---|
 | **XD-Violence** (799 video đa nhãn) | `C1_v5c_distill_all_xd` (**Tier-1 only, 0 VLM calls**) / `C2_v5c_pseudo_xd` (**Vision-RAG**) | **94.89%** micro AUC `[93.92, 95.71]`, **82.41%** micro AP, **2.49 FA/hour** (`C2_v5c_pseudo_xd`: **94.21%** AUC, **75.55%** AP, **2.90 FA/hr**, `w2_rag=0.3`) | Kỷ lục mới trên XD-Violence, vượt cả mốc Tier-2 VLM trước (`C3_v3b_asym`: `93.62%` AUC / `75.68%` AP); `C2_v5c_pseudo_ucf` đạt **88.72%** AUC / **37.95%** AP / **2.50 FA/hr** với `w2_rag=0.1` |
-| **`Data_stec` (`D1_v6`)** (miền an ninh thương mại S-TEC) | Zero-shot + 5-fold OOF (`--exclude-unknown`, 141 video gốc & **378 video nhãn chuẩn SmartHome-Bench GT**, +6-D vật lý hình bóng + 4-D cầu RAG + phân giải cặp VLM) | Tập 141: OOF Acc **0.7872**, Macro F1 6 lớp **0.6574** (5 lớp `n≥10`: **0.7889**), zero-shot AUC sạch **72.26%**; Tập **378 GT** (`eval_D1_v6_smarthome_gt_378_datastec.json`): OOF Acc **0.7804**, `Normal` **0.9171** (`n=194`), `Stealing` **0.7668** (`n=101`), `Fighting` **0.6667**, `Unauthorized_Access` **0.2069** (`n=16`) | Đã khớp **406/406** clip `SmartHome Bench LLM` với nhãn gốc `SmartHome-Bench` (`results/datastec_smarthome_gt_labels.csv`: **237** nhãn S-TEC chuẩn + **169** clip ngoài phạm vi động vật/thú cưng được tách sạch); số `92.95%` cũ bị phồng do lỗi `--exclude-unknown` chưa loại `Unknown` khỏi AUC |
+| **`Data_stec` (`D1_v7`)** (nghiên cứu tình huống vệ sinh dữ liệu & chuyển giao miền S-TEC) | Kiểm toán vệ sinh (`--deduplicate --strict-guard-policy --group-cv`) + đơn miền sạch **`SmartHome-Bench` Ring (`237` clip độc nhất, nhãn gốc)** (`eval_D1_v7_smarthome_ring_237.json`) | **Đơn miền sạch `smarthome_ring` (`n=237`, 0 trùng lặp, 0 đường tắt camera):** Zero-shot video AUC **75.42%**, 5-fold Group-CV OOF Acc **83.54%** (`Val 85.71%`), `Normal` **0.9249**, `Stealing` **0.7356**, `Unauthorized_Access` **0.3200** (`n=13`); **Đa miền khử trùng + Group-CV (`n=336` sạch / `309` nhóm):** OOF Acc **73.51%**, `Fighting` **0.7397**, `Normal` **0.9222**, `Stealing` **0.6014** | Kiểm toán `results/datastec_hygiene_audit.json` phát hiện **42** clip trùng lặp (`12` nhãn mâu thuẫn), `169` clip ngoài phạm vi động vật/thú cưng, `28` clip bảo vệ cùng 1 buổi quay và `3` clip đuôi `_0` trong `TRỘM CẮP`; AUC gộp đa miền (`34.00%`) bị đảo do lệch miền Ring (`Normal` TB `0.8771`) vs bãi đỗ xe/bảo vệ VN (`0.01–0.18`), đã giải quyết bằng đánh giá đơn miền (`75.42%`) |
 
 Dữ liệu đã tính sẵn trong repo: 290 kết quả tầng 1 zero-shot (`results/run_A4c/`), 307 cửa sổ đã được VLM
 thật kiểm chứng (`results/verify/`, 129 xác nhận), **101 cảnh báo trong 72 video**, các file đánh giá
@@ -139,9 +139,11 @@ danh sách cảnh báo kèm lực lượng ứng cứu) và tab **Overview** (b�
     `Robbery (-15.01%)`, `Abuse (-7.32%)`; `Shoplifting` còn thấp (`61.73%` VidAUC).
   - `C2` FAISS RAG đạt **85.68%** AUC trên UCF-Crime và **91.27%** AUC (`62.12%` AP) trên XD-Violence
     (unified KB).
-  - `Data_stec` `D1` (5-fold OOF trên 141 video có nhãn gốc, và mở rộng lên **378 video** sau khi khớp 406/406 clip
-    `SmartHome Bench LLM` với nhãn gốc SmartHome-Bench) nâng `Stealing` F1 từ `31.58%` lên **83.02%** (`141`) /
-    **76.68%** (`378`), OOF Acc **78.72%** (`141`) / **78.04%** (`378`), và zero-shot video AUC sạch **72.26%** (`141`).
+  - `Data_stec` `D1_v7` (nghiên cứu tình huống vệ sinh dữ liệu & chuyển giao miền): kiểm toán `scripts/audit_datastec_hygiene.py`
+    khử sạch **42** clip trùng lặp (`12` nhãn mâu thuẫn), tách **169** clip ngoài phạm vi và nhóm **28** clip bảo vệ
+    cùng buổi quay vào Group-CV; trên tập đơn miền sạch **`smarthome_ring` (`n=237` clip độc nhất, nhãn gốc SmartHome-Bench)**,
+    hệ thống đạt **75.42%** zero-shot video AUC và **83.54%** 5-fold Group-CV OOF Acc (`Normal 0.9249`, `Stealing 0.7356`,
+    `Unauthorized_Access 0.3200`). Chi tiết: `notes/2026-12-29-datastec-hygiene-results.md`.
 
 ## Clip demo
 
