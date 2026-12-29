@@ -1,0 +1,35 @@
+{
+  "n_total_records": 547,
+  "n_unique_stems": 505,
+  "n_duplicates": 42,
+  "n_label_conflicts": 11,
+  "domain_counts": {
+    "parking_lot_bench": 71,
+    "smarthome_ring": 406,
+    "stec_guard_shoot": 28
+  },
+  "dedup_event_counts": {
+    "Fallen_Person": 21,
+    "Fighting": 33,
+    "Fire_Leak_Damage": 3,
+    "Guard_Policy_Violation": 21,
+    "Normal": 173,
+    "Sleeping_On_Duty": 7,
+    "Stealing": 62,
+    "Unauthorized_Access": 16,
+    "Unknown": 169
+  },
+  "multi_clip_cv_groups": {
+    "stec_guard_shoot_20260806": 28
+  },
+  "single_group_classes": [
+    "Guard_Policy_Violation",
+    "Sleeping_On_Duty"
+  ],
+  "suspicious_normal_filenames": [
+    "stec_TR_M_C_P__1_051_0_f592738e",
+    "stec_TR_M_C_P__1_057_0_47815687",
+    "stec_TR_M_C_P__2_034_0_9740d39e"
+  ],
+  "timestamp": "2026-12-29T03:59:30+00:00"
+}
