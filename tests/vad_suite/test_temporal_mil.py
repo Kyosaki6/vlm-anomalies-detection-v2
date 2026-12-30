@@ -685,3 +685,44 @@ def test_train_and_eval_temporal_mil_with_aux_person_missing_modality_and_zero_l
     )
     assert probs.shape == (12,)
     assert np.all(np.isfinite(probs))
+
+
+def test_resolve_and_infer_person_crops_nested_layout_and_binary_flag_preserved(tmp_path: Path):
+    """Critical #1 + Important #1: nested cache_person_crops layout resolves cleanly & binary has_audio_flag is not collapsed."""
+    from vad.models.temporal_mil import (
+        fit_aux_standardization_stats,
+        infer_feature_dir_dim,
+        load_aligned_aux_features,
+        resolve_aux_file,
+    )
+
+    # 1. Nested layout written by scripts/cache_person_crops.py: embeddings/<vid>.npy + kinematics/<vid>.npy
+    pc_root = tmp_path / "person_crops"
+    (pc_root / "embeddings").mkdir(parents=True)
+    (pc_root / "kinematics").mkdir(parents=True)
+    np.save(pc_root / "embeddings" / "vid_a.npy", np.ones((6, 16), dtype=np.float16))
+    np.save(pc_root / "kinematics" / "vid_a.npy", np.ones((6, 4), dtype=np.float16))
+
+    assert resolve_aux_file(pc_root, "vid_a", allow_kin_suffix=False) == pc_root / "embeddings" / "vid_a.npy"
+    assert resolve_aux_file(pc_root, "vid_a", allow_kin_suffix=True) == pc_root / "kinematics" / "vid_a.npy"
+    assert infer_feature_dir_dim(pc_root, ["vid_a"], allow_kin_suffix=False) == 16
+    assert infer_feature_dir_dim(pc_root, ["vid_a"], allow_kin_suffix=True) == 4
+    # Even without video_ids, glob fallback must distinguish embeddings vs kinematics and skip *_kin.npy when False
+    assert infer_feature_dir_dim(pc_root, None, allow_kin_suffix=False) == 16
+    assert infer_feature_dir_dim(pc_root, None, allow_kin_suffix=True) == 4
+
+    # 2. Binary has_audio_flag (all 1.0 in XD train_kb) must stay 1.0 after standardization, NOT collapse to 0.0
+    aud_dir = tmp_path / "audio_cues"
+    aud_dir.mkdir()
+    aud = np.zeros((6, 8), dtype=np.float32)
+    aud[:, 0] = np.linspace(1.0, 2.0, 6)
+    aud[:, 7] = 1.0  # has_audio_flag
+    np.save(aud_dir / "xd_1.npy", aud)
+
+    mean, std = fit_aux_standardization_stats(["xd_1", "ucf_silent"], [aud_dir], [8])
+    assert mean[7] == 0.0 and std[7] == 1.0
+    xd_loaded = load_aligned_aux_features("xd_1", 6, [aud_dir], [8], mean, std)
+    ucf_loaded = load_aligned_aux_features("ucf_silent", 6, [aud_dir], [8], mean, std)
+    assert np.allclose(xd_loaded[:, 7], 1.0)
+    assert np.allclose(ucf_loaded[:, 7], 0.0)
+

@@ -162,3 +162,68 @@ def test_adaptive_burst_zoom_cache_fingerprint_mismatch_and_sampling(tmp_path: P
             clip_loader=lambda vp, ts: ["f"] * len(ts),
             n_bootstraps=10,
         )
+
+
+def test_c3_soft_vlm_forwards_aux_and_person_features_for_v8_multistream(tmp_path: Path):
+    """Important #2: evaluate_c3_soft_vlm must forward aux_feats and person_feats to multi-stream v8 models."""
+    from vad.models.temporal_mil import TemporalMILModel
+    from vad.embed.cache import save_embeddings
+
+    cache_dir = tmp_path / "cache"
+    aux_dir = tmp_path / "aux"
+    pc_dir = tmp_path / "pc"
+    aux_dir.mkdir(); pc_dir.mkdir()
+
+    vid = "Arson001_x264"
+    save_embeddings(np.ones((10, 8), dtype=np.float32), "test-model", vid, 2.0, cache_dir)
+    np.save(aux_dir / f"{vid}.npy", np.ones((10, 4), dtype=np.float32))
+    np.save(pc_dir / f"{vid}.npy", np.ones((10, 6), dtype=np.float32))
+
+    seen_shapes: list[tuple[tuple[int, ...] | None, tuple[int, ...] | None]] = []
+
+    class _SpyV8Model(TemporalMILModel):
+        def forward(self, x, *args, aux_feats=None, person_feats=None, **kwargs):
+            seen_shapes.append((
+                tuple(aux_feats.shape) if aux_feats is not None else None,
+                tuple(person_feats.shape) if person_feats is not None else None,
+            ))
+            return super().forward(x, *args, aux_feats=aux_feats, person_feats=person_feats, **kwargs)
+
+    model = _SpyV8Model(in_dim=8, hidden_dim=8, num_layers=1, num_heads=2, dropout=0.0, aux_dim=4, person_crop_dim=6)
+    embs = np.ones((10, 8), dtype=np.float32)
+    embs /= np.linalg.norm(embs, axis=1, keepdims=True)
+    rag = MultimodalRAGStore.build(
+        embs[:1],
+        [PastEventRecord("Train001_p0", "Train001", "Arson", 0.0, 2.0, 0.9, 0)],
+        embs[:1],
+    )
+    grag = SurveillanceGraphRAG()
+    grag.add_past_events(rag.records)
+    verifier = Qwen3SoftVerifier(logit_runner=lambda s, u, f: (3.0, -3.0), prompt_domain="cctv")
+    rows = [{"video_id": vid, "n_frames": 150, "fps": 30.0}]
+    vpaths = {vid: str(tmp_path / f"{vid}.mp4")}
+    anns = {vid: Annotation(video_id=vid, label="Arson", segments=((30, 90),))}
+
+    evaluate_c3_soft_vlm(
+        model=model,
+        rag_store=rag,
+        graphrag=grag,
+        verifier=verifier,
+        test_rows=rows,
+        video_paths=vpaths,
+        annotations=anns,
+        model_id="test-model",
+        sample_fps=2.0,
+        cache_dir=cache_dir,
+        verdict_cache_path=tmp_path / "v_v8.jsonl",
+        weights=(0.8, 0.0, 0.2),
+        trigger_threshold=0.99,
+        aux_feature_dirs=[aux_dir],
+        aux_dims=[4],
+        person_crop_dir=pc_dir,
+        person_crop_dim=6,
+        clip_loader=lambda vp, ts: ["f"] * len(ts),
+        n_bootstraps=10,
+    )
+    assert seen_shapes == [((1, 10, 4), (1, 10, 6))]
+

@@ -93,16 +93,24 @@ def resolve_aux_file(
     video_id: str,
     allow_kin_suffix: bool = True,
 ) -> Path | None:
-    """Resolve ``<cache_dir>/<video_id>.npy`` (or ``<video_id>_kin.npy`` if allowed)."""
+    """Resolve ``<cache_dir>/<video_id>.npy`` or nested ``embeddings/`` / ``kinematics/`` layouts."""
     vid = _safe_video_id(video_id)
     base = Path(cache_dir)
-    p = base / f"{vid}.npy"
-    if p.is_file():
-        return p
     if allow_kin_suffix:
-        p_kin = base / f"{vid}_kin.npy"
-        if p_kin.is_file():
-            return p_kin
+        candidates = (
+            base / f"{vid}.npy",
+            base / f"{vid}_kin.npy",
+            base / "kinematics" / f"{vid}.npy",
+            base / "kinematics" / f"{vid}_kin.npy",
+        )
+    else:
+        candidates = (
+            base / f"{vid}.npy",
+            base / "embeddings" / f"{vid}.npy",
+        )
+    for p in candidates:
+        if p.is_file():
+            return p
     return None
 
 
@@ -123,9 +131,17 @@ def infer_feature_dir_dim(
                 candidates.append(p)
                 break
     if not candidates:
-        for p in sorted(base.glob("*.npy")):
-            candidates.append(p)
-            break
+        search_dirs = [base, base / ("kinematics" if allow_kin_suffix else "embeddings")]
+        for sdir in search_dirs:
+            if not sdir.is_dir():
+                continue
+            for p in sorted(sdir.glob("*.npy")):
+                if not allow_kin_suffix and p.name.endswith("_kin.npy"):
+                    continue
+                candidates.append(p)
+                break
+            if candidates:
+                break
     if not candidates:
         raise RuntimeError(f"No .npy feature files found in {base}")
     arr = np.load(candidates[0])
@@ -139,7 +155,12 @@ def fit_aux_standardization_stats(
     aux_dirs: Sequence[str | Path],
     aux_dims: Sequence[int],
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Compute per-channel (mean, std) strictly on the given ``train_kb`` video_ids."""
+    """Compute per-channel (mean, std) strictly on the given ``train_kb`` video_ids.
+
+    Pure binary indicator channels (every observed value in ``{0.0, 1.0}``, such as
+    ``has_audio_flag``) are kept unstandardized (``mean=0.0, std=1.0``) so present ``1.0``
+    never collapses onto absent/silent ``0.0``.
+    """
     if len(aux_dirs) != len(aux_dims):
         raise ValueError(f"aux_dirs ({len(aux_dirs)}) and aux_dims ({len(aux_dims)}) length mismatch")
     means: list[np.ndarray] = []
@@ -147,6 +168,7 @@ def fit_aux_standardization_stats(
     for d, c_dim in zip(aux_dirs, aux_dims):
         sum_x = np.zeros(int(c_dim), dtype=np.float64)
         sum_x2 = np.zeros(int(c_dim), dtype=np.float64)
+        is_binary = np.ones(int(c_dim), dtype=bool)
         count = 0
         for vid in video_ids:
             p = resolve_aux_file(d, vid, allow_kin_suffix=True)
@@ -157,6 +179,7 @@ def fit_aux_standardization_stats(
                 raise ValueError(f"Aux feature {p} expected width {c_dim}, got shape {arr.shape}")
             if not np.isfinite(arr).all():
                 raise ValueError(f"Aux feature {p} contains NaN or Inf")
+            is_binary &= np.all((arr == 0.0) | (arr == 1.0), axis=0)
             sum_x += arr.sum(axis=0)
             sum_x2 += (arr * arr).sum(axis=0)
             count += int(arr.shape[0])
@@ -165,6 +188,8 @@ def fit_aux_standardization_stats(
             var = np.maximum(sum_x2 / float(count) - mean * mean, 0.0)
             std = np.sqrt(var)
             std = np.where(std < 1e-6, 1.0, std)
+            mean = np.where(is_binary, 0.0, mean)
+            std = np.where(is_binary, 1.0, std)
         else:
             mean = np.zeros(int(c_dim), dtype=np.float64)
             std = np.ones(int(c_dim), dtype=np.float64)

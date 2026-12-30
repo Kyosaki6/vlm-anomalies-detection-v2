@@ -202,6 +202,12 @@ def evaluate_c3_soft_vlm(
     motion_roi_zoom: bool = False,
     low_light_clahe: bool = False,
     baseline_normal_frame: bool = False,
+    aux_feature_dirs: Sequence[str | Path] | None = None,
+    aux_dims: Sequence[int] | None = None,
+    aux_mean: Sequence[float] | np.ndarray | None = None,
+    aux_std: Sequence[float] | np.ndarray | None = None,
+    person_crop_dir: str | Path | None = None,
+    person_crop_dim: int = 0,
 ) -> dict[str, Any]:
     """Run C3 continuous soft VLM verification + 3-way fusion evaluation."""
     t0 = time.time()
@@ -270,8 +276,25 @@ def evaluate_c3_soft_vlm(
         want = math.ceil(r["n_frames"] * sample_fps / r["fps"])
         if abs(len(embs) - want) > LENGTH_TOLERANCE:
             raise EvalInputError(f"Cache length mismatch for {vid}: {len(embs)} vs ~{want}")
+        aux_arr = None
+        if aux_feature_dirs and aux_dims:
+            from vad.models.temporal_mil import load_aligned_aux_features
+            aux_arr = load_aligned_aux_features(
+                vid, len(embs), aux_feature_dirs, aux_dims, aux_mean=aux_mean, aux_std=aux_std
+            )
+        pc_arr = None
+        if person_crop_dir is not None and int(person_crop_dim) > 0:
+            from vad.models.temporal_mil import load_aligned_person_features
+            pc_arr = load_aligned_person_features(vid, len(embs), person_crop_dir, int(person_crop_dim))
         s_temp, aligned = score_embeddings_mil(
-            model, embs, device=device, debias_beta=debias_beta, return_aligned=True, domain_id=domain_id
+            model,
+            embs,
+            device=device,
+            debias_beta=debias_beta,
+            return_aligned=True,
+            domain_id=domain_id,
+            aux_feats=aux_arr,
+            person_feats=pc_arr,
         )
         s_rag = rag_store.score_contrastive(aligned, k=rag_k, alpha=rag_alpha, allowed_sources=allowed_sources)
         s_c2 = fuse_temp_rag(s_temp, s_rag, w1=w1, w2=w2) if (w1 + w2) > 0 else s_temp
@@ -458,6 +481,16 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--low-light-clahe", action="store_true", help="Apply LAB CLAHE enhancement to dark CCTV frames (luma < 45)")
     p.add_argument("--baseline-normal-frame", action="store_true", help="Prepend same-camera lowest-score baseline frame as Image 1")
     p.add_argument("--cache-dir", default=str(DEFAULT_CACHE_DIR))
+    p.add_argument(
+        "--aux-feature-dirs",
+        default=None,
+        help="Optional comma-separated auxiliary feature dirs for v8 multi-stream checkpoints",
+    )
+    p.add_argument(
+        "--person-crop-dir",
+        default=None,
+        help="Optional person-crop embedding dir for v8 multi-stream checkpoints",
+    )
     p.add_argument("--verdict-cache", default="results/c3_soft_verdicts.jsonl")
     p.add_argument(
         "--verdict-cache-extra",
@@ -523,6 +556,16 @@ def main(argv: list[str] | None = None) -> int:
         for row in csv.DictReader(f):
             video_paths[row["video_id"]] = row["path"]
 
+    aux_dirs_list = [x.strip() for x in args.aux_feature_dirs.split(",") if x.strip()] if args.aux_feature_dirs else None
+    ckpt_aux_dims = ckpt_cfg.get("aux_dims")
+    if aux_dirs_list and not ckpt_aux_dims:
+        from vad.models.temporal_mil import infer_feature_dir_dim
+        ckpt_aux_dims = [infer_feature_dir_dim(d, allow_kin_suffix=True) for d in aux_dirs_list]
+    ckpt_pc_dim = int(ckpt_cfg.get("person_crop_dim", 0))
+    if args.person_crop_dir and ckpt_pc_dim <= 0:
+        from vad.models.temporal_mil import infer_feature_dir_dim
+        ckpt_pc_dim = infer_feature_dir_dim(args.person_crop_dir, allow_kin_suffix=False)
+
     annotations = load_xd_annotations(args.annotations) if args.dataset == "xd_violence" else load_annotations(args.annotations)
     res = evaluate_c3_soft_vlm(
         model=model,
@@ -564,6 +607,12 @@ def main(argv: list[str] | None = None) -> int:
         motion_roi_zoom=args.motion_roi_zoom,
         low_light_clahe=args.low_light_clahe,
         baseline_normal_frame=args.baseline_normal_frame,
+        aux_feature_dirs=aux_dirs_list,
+        aux_dims=ckpt_aux_dims,
+        aux_mean=ckpt_cfg.get("aux_mean"),
+        aux_std=ckpt_cfg.get("aux_std"),
+        person_crop_dir=args.person_crop_dir,
+        person_crop_dim=ckpt_pc_dim,
     )
     res["commit"] = _git_commit()
     res["timestamp"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
