@@ -207,3 +207,70 @@ def preprocess_clip_frames(
             base.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
         out = [base] + out
     return out
+
+
+def adaptive_high_fps_timestamps(
+    start_s: float,
+    end_s: float,
+    peak_s: float,
+    duration_s: float,
+    *,
+    n_frames: int = 12,
+    burst_half_s: float = 1.5,
+    burst_frames: int = 6,
+) -> tuple[float, ...]:
+    """Sample high-FPS burst frames around peak_s plus context frames across [start_s, end_s].
+
+    All returned timestamps are clamped into [0.0, max(0.0, duration_s)], sorted monotonically
+    (non-decreasing), and guaranteed to have exact length ``n_frames``.
+    """
+    if isinstance(n_frames, bool) or n_frames <= 0:
+        raise ValueError(f"n_frames must be a positive int, got {n_frames!r}")
+    if isinstance(burst_frames, bool) or burst_frames < 0 or burst_frames > n_frames:
+        raise ValueError(f"burst_frames must be in [0, n_frames={n_frames}], got {burst_frames!r}")
+
+    f_start = float(start_s)
+    f_end = float(end_s)
+    f_peak = float(peak_s)
+    f_dur = float(duration_s)
+    f_half = float(burst_half_s)
+    for name, val in (
+        ("start_s", f_start),
+        ("end_s", f_end),
+        ("peak_s", f_peak),
+        ("duration_s", f_dur),
+        ("burst_half_s", f_half),
+    ):
+        if not math.isfinite(val):
+            raise ValueError(f"{name} must be finite, got {val!r}")
+    if f_end < f_start:
+        raise ValueError(f"end_s ({f_end}) < start_s ({f_start})")
+    if f_half < 0.0:
+        raise ValueError(f"burst_half_s must be >= 0, got {f_half!r}")
+
+    hi = max(0.0, f_dur)
+    s = max(0.0, min(hi, f_start))
+    e = max(s, min(hi, f_end))
+    p = max(s, min(e, f_peak))
+
+    b_start = max(s, p - f_half)
+    b_end = min(e, p + f_half)
+
+    if burst_frames == 0:
+        burst_ts: list[float] = []
+    elif burst_frames == 1:
+        burst_ts = [p]
+    else:
+        burst_ts = [float(t) for t in np.linspace(b_start, b_end, burst_frames)]
+
+    ctx_frames = n_frames - burst_frames
+    if ctx_frames == 0:
+        ctx_ts: list[float] = []
+    elif ctx_frames == 1:
+        ctx_ts = [0.5 * (s + e)]
+    else:
+        ctx_ts = [float(t) for t in np.linspace(s, e, ctx_frames)]
+
+    clamped = [min(hi, max(0.0, round(t, 3))) for t in (burst_ts + ctx_ts)]
+    clamped.sort()
+    return tuple(clamped)

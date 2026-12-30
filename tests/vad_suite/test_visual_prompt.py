@@ -7,6 +7,7 @@ import pytest
 from PIL import Image
 
 from vad.verify.visual_prompt import (
+    adaptive_high_fps_timestamps,
     enhance_low_light_clahe,
     find_motion_roi_box,
     make_dual_view_motion_frame,
@@ -68,3 +69,78 @@ def test_make_dual_view_and_baseline_timestamp():
         scores, sample_fps=1.0, clip_start_s=0.0, clip_end_s=5.0, video_duration_s=6.1
     )
     assert ts_clamped is not None and ts_clamped <= 5.6 + 1e-6
+
+
+def test_adaptive_high_fps_timestamps_concentrates_around_peak_and_clamps_edges():
+    # Review Focus #4: normal window + near-0 edge + ultra-short clip
+    ts = adaptive_high_fps_timestamps(
+        10.0, 22.0, peak_s=15.0, duration_s=30.0, n_frames=12, burst_half_s=1.5, burst_frames=6
+    )
+    assert len(ts) == 12
+    assert list(ts) == sorted(ts)
+    assert all(0.0 <= t <= 30.0 for t in ts)
+    # At least 6 frames concentrated inside [13.5, 16.5] (~2-4 fps burst around peak)
+    assert sum(13.5 <= t <= 16.5 for t in ts) >= 6
+
+    # Edge case: peak at 0.0 s in a 0.4 s clip
+    ts_short = adaptive_high_fps_timestamps(
+        0.0, 0.4, peak_s=0.0, duration_s=0.4, n_frames=8, burst_half_s=1.5, burst_frames=4
+    )
+    assert len(ts_short) == 8
+    assert list(ts_short) == sorted(ts_short)
+    assert all(0.0 <= t <= 0.4 for t in ts_short)
+
+    # Edge case: peak near duration_s and window exceeding bounds
+    ts_end = adaptive_high_fps_timestamps(
+        25.0, 35.0, peak_s=30.5, duration_s=30.0, n_frames=10, burst_half_s=1.5, burst_frames=5
+    )
+    assert len(ts_end) == 10
+    assert list(ts_end) == sorted(ts_end)
+    assert all(0.0 <= t <= 30.0 for t in ts_end)
+
+    # Edge case: zero-duration clip and boundary burst_frames (0, 1, n_frames)
+    ts_zero = adaptive_high_fps_timestamps(
+        0.0, 0.0, peak_s=0.0, duration_s=0.0, n_frames=6, burst_half_s=1.5, burst_frames=3
+    )
+    assert ts_zero == (0.0,) * 6
+
+    ts_no_burst = adaptive_high_fps_timestamps(
+        2.0, 10.0, peak_s=6.0, duration_s=20.0, n_frames=5, burst_half_s=1.0, burst_frames=0
+    )
+    assert len(ts_no_burst) == 5 and list(ts_no_burst) == sorted(ts_no_burst)
+
+    ts_all_burst = adaptive_high_fps_timestamps(
+        2.0, 10.0, peak_s=6.0, duration_s=20.0, n_frames=5, burst_half_s=1.0, burst_frames=5
+    )
+    assert len(ts_all_burst) == 5 and all(5.0 <= t <= 7.0 for t in ts_all_burst)
+
+    ts_single = adaptive_high_fps_timestamps(
+        2.0, 10.0, peak_s=6.0, duration_s=20.0, n_frames=1, burst_half_s=1.0, burst_frames=1
+    )
+    assert len(ts_single) == 1 and 5.0 <= ts_single[0] <= 7.0
+
+
+def test_adaptive_high_fps_timestamps_rejects_invalid_and_non_finite_inputs():
+    with pytest.raises(ValueError):
+        adaptive_high_fps_timestamps(0.0, 10.0, peak_s=5.0, duration_s=20.0, n_frames=0, burst_frames=0)
+    with pytest.raises(ValueError):
+        adaptive_high_fps_timestamps(0.0, 10.0, peak_s=5.0, duration_s=20.0, n_frames=-4, burst_frames=0)
+    with pytest.raises(ValueError):
+        adaptive_high_fps_timestamps(0.0, 10.0, peak_s=5.0, duration_s=20.0, n_frames=8, burst_frames=-1)
+    with pytest.raises(ValueError):
+        adaptive_high_fps_timestamps(0.0, 10.0, peak_s=5.0, duration_s=20.0, n_frames=8, burst_frames=9)
+    with pytest.raises(ValueError):
+        adaptive_high_fps_timestamps(10.0, 5.0, peak_s=7.0, duration_s=20.0, n_frames=8, burst_frames=4)
+    with pytest.raises(ValueError):
+        adaptive_high_fps_timestamps(0.0, 10.0, peak_s=5.0, duration_s=20.0, n_frames=8, burst_half_s=-0.5, burst_frames=4)
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError):
+            adaptive_high_fps_timestamps(bad, 10.0, peak_s=5.0, duration_s=20.0)
+        with pytest.raises(ValueError):
+            adaptive_high_fps_timestamps(0.0, bad, peak_s=5.0, duration_s=20.0)
+        with pytest.raises(ValueError):
+            adaptive_high_fps_timestamps(0.0, 10.0, peak_s=bad, duration_s=20.0)
+        with pytest.raises(ValueError):
+            adaptive_high_fps_timestamps(0.0, 10.0, peak_s=5.0, duration_s=bad)
+        with pytest.raises(ValueError):
+            adaptive_high_fps_timestamps(0.0, 10.0, peak_s=5.0, duration_s=20.0, burst_half_s=bad)

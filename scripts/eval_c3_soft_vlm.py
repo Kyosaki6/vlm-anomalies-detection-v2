@@ -67,6 +67,7 @@ from vad.verify.qwen3_soft import (  # noqa: E402
     project_vlm_scores_with_decay,
 )
 from vad.verify.visual_prompt import (  # noqa: E402
+    adaptive_high_fps_timestamps,
     pick_baseline_normal_timestamp,
     preprocess_clip_frames,
 )
@@ -197,6 +198,7 @@ def evaluate_c3_soft_vlm(
     domain_id: int | None = None,
     max_peaks: int = 1,
     adaptive_clip_zoom: bool = False,
+    adaptive_burst_zoom: bool = False,
     motion_roi_zoom: bool = False,
     low_light_clahe: bool = False,
     baseline_normal_frame: bool = False,
@@ -235,6 +237,7 @@ def evaluate_c3_soft_vlm(
         "low_light_clahe": bool(low_light_clahe),
         "baseline_normal_frame": bool(baseline_normal_frame),
         "adaptive_clip_zoom": bool(adaptive_clip_zoom),
+        "adaptive_burst_zoom": bool(adaptive_burst_zoom),
         "max_peaks": int(max_peaks),
     }
     if not extra_verdict_caches and cache_meta_path.is_file():
@@ -293,7 +296,19 @@ def evaluate_c3_soft_vlm(
                     vpath = video_paths.get(vid)
                     if not vpath:
                         raise EvalInputError(f"Missing video path for {vid} needed to decode VLM frames")
-                    frames = loader(vpath, plan.timestamps_s)
+                    if adaptive_burst_zoom:
+                        n_ts = max(1, len(plan.timestamps_s))
+                        ts_s = adaptive_high_fps_timestamps(
+                            plan.start_s,
+                            plan.end_s,
+                            peak_s=plan.peak_s,
+                            duration_s=dur_s,
+                            n_frames=n_ts,
+                            burst_frames=min(6, n_ts),
+                        )
+                    else:
+                        ts_s = plan.timestamps_s
+                    frames = loader(vpath, ts_s)
                     has_base = False
                     from PIL import Image
 
@@ -438,6 +453,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--vera-priors", default=None, help="Optional JSON of val_tune-calibrated VERA normal logit priors")
     p.add_argument("--max-peaks", type=int, default=1, help="Max peak-centered clips per short candidate window")
     p.add_argument("--adaptive-clip-zoom", action="store_true", help="Use tighter 4-6s higher-fps clips on short <=6s candidate windows")
+    p.add_argument("--adaptive-burst-zoom", action="store_true", help="Concentrate high-FPS burst frames around candidate peak inside each VLM clip")
     p.add_argument("--motion-roi-zoom", action="store_true", help="Composite full frame + 2x zoomed active-motion ROI for Qwen3-VL")
     p.add_argument("--low-light-clahe", action="store_true", help="Apply LAB CLAHE enhancement to dark CCTV frames (luma < 45)")
     p.add_argument("--baseline-normal-frame", action="store_true", help="Prepend same-camera lowest-score baseline frame as Image 1")
@@ -544,6 +560,7 @@ def main(argv: list[str] | None = None) -> int:
         domain_id=domain_id,
         max_peaks=args.max_peaks,
         adaptive_clip_zoom=args.adaptive_clip_zoom,
+        adaptive_burst_zoom=args.adaptive_burst_zoom,
         motion_roi_zoom=args.motion_roi_zoom,
         low_light_clahe=args.low_light_clahe,
         baseline_normal_frame=args.baseline_normal_frame,
