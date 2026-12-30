@@ -23,7 +23,7 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import numpy as np
 import torch
@@ -41,7 +41,13 @@ from vad.eval.metrics import (  # noqa: E402
     fast_video_bootstrap_auc_ci,
 )
 from vad.eval.per_class import compute_per_class_metrics, format_per_class_table  # noqa: E402
-from vad.models.temporal_mil import TemporalMILModel  # noqa: E402
+from vad.models.temporal_mil import (  # noqa: E402
+    TemporalMILModel,
+    align_aux_sequence,
+    infer_feature_dir_dim,
+    load_aligned_aux_features,
+    load_aligned_person_features,
+)
 from vad.temporal.ops import (  # noqa: E402
     candidate_windows,
     ema,
@@ -132,6 +138,8 @@ def load_mil_checkpoint(
         num_normal_memory=int(cfg.get("num_normal_memory", 0)),
         num_domains=int(cfg.get("num_domains", 0)),
         num_experts=int(cfg.get("num_experts", 1)),
+        aux_dim=int(cfg.get("aux_dim", 0)),
+        person_crop_dim=int(cfg.get("person_crop_dim", 0)),
     ).to(device)
     model.load_state_dict(ckpt["state_dict"])
     model.eval()
@@ -149,6 +157,8 @@ def score_embeddings_mil(
     return_aligned: bool = False,
     domain_id: int | None = None,
     normal_anchor: np.ndarray | None = None,
+    aux_feats: np.ndarray | None = None,
+    person_feats: np.ndarray | None = None,
 ) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
     """Run TemporalMILModel over a (T, D) embedding array -> (T,) probabilities in [0, 1].
 
@@ -168,6 +178,8 @@ def score_embeddings_mil(
             arr = scene_debias(arr, debias_beta)
 
     t_len, dim = arr.shape
+    aux_arr = align_aux_sequence(aux_feats, t_len) if aux_feats is not None else None
+    pc_arr = align_aux_sequence(person_feats, t_len) if person_feats is not None else None
     dev = torch.device(device)
     dom_tensor: torch.Tensor | None = None
     if getattr(model, "num_domains", 0) > 0:
@@ -176,7 +188,9 @@ def score_embeddings_mil(
 
     if window_len <= 0 or t_len <= window_len:
         x = torch.from_numpy(arr).unsqueeze(0).to(dev)
-        logits, aligned = model(x, domain_ids=dom_tensor)
+        aux_t = torch.from_numpy(aux_arr).unsqueeze(0).to(dev) if aux_arr is not None else None
+        pc_t = torch.from_numpy(pc_arr).unsqueeze(0).to(dev) if pc_arr is not None else None
+        logits, aligned = model(x, domain_ids=dom_tensor, aux_feats=aux_t, person_feats=pc_t)
         probs = torch.sigmoid(logits).squeeze(0).cpu().numpy().astype(np.float64)
         if return_aligned:
             return probs, aligned.squeeze(0).cpu().numpy().astype(np.float32)
@@ -196,7 +210,9 @@ def score_embeddings_mil(
     for s in starts:
         e = min(s + window_len, t_len)
         chunk = torch.from_numpy(arr[s:e]).unsqueeze(0).to(dev)
-        logits, aligned = model(chunk, domain_ids=dom_tensor)
+        aux_chunk = torch.from_numpy(aux_arr[s:e]).unsqueeze(0).to(dev) if aux_arr is not None else None
+        pc_chunk = torch.from_numpy(pc_arr[s:e]).unsqueeze(0).to(dev) if pc_arr is not None else None
+        logits, aligned = model(chunk, domain_ids=dom_tensor, aux_feats=aux_chunk, person_feats=pc_chunk)
         logit_sum[s:e] += logits.squeeze(0).cpu().numpy().astype(np.float64)
         counts[s:e] += 1.0
         if aligned_sum is not None:
@@ -343,6 +359,12 @@ def evaluate_temporal_mil(
     dataset: str = "ucf_crime",
     domain_id: int | None = None,
     normal_anchor: np.ndarray | None = None,
+    aux_feature_dirs: Sequence[str | Path] | None = None,
+    aux_dims: Sequence[int] | None = None,
+    aux_mean: Sequence[float] | np.ndarray | None = None,
+    aux_std: Sequence[float] | np.ndarray | None = None,
+    person_crop_dir: str | Path | None = None,
+    person_crop_dim: int = 0,
 ) -> dict[str, Any]:
     """Run full frame-level micro-AUC + micro-AP + bootstrap CI + operating-point evaluation."""
     t0 = time.time()
@@ -368,6 +390,15 @@ def evaluate_temporal_mil(
     labels_pv: list[np.ndarray] = []
     bad_len: list[str] = []
 
+    resolved_aux_dirs = [Path(d) for d in (aux_feature_dirs or ())]
+    resolved_aux_dims = list(aux_dims) if aux_dims is not None else []
+    if resolved_aux_dirs and not resolved_aux_dims:
+        vids = [r["video_id"] for r in rows]
+        resolved_aux_dims = [infer_feature_dir_dim(d, vids, allow_kin_suffix=True) for d in resolved_aux_dirs]
+    resolved_pc_dim = int(person_crop_dim or getattr(model, "person_crop_dim", 0))
+    if person_crop_dir is not None and resolved_pc_dim <= 0:
+        resolved_pc_dim = infer_feature_dir_dim(person_crop_dir, [r["video_id"] for r in rows], allow_kin_suffix=False)
+
     for r in rows:
         vid = r["video_id"]
         embs = load_embeddings(model_id, vid, sample_fps, cache_dir)
@@ -375,10 +406,28 @@ def evaluate_temporal_mil(
         if abs(len(embs) - want) > LENGTH_TOLERANCE:
             bad_len.append(f"{vid} (cache={len(embs)}, expected~{want})")
             continue
+        vid_aux = (
+            load_aligned_aux_features(
+                vid,
+                len(embs),
+                resolved_aux_dirs,
+                resolved_aux_dims,
+                aux_mean=aux_mean,
+                aux_std=aux_std,
+            )
+            if resolved_aux_dirs and getattr(model, "aux_dim", 0) > 0
+            else None
+        )
+        vid_pc = (
+            load_aligned_person_features(vid, len(embs), person_crop_dir, resolved_pc_dim)
+            if person_crop_dir is not None and getattr(model, "person_crop_dim", 0) > 0 and resolved_pc_dim > 0
+            else None
+        )
         raw_probs = score_embeddings_mil(
             model, embs, device=device, debias_beta=debias_beta,
             window_len=window_len, stride=stride, return_aligned=False,
             domain_id=domain_id, normal_anchor=normal_anchor,
+            aux_feats=vid_aux, person_feats=vid_pc,
         )
         assert isinstance(raw_probs, np.ndarray)
         sm = smooth_scores(
@@ -496,6 +545,16 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Optional train_kb RAG dir whose normal prototypes anchor non-inverting scene debiasing",
     )
+    p.add_argument(
+        "--aux-feature-dirs",
+        default=None,
+        help="Optional comma-separated dirs of 2-D (T, C) auxiliary feature .npy caches",
+    )
+    p.add_argument(
+        "--person-crop-dir",
+        default=None,
+        help="Optional dir of 2-D (T, D) person-crop embedding .npy caches",
+    )
     p.add_argument("--window-len", type=int, default=256, help="Sliding window length (0 = full sequence)")
     p.add_argument("--stride", type=int, default=128)
     p.add_argument("--ema-alpha", type=float, default=1.0)
@@ -530,6 +589,9 @@ def main(argv: list[str] | None = None) -> int:
         rag_store.assert_no_leakage({r["video_id"] for r in rows})
         normal_anchor = rag_store.normal_vis.reconstruct_n(0, rag_store.normal_vis.ntotal)
 
+    aux_dirs = [Path(s.strip()) for s in (args.aux_feature_dirs or "").split(",") if s.strip()]
+    person_crop_dir = Path(args.person_crop_dir) if args.person_crop_dir else None
+
     res = evaluate_temporal_mil(
         model=model,
         rows=rows,
@@ -553,6 +615,12 @@ def main(argv: list[str] | None = None) -> int:
         dataset=args.dataset,
         domain_id=domain_id,
         normal_anchor=normal_anchor,
+        aux_feature_dirs=aux_dirs or None,
+        aux_dims=ckpt_cfg.get("aux_dims"),
+        aux_mean=ckpt_cfg.get("aux_mean"),
+        aux_std=ckpt_cfg.get("aux_std"),
+        person_crop_dir=person_crop_dir,
+        person_crop_dim=int(ckpt_cfg.get("person_crop_dim", 0)),
     )
     res["checkpoint"] = str(args.checkpoint)
     res["checkpoint_config"] = ckpt_cfg

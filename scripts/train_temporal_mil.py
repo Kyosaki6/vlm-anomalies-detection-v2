@@ -38,7 +38,12 @@ from vad.embed.cache import DEFAULT_CACHE_DIR, has_cached, load_embeddings  # no
 from vad.eval.metrics import average_precision, roc_auc  # noqa: E402
 from vad.models.temporal_mil import (  # noqa: E402
     TemporalMILModel,
+    align_aux_sequence,
     class_balanced_pseudo_distill_loss,
+    fit_aux_standardization_stats,
+    infer_feature_dir_dim,
+    load_aligned_aux_features,
+    load_aligned_person_features,
     mil_bce_loss,
     moe_load_balance_loss,
     multilabel_mil_align_text_loss,
@@ -284,6 +289,12 @@ class CachedVideoDataset(Dataset):
         training: bool = True,
         pseudo_label_dir: Path | None = None,
         crop_mode: str = "uniform",
+        aux_dirs: Sequence[Path] | None = None,
+        aux_dims: Sequence[int] | None = None,
+        aux_mean: np.ndarray | None = None,
+        aux_std: np.ndarray | None = None,
+        person_crop_dir: Path | None = None,
+        person_crop_dim: int = 0,
     ):
         if crop_mode not in ("uniform", "pseudo_peak"):
             raise ValueError(f"crop_mode must be 'uniform' or 'pseudo_peak', got {crop_mode!r}")
@@ -296,6 +307,12 @@ class CachedVideoDataset(Dataset):
         self.training = training
         self.pseudo_label_dir = Path(pseudo_label_dir) if pseudo_label_dir is not None else None
         self.crop_mode = crop_mode
+        self.aux_dirs = [Path(d) for d in (aux_dirs or ())]
+        self.aux_dims = [int(c) for c in (aux_dims or ())]
+        self.aux_mean = np.asarray(aux_mean, dtype=np.float32) if aux_mean is not None else None
+        self.aux_std = np.asarray(aux_std, dtype=np.float32) if aux_std is not None else None
+        self.person_crop_dir = Path(person_crop_dir) if person_crop_dir is not None else None
+        self.person_crop_dim = int(person_crop_dim)
         self.items: list[tuple[str, float, np.ndarray, str]] = []
 
         paths = [manifest_paths] if isinstance(manifest_paths, (str, Path)) else list(manifest_paths)
@@ -343,6 +360,15 @@ class CachedVideoDataset(Dataset):
                     pseudo_arr = np.clip(loaded, 0.0, 1.0)
                     has_pseudo = True
 
+        aux_arr: np.ndarray | None = None
+        if self.aux_dirs:
+            aux_arr = load_aligned_aux_features(
+                vid, n, self.aux_dirs, self.aux_dims, aux_mean=self.aux_mean, aux_std=self.aux_std
+            )
+        person_arr: np.ndarray | None = None
+        if self.person_crop_dir is not None and self.person_crop_dim > 0:
+            person_arr = load_aligned_person_features(vid, n, self.person_crop_dir, self.person_crop_dim)
+
         if n > self.max_len:
             if self.training:
                 if self.crop_mode == "pseudo_peak":
@@ -374,12 +400,20 @@ class CachedVideoDataset(Dataset):
                     ]
                 embs = embs[sel]
                 pseudo_arr = pseudo_arr[sel]
+                if aux_arr is not None:
+                    aux_arr = aux_arr[sel]
+                if person_arr is not None:
+                    person_arr = person_arr[sel]
             else:
                 sel = np.linspace(0, n - 1, self.max_len, dtype=int)
                 embs = embs[sel]
                 pseudo_arr = pseudo_arr[sel]
+                if aux_arr is not None:
+                    aux_arr = aux_arr[sel]
+                if person_arr is not None:
+                    person_arr = person_arr[sel]
 
-        return (
+        base_item = (
             torch.from_numpy(embs),
             label,
             torch.from_numpy(multihot),
@@ -388,16 +422,30 @@ class CachedVideoDataset(Dataset):
             torch.from_numpy(pseudo_arr),
             has_pseudo,
         )
+        if not self.aux_dirs and self.person_crop_dir is None:
+            return base_item
+        return (
+            *base_item,
+            torch.from_numpy(aux_arr) if aux_arr is not None else None,
+            torch.from_numpy(person_arr) if person_arr is not None else None,
+        )
 
 
 def collate_padded(batch):
+    has_multistream_cols = len(batch[0]) >= 9
     has_pseudo_cols = len(batch[0]) >= 7
-    if has_pseudo_cols:
+    if has_multistream_cols:
+        seqs, labels, multihots, vids, datasets, pseudo_seqs, has_pseudos, aux_seqs, person_seqs = zip(*batch)
+    elif has_pseudo_cols:
         seqs, labels, multihots, vids, datasets, pseudo_seqs, has_pseudos = zip(*batch)
+        aux_seqs = None
+        person_seqs = None
     else:
         seqs, labels, multihots, vids, datasets = zip(*batch)
         pseudo_seqs = None
         has_pseudos = None
+        aux_seqs = None
+        person_seqs = None
 
     max_t = max(s.shape[0] for s in seqs)
     dim = seqs[0].shape[1]
@@ -405,6 +453,14 @@ def collate_padded(batch):
     mask = torch.zeros(len(seqs), max_t, dtype=torch.bool)
     pseudo_y = torch.full((len(seqs), max_t), 0.5, dtype=torch.float32)
     pseudo_mask = torch.zeros(len(seqs), max_t, dtype=torch.bool)
+
+    aux_t: torch.Tensor | None = None
+    if aux_seqs is not None and aux_seqs[0] is not None:
+        aux_t = torch.zeros(len(seqs), max_t, aux_seqs[0].shape[1], dtype=torch.float32)
+    person_t: torch.Tensor | None = None
+    if person_seqs is not None and person_seqs[0] is not None:
+        person_t = torch.zeros(len(seqs), max_t, person_seqs[0].shape[1], dtype=torch.float32)
+
     for i, s in enumerate(seqs):
         t = s.shape[0]
         x[i, :t] = s
@@ -412,7 +468,12 @@ def collate_padded(batch):
         if has_pseudo_cols and has_pseudos is not None and has_pseudos[i]:
             pseudo_y[i, :t] = pseudo_seqs[i]
             pseudo_mask[i, :t] = True
-    return (
+        if aux_t is not None and aux_seqs is not None and aux_seqs[i] is not None:
+            aux_t[i, :t] = aux_seqs[i]
+        if person_t is not None and person_seqs is not None and person_seqs[i] is not None:
+            person_t[i, :t] = person_seqs[i]
+
+    base_out = (
         x,
         mask,
         torch.tensor(labels, dtype=torch.float32),
@@ -422,6 +483,9 @@ def collate_padded(batch):
         pseudo_y,
         pseudo_mask,
     )
+    if not has_multistream_cols:
+        return base_out
+    return (*base_out, aux_t, person_t)
 
 
 _OPTIONAL_WARMSTART_PREFIXES = (
@@ -436,6 +500,10 @@ _OPTIONAL_WARMSTART_PREFIXES = (
     "mem_gate",
     "domain_gamma.",
     "domain_beta.",
+    "aux_proj.",
+    "aux_gate",
+    "person_proj.",
+    "person_gate",
 )
 
 
@@ -469,8 +537,15 @@ def eval_video_metric(
 ) -> float:
     model.eval()
     scores, labels = [], []
-    for x, mask, y, _, _, ds_batch, *_ in loader:
+    for batch in loader:
+        x, mask, y, _, _, ds_batch = batch[:6]
+        aux_feats = batch[8] if len(batch) > 8 else None
+        person_feats = batch[9] if len(batch) > 9 else None
         x, mask = x.to(device), mask.to(device)
+        if aux_feats is not None:
+            aux_feats = aux_feats.to(device)
+        if person_feats is not None:
+            person_feats = person_feats.to(device)
         dom_ids = None
         if getattr(model, "num_domains", 0) > 0:
             dom_map = domain_to_idx or {}
@@ -479,7 +554,7 @@ def eval_video_metric(
                 dtype=torch.long,
                 device=device,
             )
-        logits, _ = model(x, mask=mask, domain_ids=dom_ids)
+        logits, _ = model(x, mask=mask, domain_ids=dom_ids, aux_feats=aux_feats, person_feats=person_feats)
         probs = torch.sigmoid(logits)
         for i in range(x.shape[0]):
             pi = probs[i, mask[i]]
@@ -544,6 +619,16 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--pseudo-conf-margin", type=float, default=0.2, help="Confidence margin |y - 0.5| >= margin for pseudo-label supervision")
     p.add_argument("--pseudo-class-balance", action="store_true", help="Apply inverse-sqrt per-class weights to pseudo-label distillation loss")
     p.add_argument("--crop-mode", choices=("uniform", "pseudo_peak"), default="uniform", help="Long-video sampling mode during training")
+    p.add_argument(
+        "--aux-feature-dirs",
+        default=None,
+        help="Optional comma-separated dirs of 2-D (T, C) auxiliary feature .npy caches (fast_kinematics, person_kin, audio_cues)",
+    )
+    p.add_argument(
+        "--person-crop-dir",
+        default=None,
+        help="Optional dir of 2-D (T, D) person-crop embedding .npy caches",
+    )
     p.add_argument("--seed", type=int, default=42)
     args = p.parse_args(argv)
 
@@ -552,6 +637,9 @@ def main(argv: list[str] | None = None) -> int:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     train_manifests = [Path(s.strip()) for s in args.train_manifest.split(",") if s.strip()]
+    aux_dirs = [Path(s.strip()) for s in (args.aux_feature_dirs or "").split(",") if s.strip()]
+    person_crop_dir = Path(args.person_crop_dir) if args.person_crop_dir else None
+
     train_ds = CachedVideoDataset(
         train_manifests,
         args.model,
@@ -564,6 +652,27 @@ def main(argv: list[str] | None = None) -> int:
         pseudo_label_dir=Path(args.pseudo_label_dir) if args.pseudo_label_dir else None,
         crop_mode=args.crop_mode,
     )
+
+    train_video_ids = [it[0] for it in train_ds.items]
+    aux_dims: list[int] = []
+    aux_mean: np.ndarray | None = None
+    aux_std: np.ndarray | None = None
+    if aux_dirs:
+        aux_dims = [infer_feature_dir_dim(d, train_video_ids, allow_kin_suffix=True) for d in aux_dirs]
+        # Strict zero-leakage: standardization stats fit exclusively on train_kb
+        aux_mean, aux_std = fit_aux_standardization_stats(train_video_ids, aux_dirs, aux_dims)
+        train_ds.aux_dirs = aux_dirs
+        train_ds.aux_dims = aux_dims
+        train_ds.aux_mean = aux_mean
+        train_ds.aux_std = aux_std
+    aux_dim = int(sum(aux_dims))
+
+    person_crop_dim = 0
+    if person_crop_dir is not None:
+        person_crop_dim = infer_feature_dir_dim(person_crop_dir, train_video_ids, allow_kin_suffix=False)
+        train_ds.person_crop_dir = person_crop_dir
+        train_ds.person_crop_dim = person_crop_dim
+
     val_ds = CachedVideoDataset(
         Path(args.val_manifest),
         args.model,
@@ -573,6 +682,12 @@ def main(argv: list[str] | None = None) -> int:
         debias_beta=args.debias_beta,
         xd_debias_beta=args.xd_debias_beta,
         training=False,
+        aux_dirs=aux_dirs,
+        aux_dims=aux_dims,
+        aux_mean=aux_mean,
+        aux_std=aux_std,
+        person_crop_dir=person_crop_dir,
+        person_crop_dim=person_crop_dim,
     )
     extra_val_loader: DataLoader | None = None
     extra_val_metric = "auc"
@@ -586,6 +701,12 @@ def main(argv: list[str] | None = None) -> int:
             debias_beta=args.debias_beta,
             xd_debias_beta=args.xd_debias_beta,
             training=False,
+            aux_dirs=aux_dirs,
+            aux_dims=aux_dims,
+            aux_mean=aux_mean,
+            aux_std=aux_std,
+            person_crop_dir=person_crop_dir,
+            person_crop_dim=person_crop_dim,
         )
         if all(d == "xd_violence" for d in extra_val_ds.datasets):
             extra_val_metric = "ap"
@@ -636,6 +757,8 @@ def main(argv: list[str] | None = None) -> int:
         num_normal_memory=args.num_normal_memory,
         num_domains=num_domains,
         num_experts=args.num_experts,
+        aux_dim=aux_dim,
+        person_crop_dim=person_crop_dim,
     ).to(device)
     if args.init_checkpoint:
         ckpt = torch.load(args.init_checkpoint, map_location=device, weights_only=False)
@@ -695,16 +818,25 @@ def main(argv: list[str] | None = None) -> int:
         model.train()
         total_loss = 0.0
         steps = 0
-        for x, mask, y, multihot, _, ds_batch, pseudo_y, pseudo_mask in train_loader:
+        for batch in train_loader:
+            x, mask, y, multihot, _, ds_batch, pseudo_y, pseudo_mask = batch[:8]
+            aux_feats = batch[8] if len(batch) > 8 else None
+            person_feats = batch[9] if len(batch) > 9 else None
             x, mask, y, multihot = x.to(device), mask.to(device), y.to(device), multihot.to(device)
             pseudo_y, pseudo_mask = pseudo_y.to(device), pseudo_mask.to(device)
+            if aux_feats is not None:
+                aux_feats = aux_feats.to(device)
+            if person_feats is not None:
+                person_feats = person_feats.to(device)
             dom_ids = (
                 torch.tensor([int(domain_to_idx.get(d, 0)) for d in ds_batch], dtype=torch.long, device=device)
                 if num_domains > 0
                 else None
             )
             opt.zero_grad(set_to_none=True)
-            logits, aligned = model(x, mask=mask, domain_ids=dom_ids)
+            logits, aligned = model(
+                x, mask=mask, domain_ids=dom_ids, aux_feats=aux_feats, person_feats=person_feats
+            )
             if args.multiscale:
                 loss = multiscale_mil_bce_loss(logits, y, mask=mask, top_k_fracs=top_k_fracs)
             else:
@@ -770,6 +902,11 @@ def main(argv: list[str] | None = None) -> int:
                         "num_normal_memory": int(args.num_normal_memory),
                         "num_domains": int(num_domains),
                         "num_experts": int(args.num_experts),
+                        "aux_dim": int(aux_dim),
+                        "aux_dims": [int(c) for c in aux_dims],
+                        "aux_mean": aux_mean.tolist() if aux_mean is not None else None,
+                        "aux_std": aux_std.tolist() if aux_std is not None else None,
+                        "person_crop_dim": int(person_crop_dim),
                         "domain_to_idx": dict(domain_to_idx),
                         "model_id": args.model,
                         "fps": args.fps,

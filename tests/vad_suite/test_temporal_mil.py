@@ -463,3 +463,225 @@ def test_accel_delta_masks_padding_at_boundary_and_short_valid_seq():
     l2_short, _ = model(x2, mask=torch.ones(1, 2, dtype=torch.bool))
     l2_pad, _ = model(x2_pad, mask=torch.tensor([[True, True, False, False, False, False]]))
     assert torch.allclose(l2_short, l2_pad[:, :2], atol=1e-5)
+
+
+def test_temporal_mil_gated_aux_and_person_warmstart_is_lossless():
+    # Review Focus #3: legacy v6a checkpoint (aux_dim=0) warm-starts into v8 (aux_dim=16, person_crop_dim=32)
+    # with identical step-0 output because aux_gate and person_gate initialize to 0.0
+    torch.manual_seed(0)
+    m_old = TemporalMILModel(in_dim=32, hidden_dim=16, num_layers=1, num_heads=2, dropout=0.0)
+    m_new = TemporalMILModel(
+        in_dim=32, hidden_dim=16, num_layers=1, num_heads=2, dropout=0.0, aux_dim=16, person_crop_dim=32
+    )
+    missing, unexpected = m_new.load_state_dict(m_old.state_dict(), strict=False)
+    assert unexpected == []
+    assert len(missing) > 0
+    assert all(k.startswith(("aux_", "person_")) for k in missing)
+    x = torch.randn(2, 10, 32)
+    aux = torch.randn(2, 10, 16)
+    pc = torch.randn(2, 10, 32)
+    m_old.eval()
+    m_new.eval()
+    with torch.no_grad():
+        s_old, a_old = m_old(x)
+        s_new, a_new = m_new(x, aux_feats=aux, person_feats=pc)
+    assert torch.allclose(s_old, s_new, atol=1e-6)
+    assert torch.allclose(a_old, a_new, atol=1e-6)
+
+
+def test_align_aux_sequence_handles_length_drift_and_rejects_nan():
+    from vad.models.temporal_mil import align_aux_sequence
+
+    # Review Focus #2
+    arr = np.ones((12, 8), dtype=np.float32)
+    assert align_aux_sequence(arr, 10).shape == (10, 8)
+    assert align_aux_sequence(arr, 14).shape == (14, 8)
+    assert align_aux_sequence(arr, 12).shape == (12, 8)
+    assert align_aux_sequence(arr, 20).shape == (20, 8)
+    assert align_aux_sequence(arr, 5).shape == (5, 8)
+
+    bad = arr.copy()
+    bad[0, 0] = np.nan
+    with pytest.raises(ValueError):
+        align_aux_sequence(bad, 12)
+
+    bad_inf = arr.copy()
+    bad_inf[1, 2] = np.inf
+    with pytest.raises(ValueError):
+        align_aux_sequence(bad_inf, 12)
+
+    with pytest.raises(ValueError):
+        align_aux_sequence(np.zeros((0, 8), dtype=np.float32), 10)
+    with pytest.raises(ValueError):
+        align_aux_sequence(arr, 0)
+
+
+def test_temporal_mil_aux_and_person_masking_and_gradients():
+    torch.manual_seed(0)
+    model = TemporalMILModel(
+        in_dim=16, hidden_dim=8, num_layers=1, num_heads=2, dropout=0.0, aux_dim=6, person_crop_dim=12
+    ).eval()
+    with torch.no_grad():
+        for blk in model.blocks:
+            blk.conv1.weight.zero_()
+            blk.conv1.bias.zero_()
+            blk.conv2.weight.zero_()
+            blk.conv2.bias.zero_()
+        model.aux_gate.fill_(0.8)
+        model.person_gate.fill_(0.6)
+
+    x_short = torch.randn(1, 5, 16)
+    aux_short = torch.randn(1, 5, 6)
+    pc_short = torch.randn(1, 5, 12)
+
+    x_pad = torch.cat([x_short, torch.full((1, 3, 16), 25.0)], dim=1)
+    aux_pad = torch.cat([aux_short, torch.full((1, 3, 6), 50.0)], dim=1)
+    pc_pad = torch.cat([pc_short, torch.full((1, 3, 12), 50.0)], dim=1)
+    m_short = torch.ones(1, 5, dtype=torch.bool)
+    m_pad = torch.tensor([[True] * 5 + [False] * 3])
+
+    l_short, _ = model(x_short, mask=m_short, aux_feats=aux_short, person_feats=pc_short)
+    l_pad, _ = model(x_pad, mask=m_pad, aux_feats=aux_pad, person_feats=pc_pad)
+    assert torch.allclose(l_short, l_pad[:, :5], atol=1e-5)
+
+    # Non-zero gates must change logits compared to zero-only base forward
+    l_base, _ = model(x_short, mask=m_short)
+    assert not torch.allclose(l_short, l_base)
+
+    # Gradients flow to both gated branches
+    model.train()
+    logits, _ = model(x_short, mask=m_short, aux_feats=aux_short, person_feats=pc_short)
+    logits.sum().backward()
+    assert model.aux_gate.grad is not None and torch.isfinite(model.aux_gate.grad).all()
+    assert model.person_gate.grad is not None and torch.isfinite(model.person_gate.grad).all()
+    assert model.aux_proj[0].weight.grad is not None
+    assert model.person_proj[0].weight.grad is not None
+
+
+def test_train_and_eval_temporal_mil_with_aux_person_missing_modality_and_zero_leakage(tmp_path):
+    import csv
+    from scripts.eval_temporal_mil import evaluate_temporal_mil, load_mil_checkpoint, score_embeddings_mil
+    from scripts.train_temporal_mil import load_init_checkpoint_weights, main as train_main
+    from vad.datasets.ucf_crime import Annotation
+    from vad.embed.cache import save_embeddings
+
+    cache_dir = tmp_path / "embs"
+    kin_dir = tmp_path / "fast_kinematics"
+    aud_dir = tmp_path / "audio_cues"
+    pc_dir = tmp_path / "person_crops"
+    kin_dir.mkdir()
+    aud_dir.mkdir()
+    pc_dir.mkdir()
+
+    rng = np.random.default_rng(7)
+    train_rows, val_rows = [], []
+    # Train videos: 2 UCF (no audio_cues!), 2 XD (have audio_cues).
+    # Intentionally add +/-1 frame drift in kin_dir and missing person_crop on one video.
+    for vid, ds, path, lbl, n_t, kin_t, has_aud, has_pc in [
+        ("Normal_Videos_001", "ucf_crime", "ucf/Normal/n1.mp4", "Normal", 10, 11, False, True),
+        ("Fighting001_x264", "ucf_crime", "ucf/Fighting/f1.mp4", "Fighting", 10, 9, False, False),
+        ("xd_001_label_A", "xd_violence", "xd/n1.mp4", "Normal", 10, 10, True, True),
+        ("xd_002_label_B1-0-0", "xd_violence", "xd/f1.mp4", "Fighting", 10, 10, True, True),
+    ]:
+        save_embeddings(rng.standard_normal((n_t, 16)).astype(np.float16), "fake/m", vid, 2.0, cache_dir)
+        # Keep train_kb kinematics around value ~2.0
+        np.save(kin_dir / f"{vid}.npy", (2.0 + 0.1 * rng.standard_normal((kin_t, 4))).astype(np.float16))
+        if has_aud:
+            np.save(aud_dir / f"{vid}.npy", (1.0 + 0.2 * rng.standard_normal((n_t, 3))).astype(np.float16))
+        if has_pc:
+            np.save(pc_dir / f"{vid}.npy", rng.standard_normal((n_t, 8)).astype(np.float16))
+        train_rows.append({"video_id": vid, "path": path, "dataset": ds, "split": "train_kb", "labels": lbl})
+
+    # Val videos: extreme kin value ~1000.0 to prove train_kb-only standardization (zero leakage!)
+    for vid, path in [("Normal_Val_001", "ucf/Normal/vn1.mp4"), ("Fighting_Val_001", "ucf/Fighting/vf1.mp4")]:
+        save_embeddings(rng.standard_normal((10, 16)).astype(np.float16), "fake/m", vid, 2.0, cache_dir)
+        np.save(kin_dir / f"{vid}.npy", np.full((10, 4), 1000.0, dtype=np.float16))
+        val_rows.append({"video_id": vid, "path": path, "dataset": "ucf_crime", "split": "val_tune", "labels": ""})
+
+    train_m = tmp_path / "train.csv"
+    val_m = tmp_path / "val.csv"
+    for p, rows in ((train_m, train_rows), (val_m, val_rows)):
+        with open(p, "w", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=["video_id", "path", "dataset", "split", "labels"])
+            w.writeheader()
+            w.writerows(rows)
+
+    # 1. Train legacy v6a checkpoint (aux_dim=0, person_crop_dim=0)
+    v6_pt = tmp_path / "v6.pt"
+    assert train_main([
+        "--model", "fake/m", "--fps", "2", "--cache-dir", str(cache_dir),
+        "--train-manifest", str(train_m), "--val-manifest", str(val_m),
+        "--epochs", "1", "--batch-size", "2", "--hidden-dim", "16", "--out", str(v6_pt),
+    ]) == 0
+
+    # 2. Warm-start v8 checkpoint from v6a with aux + person crops
+    v8_pt = tmp_path / "v8.pt"
+    assert train_main([
+        "--model", "fake/m", "--fps", "2", "--cache-dir", str(cache_dir),
+        "--train-manifest", str(train_m), "--val-manifest", str(val_m),
+        "--init-checkpoint", str(v6_pt),
+        "--aux-feature-dirs", f"{kin_dir},{aud_dir}",
+        "--person-crop-dir", str(pc_dir),
+        "--epochs", "2", "--batch-size", "2", "--hidden-dim", "16", "--out", str(v8_pt),
+    ]) == 0
+
+    loaded_v8, cfg_v8 = load_mil_checkpoint(v8_pt, device="cpu")
+    assert loaded_v8.aux_dim == 7  # 4 kin + 3 aud
+    assert loaded_v8.person_crop_dim == 8
+    assert cfg_v8["aux_dim"] == 7
+    assert cfg_v8["person_crop_dim"] == 8
+    assert len(cfg_v8["aux_mean"]) == 7
+    assert len(cfg_v8["aux_std"]) == 7
+    # Zero-leakage check: kin mean must be ~2.0 (train_kb only), NEVER polluted by val_tune's 1000.0
+    assert all(abs(m - 2.0) < 0.5 for m in cfg_v8["aux_mean"][:4])
+    assert all(abs(m - 1.0) < 0.5 for m in cfg_v8["aux_mean"][4:7])
+
+    # 3. Warm-start guard: loading v8 ckpt into legacy model must fail (unexpected aux_/person_ keys)
+    v6_model, _ = load_mil_checkpoint(v6_pt, device="cpu")
+    v8_ckpt = torch.load(v8_pt, map_location="cpu", weights_only=False)
+    with pytest.raises(RuntimeError):
+        load_init_checkpoint_weights(v6_model, v8_ckpt)
+
+    # 4. Evaluate v8 checkpoint with missing audio_cues and missing person_crops gracefully
+    eval_rows = [
+        {"video_id": "Normal_Val_001", "n_frames": 150, "fps": 30.0},
+        {"video_id": "Fighting_Val_001", "n_frames": 150, "fps": 30.0},
+    ]
+    anns = {
+        "Normal_Val_001": Annotation("Normal_Val_001", "Normal", ()),
+        "Fighting_Val_001": Annotation("Fighting_Val_001", "Fighting", ((30, 90),)),
+    }
+    res = evaluate_temporal_mil(
+        model=loaded_v8,
+        rows=eval_rows,
+        annotations=anns,
+        model_id="fake/m",
+        sample_fps=2.0,
+        cache_dir=cache_dir,
+        device="cpu",
+        debias_beta=0.0,
+        window_len=6,
+        stride=3,
+        n_bootstraps=10,
+        aux_feature_dirs=[kin_dir, aud_dir],
+        aux_dims=cfg_v8["aux_dims"],
+        aux_mean=cfg_v8["aux_mean"],
+        aux_std=cfg_v8["aux_std"],
+        person_crop_dir=pc_dir,
+        person_crop_dim=cfg_v8["person_crop_dim"],
+    )
+    assert res["n_videos"] == 2
+    assert res["auc_micro"] is not None
+
+    # Sliding-window score_embeddings_mil with aux & person feats
+    probs = score_embeddings_mil(
+        loaded_v8,
+        np.ones((12, 16), dtype=np.float32),
+        debias_beta=0.0,
+        window_len=6,
+        stride=3,
+        aux_feats=np.ones((11, 7), dtype=np.float32),
+        person_feats=np.ones((13, 8), dtype=np.float32),
+    )
+    assert probs.shape == (12,)
+    assert np.all(np.isfinite(probs))

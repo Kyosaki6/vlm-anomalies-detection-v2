@@ -10,8 +10,10 @@ Operates on frozen SigLIP 2-SO400M snippet embeddings (T, D):
 """
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Sequence
 
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -36,6 +38,200 @@ SEMANTIC_REGIME_MAP: dict[str, int] = {
     "RoadAccidents": 3,
     "Arrest": 3,
 }
+
+
+def _safe_video_id(video_id: str) -> str:
+    vid = str(video_id).strip()
+    if not vid or "/" in vid or "\\" in vid or ".." in vid:
+        raise ValueError(f"Invalid video_id for cache lookup: {video_id!r}")
+    return vid
+
+
+def align_aux_sequence(aux: np.ndarray, target_len: int) -> np.ndarray:
+    """Align a 2-D ``(T_aux, C)`` auxiliary/person feature sequence to ``target_len``.
+
+    Handles ±1–2 frame decoder drift via tail truncation / edge-repeat without shifting
+    timestamps, and larger length mismatches via vectorized linear interpolation.
+    Rejects non-2D, empty, non-positive target_len, and NaN/Inf inputs with ValueError.
+    """
+    if not isinstance(target_len, (int, np.integer)) or int(target_len) < 1:
+        raise ValueError(f"target_len must be >= 1, got {target_len!r}")
+    tgt = int(target_len)
+    arr = np.asarray(aux, dtype=np.float32)
+    if arr.ndim != 2 or arr.shape[0] < 1 or arr.shape[1] < 1:
+        raise ValueError(f"Expected non-empty 2-D array (T>=1, C>=1), got shape {arr.shape}")
+    if not np.isfinite(arr).all():
+        raise ValueError("Auxiliary sequence contains NaN or Inf values")
+
+    src = arr.shape[0]
+    if src == tgt:
+        return arr.copy()
+    if src > tgt:
+        if src - tgt <= 2:
+            return arr[:tgt].copy()
+        pos = np.linspace(0.0, float(src - 1), tgt, dtype=np.float64)
+        lo = np.floor(pos).astype(np.int64)
+        hi = np.minimum(lo + 1, src - 1)
+        frac = (pos - lo).astype(np.float32)[:, None]
+        return (arr[lo] * (1.0 - frac) + arr[hi] * frac).astype(np.float32, copy=False)
+
+    # src < tgt
+    if tgt - src <= 2:
+        pad = np.repeat(arr[-1:], tgt - src, axis=0)
+        return np.concatenate([arr, pad], axis=0).astype(np.float32, copy=False)
+    if src == 1:
+        return np.repeat(arr, tgt, axis=0).astype(np.float32, copy=False)
+    pos = np.linspace(0.0, float(src - 1), tgt, dtype=np.float64)
+    lo = np.floor(pos).astype(np.int64)
+    hi = np.minimum(lo + 1, src - 1)
+    frac = (pos - lo).astype(np.float32)[:, None]
+    return (arr[lo] * (1.0 - frac) + arr[hi] * frac).astype(np.float32, copy=False)
+
+
+def resolve_aux_file(
+    cache_dir: str | Path,
+    video_id: str,
+    allow_kin_suffix: bool = True,
+) -> Path | None:
+    """Resolve ``<cache_dir>/<video_id>.npy`` (or ``<video_id>_kin.npy`` if allowed)."""
+    vid = _safe_video_id(video_id)
+    base = Path(cache_dir)
+    p = base / f"{vid}.npy"
+    if p.is_file():
+        return p
+    if allow_kin_suffix:
+        p_kin = base / f"{vid}_kin.npy"
+        if p_kin.is_file():
+            return p_kin
+    return None
+
+
+def infer_feature_dir_dim(
+    cache_dir: str | Path,
+    video_ids: Sequence[str] | None = None,
+    allow_kin_suffix: bool = True,
+) -> int:
+    """Infer channel width C from a feature cache directory of 2-D ``(T, C)`` ``.npy`` files."""
+    base = Path(cache_dir)
+    if not base.is_dir():
+        raise RuntimeError(f"Feature cache directory does not exist: {base}")
+    candidates: list[Path] = []
+    if video_ids:
+        for vid in video_ids:
+            p = resolve_aux_file(base, vid, allow_kin_suffix=allow_kin_suffix)
+            if p is not None:
+                candidates.append(p)
+                break
+    if not candidates:
+        for p in sorted(base.glob("*.npy")):
+            candidates.append(p)
+            break
+    if not candidates:
+        raise RuntimeError(f"No .npy feature files found in {base}")
+    arr = np.load(candidates[0])
+    if arr.ndim != 2 or arr.shape[0] < 1 or arr.shape[1] < 1:
+        raise ValueError(f"Invalid feature file {candidates[0]}: expected 2-D (T>=1, C>=1), got {arr.shape}")
+    return int(arr.shape[1])
+
+
+def fit_aux_standardization_stats(
+    video_ids: Sequence[str],
+    aux_dirs: Sequence[str | Path],
+    aux_dims: Sequence[int],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute per-channel (mean, std) strictly on the given ``train_kb`` video_ids."""
+    if len(aux_dirs) != len(aux_dims):
+        raise ValueError(f"aux_dirs ({len(aux_dirs)}) and aux_dims ({len(aux_dims)}) length mismatch")
+    means: list[np.ndarray] = []
+    stds: list[np.ndarray] = []
+    for d, c_dim in zip(aux_dirs, aux_dims):
+        sum_x = np.zeros(int(c_dim), dtype=np.float64)
+        sum_x2 = np.zeros(int(c_dim), dtype=np.float64)
+        count = 0
+        for vid in video_ids:
+            p = resolve_aux_file(d, vid, allow_kin_suffix=True)
+            if p is None:
+                continue
+            arr = np.load(p).astype(np.float64)
+            if arr.ndim != 2 or arr.shape[0] < 1 or arr.shape[1] != int(c_dim):
+                raise ValueError(f"Aux feature {p} expected width {c_dim}, got shape {arr.shape}")
+            if not np.isfinite(arr).all():
+                raise ValueError(f"Aux feature {p} contains NaN or Inf")
+            sum_x += arr.sum(axis=0)
+            sum_x2 += (arr * arr).sum(axis=0)
+            count += int(arr.shape[0])
+        if count > 0:
+            mean = sum_x / float(count)
+            var = np.maximum(sum_x2 / float(count) - mean * mean, 0.0)
+            std = np.sqrt(var)
+            std = np.where(std < 1e-6, 1.0, std)
+        else:
+            mean = np.zeros(int(c_dim), dtype=np.float64)
+            std = np.ones(int(c_dim), dtype=np.float64)
+        means.append(mean.astype(np.float32))
+        stds.append(std.astype(np.float32))
+    return np.concatenate(means, axis=0), np.concatenate(stds, axis=0)
+
+
+def load_aligned_aux_features(
+    video_id: str,
+    target_len: int,
+    aux_dirs: Sequence[str | Path],
+    aux_dims: Sequence[int],
+    aux_mean: np.ndarray | Sequence[float] | None = None,
+    aux_std: np.ndarray | Sequence[float] | None = None,
+) -> np.ndarray:
+    """Load, align, concatenate, and standardize auxiliary streams; missing files fall back to zeros."""
+    if len(aux_dirs) != len(aux_dims):
+        raise ValueError(f"aux_dirs ({len(aux_dirs)}) and aux_dims ({len(aux_dims)}) length mismatch")
+    total_dim = int(sum(int(c) for c in aux_dims))
+    parts: list[np.ndarray] = []
+    present_mask = np.zeros(total_dim, dtype=bool)
+    offset = 0
+    for d, c_dim in zip(aux_dirs, aux_dims):
+        c = int(c_dim)
+        p = resolve_aux_file(d, video_id, allow_kin_suffix=True)
+        if p is not None:
+            arr = np.load(p).astype(np.float32)
+            if arr.ndim != 2 or arr.shape[1] != c:
+                raise ValueError(f"Aux feature {p} expected width {c}, got shape {arr.shape}")
+            aligned = align_aux_sequence(arr, target_len)
+            parts.append(aligned)
+            present_mask[offset : offset + c] = True
+        else:
+            parts.append(np.zeros((int(target_len), c), dtype=np.float32))
+        offset += c
+
+    out = np.concatenate(parts, axis=-1).astype(np.float32, copy=False)
+    if aux_mean is not None and aux_std is not None:
+        mean = np.asarray(aux_mean, dtype=np.float32)
+        std = np.asarray(aux_std, dtype=np.float32)
+        if mean.shape != (total_dim,) or std.shape != (total_dim,):
+            raise ValueError(
+                f"aux_mean/aux_std shape mismatch: expected ({total_dim},), got {mean.shape} / {std.shape}"
+            )
+        safe_std = np.where(std < 1e-6, 1.0, std)
+        out = (out - mean[None, :]) / safe_std[None, :]
+        if not present_mask.all():
+            out[:, ~present_mask] = 0.0
+    return out.astype(np.float32, copy=False)
+
+
+def load_aligned_person_features(
+    video_id: str,
+    target_len: int,
+    person_crop_dir: str | Path,
+    person_crop_dim: int,
+) -> np.ndarray:
+    """Load and align ``(T, D)`` person-crop embeddings; missing file falls back to zeros."""
+    c = int(person_crop_dim)
+    p = resolve_aux_file(person_crop_dir, video_id, allow_kin_suffix=False)
+    if p is None:
+        return np.zeros((int(target_len), c), dtype=np.float32)
+    arr = np.load(p).astype(np.float32)
+    if arr.ndim != 2 or arr.shape[1] != c:
+        raise ValueError(f"Person-crop feature {p} expected width {c}, got shape {arr.shape}")
+    return align_aux_sequence(arr, target_len)
 
 
 class LocalGlobalTemporalBlock(nn.Module):
@@ -87,12 +283,18 @@ class TemporalMILModel(nn.Module):
         num_normal_memory: int = 0,
         num_domains: int = 0,
         num_experts: int = 1,
+        aux_dim: int = 0,
+        person_crop_dim: int = 0,
     ):
         super().__init__()
         if int(num_experts) < 1:
             raise ValueError(f"num_experts must be >= 1, got {num_experts}")
         if int(num_normal_memory) < 0:
             raise ValueError(f"num_normal_memory must be >= 0, got {num_normal_memory}")
+        if int(aux_dim) < 0:
+            raise ValueError(f"aux_dim must be >= 0, got {aux_dim}")
+        if int(person_crop_dim) < 0:
+            raise ValueError(f"person_crop_dim must be >= 0, got {person_crop_dim}")
         self.in_dim = in_dim
         self.hidden_dim = hidden_dim
         self.use_motion_delta = bool(use_motion_delta)
@@ -101,6 +303,8 @@ class TemporalMILModel(nn.Module):
         self.num_normal_memory = int(num_normal_memory)
         self.num_domains = int(num_domains)
         self.num_experts = int(num_experts)
+        self.aux_dim = int(aux_dim)
+        self.person_crop_dim = int(person_crop_dim)
         self._last_moe_gates: torch.Tensor | None = None
 
         self.in_proj = nn.Sequential(
@@ -109,6 +313,27 @@ class TemporalMILModel(nn.Module):
             nn.GELU(),
             nn.Dropout(dropout),
         )
+        if self.aux_dim > 0:
+            self.aux_proj: nn.Sequential | None = nn.Sequential(
+                nn.Linear(self.aux_dim, hidden_dim),
+                nn.LayerNorm(hidden_dim),
+                nn.GELU(),
+            )
+            self.aux_gate: nn.Parameter | None = nn.Parameter(torch.zeros(1))
+        else:
+            self.aux_proj = None
+            self.aux_gate = None
+
+        if self.person_crop_dim > 0:
+            self.person_proj: nn.Sequential | None = nn.Sequential(
+                nn.Linear(self.person_crop_dim, hidden_dim),
+                nn.LayerNorm(hidden_dim),
+                nn.GELU(),
+            )
+            self.person_gate: nn.Parameter | None = nn.Parameter(torch.zeros(1))
+        else:
+            self.person_proj = None
+            self.person_gate = None
         if self.use_motion_delta:
             self.delta_proj = nn.Sequential(
                 nn.Linear(in_dim, hidden_dim),
@@ -208,6 +433,8 @@ class TemporalMILModel(nn.Module):
         x: torch.Tensor,
         mask: torch.Tensor | None = None,
         domain_ids: torch.Tensor | None = None,
+        aux_feats: torch.Tensor | None = None,
+        person_feats: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Forward pass.
 
@@ -215,6 +442,8 @@ class TemporalMILModel(nn.Module):
             x: (B, T, D) L2-normalized SigLIP 2 embeddings.
             mask: (B, T) bool tensor, True for valid tokens, False for padding.
             domain_ids: optional (B,) long tensor of domain indices in [0, num_domains).
+            aux_feats: optional (B, T, aux_dim) standardized auxiliary features.
+            person_feats: optional (B, T, person_crop_dim) person-crop embeddings.
 
         Returns:
             logits: (B, T) per-snippet anomaly logits.
@@ -222,6 +451,40 @@ class TemporalMILModel(nn.Module):
         """
         key_padding_mask = (~mask) if mask is not None else None
         h = self.in_proj(x)
+        if self.aux_dim > 0 and self.aux_proj is not None and self.aux_gate is not None and aux_feats is not None:
+            if (
+                aux_feats.ndim != 3
+                or aux_feats.shape[0] != x.shape[0]
+                or aux_feats.shape[1] != x.shape[1]
+                or aux_feats.shape[2] != self.aux_dim
+            ):
+                raise ValueError(
+                    f"Expected aux_feats shape ({x.shape[0]}, {x.shape[1]}, {self.aux_dim}), got {tuple(aux_feats.shape)}"
+                )
+            aux_h = torch.tanh(self.aux_gate) * self.aux_proj(aux_feats.to(device=x.device, dtype=x.dtype))
+            if mask is not None:
+                aux_h = aux_h * mask.unsqueeze(-1).to(dtype=x.dtype)
+            h = h + aux_h
+        if (
+            self.person_crop_dim > 0
+            and self.person_proj is not None
+            and self.person_gate is not None
+            and person_feats is not None
+        ):
+            if (
+                person_feats.ndim != 3
+                or person_feats.shape[0] != x.shape[0]
+                or person_feats.shape[1] != x.shape[1]
+                or person_feats.shape[2] != self.person_crop_dim
+            ):
+                raise ValueError(
+                    f"Expected person_feats shape ({x.shape[0]}, {x.shape[1]}, {self.person_crop_dim}), "
+                    f"got {tuple(person_feats.shape)}"
+                )
+            pc_h = torch.tanh(self.person_gate) * self.person_proj(person_feats.to(device=x.device, dtype=x.dtype))
+            if mask is not None:
+                pc_h = pc_h * mask.unsqueeze(-1).to(dtype=x.dtype)
+            h = h + pc_h
         if self.use_motion_delta and self.delta_proj is not None and self.delta_gate is not None:
             delta = torch.zeros_like(x)
             if x.shape[1] > 1:
