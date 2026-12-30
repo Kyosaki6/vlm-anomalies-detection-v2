@@ -188,9 +188,12 @@ def score_embeddings_mil(
 
     if window_len <= 0 or t_len <= window_len:
         x = torch.from_numpy(arr).unsqueeze(0).to(dev)
-        aux_t = torch.from_numpy(aux_arr).unsqueeze(0).to(dev) if aux_arr is not None else None
-        pc_t = torch.from_numpy(pc_arr).unsqueeze(0).to(dev) if pc_arr is not None else None
-        logits, aligned = model(x, domain_ids=dom_tensor, aux_feats=aux_t, person_feats=pc_t)
+        fwd_kwargs: dict[str, Any] = {"domain_ids": dom_tensor}
+        if aux_arr is not None:
+            fwd_kwargs["aux_feats"] = torch.from_numpy(aux_arr).unsqueeze(0).to(dev)
+        if pc_arr is not None:
+            fwd_kwargs["person_feats"] = torch.from_numpy(pc_arr).unsqueeze(0).to(dev)
+        logits, aligned = model(x, **fwd_kwargs)
         probs = torch.sigmoid(logits).squeeze(0).cpu().numpy().astype(np.float64)
         if return_aligned:
             return probs, aligned.squeeze(0).cpu().numpy().astype(np.float32)
@@ -210,9 +213,12 @@ def score_embeddings_mil(
     for s in starts:
         e = min(s + window_len, t_len)
         chunk = torch.from_numpy(arr[s:e]).unsqueeze(0).to(dev)
-        aux_chunk = torch.from_numpy(aux_arr[s:e]).unsqueeze(0).to(dev) if aux_arr is not None else None
-        pc_chunk = torch.from_numpy(pc_arr[s:e]).unsqueeze(0).to(dev) if pc_arr is not None else None
-        logits, aligned = model(chunk, domain_ids=dom_tensor, aux_feats=aux_chunk, person_feats=pc_chunk)
+        fwd_kwargs = {"domain_ids": dom_tensor}
+        if aux_arr is not None:
+            fwd_kwargs["aux_feats"] = torch.from_numpy(aux_arr[s:e]).unsqueeze(0).to(dev)
+        if pc_arr is not None:
+            fwd_kwargs["person_feats"] = torch.from_numpy(pc_arr[s:e]).unsqueeze(0).to(dev)
+        logits, aligned = model(chunk, **fwd_kwargs)
         logit_sum[s:e] += logits.squeeze(0).cpu().numpy().astype(np.float64)
         counts[s:e] += 1.0
         if aligned_sum is not None:
