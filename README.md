@@ -38,18 +38,22 @@ lấy mẫu theo **video** (`n_bootstraps=1000`, `seed=42`), và đã kiểm tra
 - **Mốc zero-shot (`A4c` → `A6`):** tầng 2 lọc cứng **đổi báo động giả lấy recall** — dập 99% báo động
   giả (`20.64 → 0.17` FA/hour) và nâng window precision lên gần gấp đôi (`28.0% → 49.6%`), nhưng làm mất
   22 cửa sổ có thật nên micro AUC giảm 5.10 điểm (hiệu cặp CI 95% `[-11.42, -0.25]`).
-- **Mốc MIL v3b + hợp nhất mềm (`C3_v3b_ens_max`):** đạt micro AUC cao nhất trên UCF-Crime (**89.72%**,
-  `+16.72` điểm so với `A4c`, vượt tham chiếu zero-shot LAVAD 80.3%) và **41.97%** AP ở `7.49` FA/hour.
-- **Mốc chưng cất v5/v5c (`C1_v5c_replay` → `C3_v5c_replay_sym`):** chỉ riêng Tier-1 đã đạt **88.90%**
-  AUC / **37.85%** AP (`2.50` FA/hour); thêm Tier-2 gọn nhẹ (962 clip so với 1.953) đạt Mean-Class VidAUC
-  cao nhất (**78.31%**) với **2.33** FA/hour. Chi tiết: `notes/2026-12-22-v5-research-results.md`.
+- **Mốc v8 đột phá mới nhất (`C3_v8_burst_visual`, `results/eval_C3_v8_burst_visual_ucf.json`):** kết hợp
+  `C1_v5c_replay` với thu phóng mật độ khung hình cao quanh đỉnh sự cố (`--adaptive-burst-zoom`), Motion-ROI 2×,
+  LAB CLAHE và khung nền cùng camera đạt kỷ lục mới trên UCF-Crime: **89.78%** micro AUC `[85.02, 93.34]`
+  (sánh ngang MTFL SOTA `89.78%`) và **44.15%** micro AP (`+2.07%` AP) chỉ với **962 clip VLM** (giảm một nửa
+  chi phí so với `C3_v3b_ens_max` `89.72%` / `41.97%` / `1.953` clip).
+- **Mốc chưng cất v5c / v6_cc (Tier-1 only, 0 lượt gọi VLM lúc test):** `C1_v5c_replay` đạt **88.90%** AUC
+  (`2.50` FA/hour); `C1_v6_cc_replay` (chưng cất có điều kiện lớp trên `399` video `train_kb`) lập kỷ lục lớp yếu
+  với **`Shoplifting` 69.12%**, **`Arson` 70.52%**, **`Burglary` 82.58%** (`joint`), **`Robbery` 96.65%**.
+  Chi tiết: `report/v8_research_progress_report.md` & `notes/2026-12-30-v8-per-class-80-results.md`.
 
 ### 2. Đa tập dữ liệu & Chuyển giao miền (XD-Violence + `Data_stec` D1)
 
 | Tập dữ liệu | Cấu hình | Kết quả chính | Ghi chú & giới hạn đã biết |
 |---|---|---|---|
 | **XD-Violence** (799 video đa nhãn) | `C1_v5c_distill_all_xd` (**Tier-1 only, 0 VLM calls**) / `C2_v5c_pseudo_xd` (**Vision-RAG**) | **94.89%** micro AUC `[93.92, 95.71]`, **82.41%** micro AP, **2.49 FA/hour** (`C2_v5c_pseudo_xd`: **94.21%** AUC, **75.55%** AP, **2.90 FA/hr**, `w2_rag=0.3`) | Kỷ lục mới trên XD-Violence, vượt cả mốc Tier-2 VLM trước (`C3_v3b_asym`: `93.62%` AUC / `75.68%` AP); `C2_v5c_pseudo_ucf` đạt **88.72%** AUC / **37.95%** AP / **2.50 FA/hr** với `w2_rag=0.1` |
-| **`Data_stec` (`D1_v7`)** (nghiên cứu tình huống vệ sinh dữ liệu & chuyển giao miền S-TEC) | Kiểm toán vệ sinh (`--deduplicate --strict-guard-policy --group-cv`) + đơn miền sạch **`SmartHome-Bench` Ring (`237` clip độc nhất, nhãn gốc)** (`eval_D1_v7_smarthome_ring_237.json`) | **Đơn miền sạch `smarthome_ring` (`n=237`, 0 trùng lặp, 0 đường tắt camera):** Zero-shot video AUC **75.42%**, 5-fold Group-CV OOF Acc **83.54%** (`Val 85.71%`), `Normal` **0.9249**, `Stealing` **0.7356**, `Unauthorized_Access` **0.3200** (`n=13`); **Đa miền khử trùng + Group-CV (`n=336` sạch / `309` nhóm):** OOF Acc **73.51%**, `Fighting` **0.7397**, `Normal` **0.9222**, `Stealing` **0.6014** | Kiểm toán `results/datastec_hygiene_audit.json` phát hiện **42** clip trùng lặp (`12` nhãn mâu thuẫn), `169` clip ngoài phạm vi động vật/thú cưng, `28` clip bảo vệ cùng 1 buổi quay và `3` clip đuôi `_0` trong `TRỘM CẮP`; AUC gộp đa miền (`34.00%`) bị đảo do lệch miền Ring (`Normal` TB `0.8771`) vs bãi đỗ xe/bảo vệ VN (`0.01–0.18`), đã giải quyết bằng đánh giá đơn miền (`75.42%`) |
+| **`Data_stec` (`D1_v8`)** (nghiên cứu tình huống vệ sinh dữ liệu & chuyển giao miền S-TEC) | Kiểm toán vệ sinh (`--deduplicate --strict-guard-policy --group-cv`) + đơn miền sạch **`SmartHome-Bench` Ring (`237` clip độc nhất, nhãn gốc)** (`eval_D1_v8_smarthome_ring_v5c.json`) | **Đơn miền sạch `smarthome_ring` (`n=237`, 0 trùng lặp, 0 train trên Ring):** Zero-shot video AUC **85.27%** (`v5c_replay`, `+9.85%` so với `v2` `75.42%`, `Normal` TB `0.3419` vs `Anomalous` `0.8497`), 5-fold Group-CV OOF Acc **83.12–83.54%**, `Normal` **0.9249**, `Stealing` **0.7126–0.7356**, `Unauthorized_Access` **0.3200** (`n=13`); **Đa miền khử trùng + Group-CV (`n=336` sạch / `309` nhóm):** OOF Acc **73.51%**, `Fighting` **0.7397** | Kiểm toán `results/datastec_hygiene_audit.json` phát hiện **42** clip trùng lặp (`12` nhãn mâu thuẫn), `169` clip ngoài phạm vi động vật/thú cưng, `28` clip bảo vệ cùng 1 buổi quay và `3` clip đuôi `_0` trong `TRỘM CẮP`; AUC gộp đa miền (`34.00%`) bị đảo do lệch miền Ring vs bãi đỗ xe/bảo vệ VN (`0` clip `Normal`), đã giải quyết bằng đánh giá đơn miền (`85.27%`) |
 
 Dữ liệu đã tính sẵn trong repo: 290 kết quả tầng 1 zero-shot (`results/run_A4c/`), 307 cửa sổ đã được VLM
 thật kiểm chứng (`results/verify/`, 129 xác nhận), **101 cảnh báo trong 72 video**, các file đánh giá
@@ -97,7 +101,7 @@ pip install -r requirements.txt            # thư viện lõi (bao gồm faiss-c
 pip install -r requirements-dev.txt        # thêm pytest cho test CPU, không tải model
 pip install -r requirements-app.txt        # thêm streamlit để mở dashboard
 
-python -m pytest -q                        # 981 passed (~55 s trên CPU), không cần GPU
+python -m pytest -q                        # 1.031 passed (~48 s trên CPU), không cần GPU
 python -m streamlit run app/streamlit_app.py   # dashboard đọc results/run_A4c/ (dữ liệu thật)
 ```
 
@@ -120,7 +124,7 @@ danh sách cảnh báo kèm lực lượng ứng cứu) và tab **Overview** (b�
 | `results/` | Kết quả đã tính sẵn: `ablation_A*.json`, `run_A4c/` (290 + windows), `verify/` (307), `eval_C1/C2/C3/D1*.json`, `figures/` (9 hình `01..09`), `vlm_typing_eval*.json` |
 | `report/` | Báo cáo tiếng Việt: chương `01`–`04`, `04b-trained.md`, `04c-v3b-and-datastec.md`, `05-ket-luan.md`, `06-phu-luc.md`, `refs.md` |
 | `notes/` | Nhật ký thí nghiệm, giao thức đăng ký trước, phân tích lỗi và kế hoạch thực thi |
-| `tests/` | `tests/vad_suite/` — 981 test chạy trên CPU, không cần GPU hay tải model |
+| `tests/` | `tests/vad_suite/` — 1.031 test chạy trên CPU, không cần GPU hay tải model |
 
 ## Kết quả chi tiết
 
