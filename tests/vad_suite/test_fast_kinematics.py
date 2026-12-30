@@ -198,3 +198,59 @@ def test_cache_fast_kinematics_cli_sharding_and_resume(tmp_path: Path):
     # Second run with --resume should succeed cleanly without recomputing
     rc3 = cli_main(["--manifest", str(manifest), "--out-dir", str(out_dir), "--shard", "1/1", "--resume"])
     assert rc3 == 0
+
+
+def test_fast_kinematics_streaming_helper_matches_sequence():
+    """Streaming internal helper consumes a single-pass generator identically to Sequence input."""
+    from vad.features.fast_kinematics import _compute_fast_kinematics_stream
+
+    frames = []
+    for t in range(13):  # non-multiple of bin_size=5 -> 3 bins (5, 5, 3)
+        img = _make_blank_rgb(64, 96, val=15)
+        x0 = 4 + (t * 5) % 60
+        img[16:40, x0 : x0 + 18] = (255, 140, 0) if t % 2 == 0 else (200, 60, 0)
+        frames.append(img)
+
+    expected = compute_fast_kinematics_from_frames(frames, sample_fps=10.0, target_fps=2.0)
+
+    def _gen():
+        for fr in frames:
+            yield fr
+
+    streamed = _compute_fast_kinematics_stream(_gen(), sample_fps=10.0, target_fps=2.0)
+    assert streamed.shape == expected.shape == (3, 8)
+    assert np.array_equal(streamed, expected)
+
+
+def test_fast_kinematics_honors_max_side_above_320(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Passing max_side > 320 must not be silently clamped to 320 in either API."""
+    import vad.features.fast_kinematics as fk
+
+    seen_shapes: list[tuple[int, int]] = []
+    orig_prepare = fk._prepare_rgb_u8
+
+    def _spy_prepare(frame: np.ndarray, max_side: int | None = 320) -> np.ndarray:
+        res = orig_prepare(frame, max_side=max_side)
+        seen_shapes.append((res.shape[0], res.shape[1]))
+        return res
+
+    monkeypatch.setattr(fk, "_prepare_rgb_u8", _spy_prepare)
+
+    # 480x400 frames with max_side=480 should stay 480x400 (not clamped to 320)
+    frames = [_make_blank_rgb(400, 480, val=20 + t * 5) for t in range(5)]
+    out = compute_fast_kinematics_from_frames(frames, sample_fps=10.0, target_fps=2.0, max_side=480)
+    assert out.shape == (1, 8)
+    assert all(max(h, w) == 480 for h, w in seen_shapes)
+
+    # Also verify extract_fast_kinematics_video forwards max_side=480 without clamping
+    seen_shapes.clear()
+    vp = tmp_path / "hi_res.avi"
+    writer = cv2.VideoWriter(str(vp), cv2.VideoWriter_fourcc(*"MJPG"), 10.0, (480, 360))
+    for t in range(10):
+        writer.write(np.full((360, 480, 3), 20 + t * 5, dtype=np.uint8))
+    writer.release()
+
+    out_vid = extract_fast_kinematics_video(vp, sample_fps=10.0, target_fps=2.0, max_side=480)
+    assert out_vid.shape == (2, 8)
+    assert seen_shapes and all(max(h, w) == 480 for h, w in seen_shapes)
+
