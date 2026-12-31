@@ -38,11 +38,9 @@ lấy mẫu theo **video** (`n_bootstraps=1000`, `seed=42`), và đã kiểm tra
 - **Mốc zero-shot (`A4c` → `A6`):** tầng 2 lọc cứng **đổi báo động giả lấy recall** — dập 99% báo động
   giả (`20.64 → 0.17` FA/hour) và nâng window precision lên gần gấp đôi (`28.0% → 49.6%`), nhưng làm mất
   22 cửa sổ có thật nên micro AUC giảm 5.10 điểm (hiệu cặp CI 95% `[-11.42, -0.25]`).
-- **Mốc v8 đột phá mới nhất (`C3_v8_burst_visual`, `results/eval_C3_v8_burst_visual_ucf.json`):** kết hợp
-  `C1_v5c_replay` với thu phóng mật độ khung hình cao quanh đỉnh sự cố (`--adaptive-burst-zoom`), Motion-ROI 2×,
-  LAB CLAHE và khung nền cùng camera đạt kỷ lục mới trên UCF-Crime: **89.78%** micro AUC `[85.02, 93.34]`
-  (sánh ngang MTFL SOTA `89.78%`) và **44.15%** micro AP (`+2.07%` AP) chỉ với **962 clip VLM** (giảm một nửa
-  chi phí so với `C3_v3b_ens_max` `89.72%` / `41.97%` / `1.953` clip).
+- **Mốc v8 đột phá mới nhất (`C3_v8_burst_visual` & `C3_v8_v6cc_asym`):**
+  - **`C3_v8_burst_visual`** (`results/eval_C3_v8_burst_visual_ucf.json`): kết hợp `C1_v5c_replay` với thu phóng mật độ khung hình cao quanh đỉnh sự cố (`--adaptive-burst-zoom`), Motion-ROI 2×, LAB CLAHE và khung nền cùng camera đạt kỷ lục toàn cục mới trên UCF-Crime: **89.78%** micro AUC `[85.02, 93.34]` (sánh ngang MTFL SOTA `89.78%`) và **44.15%** micro AP (`+2.07%` AP) chỉ với **962 clip VLM** (`2.16` FA/hr).
+  - **`C3_v8_v6cc_asym`** (`results/eval_C3_v8_v6cc_asym_ucf.json`, `981` clip): kết hợp `C1_v6_cc_replay` với bảo vệ khung nền (`--baseline-max-score 0.25`) và hợp nhất VLM bất đối xứng (`--vlm-weight-down 0.10 --boost-trigger-threshold 0.30`) đưa **toàn bộ 13/13 lớp UCF-Crime vượt ngưỡng >70% VidAUC** (`min = 70.69%` `Shoplifting`, `Arson 74.01%`, `Explosion 71.12%`, **TB 13 lớp = 79.76%**, Micro AUC **88.11%** `[83.43, 91.97]`, `6.99` FA/hr); cùng nhánh cân bằng **`C3_v8_all70`** (`v5c+v6_cc` 50/50) đạt **89.27%** Micro AUC / **2.83** FA/hr / **79.36%** TB 13 lớp. Chi tiết: `notes/2026-12-31-all-labels-above-70-results.md`.
 - **Mốc chưng cất v5c / v6_cc (Tier-1 only, 0 lượt gọi VLM lúc test):** `C1_v5c_replay` đạt **88.90%** AUC
   (`2.50` FA/hour); `C1_v6_cc_replay` (chưng cất có điều kiện lớp trên `399` video `train_kb`) lập kỷ lục lớp yếu
   với **`Shoplifting` 69.12%**, **`Arson` 70.52%**, **`Burglary` 82.58%** (`joint`), **`Robbery` 96.65%**.
@@ -101,7 +99,7 @@ pip install -r requirements.txt            # thư viện lõi (bao gồm faiss-c
 pip install -r requirements-dev.txt        # thêm pytest cho test CPU, không tải model
 pip install -r requirements-app.txt        # thêm streamlit để mở dashboard
 
-python -m pytest -q                        # 1.031 passed (~48 s trên CPU), không cần GPU
+python -m pytest -q                        # 1.038 passed (~51 s trên CPU), không cần GPU
 python -m streamlit run app/streamlit_app.py   # dashboard đọc results/run_A4c/ (dữ liệu thật)
 ```
 

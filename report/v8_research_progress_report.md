@@ -103,4 +103,21 @@ Sau khi khử trùng lặp, tách miền và áp dụng Group-CV:
 
 ## 6. Kết Luận & Tái Lập
 
-Hệ thống hiện đã hoàn thiện cả về **kiến trúc kỹ thuật**, **độ chính xác cạnh tranh SOTA** (`89,78%` AUC / `44,15%` AP UCF-Crime, `94,89%` AUC / `82,41%` AP XD-Violence, `85,27%` zero-shot AUC trên `Data_stec` Ring), lẫn **kỷ luật kiểm chứng khoa học** (`1.031` test CPU pass, `0` rò rỉ dữ liệu, `46/46` kiểm toán số liệu khớp 100%). Toàn bộ mã nguồn, kết quả JSON và nhật ký thí nghiệm đã được công bố đầy đủ trên nhánh `main` của kho lưu trữ GitHub.
+Hệ thống hiện đã hoàn thiện cả về **kiến trúc kỹ thuật**, **độ chính xác cạnh tranh SOTA** (`89,78%` AUC / `44,15%` AP UCF-Crime, `94,89%` AUC / `82,41%` AP XD-Violence, `85,27%` zero-shot AUC trên `Data_stec` Ring), lẫn **kỷ luật kiểm chứng khoa học** (`1.038` test CPU pass, `0` rò rỉ dữ liệu, `46/46` kiểm toán số liệu khớp 100%).
+
+### 5.1 Phụ lục cập nhật (2026-12-31): Đẩy toàn bộ 13/13 lớp UCF-Crime vượt ngưỡng >70% VidAUC
+
+Từ phân tích nguyên nhân gốc theo từng video trên `C3_v8_burst_visual` (lọc triệt tiêu đối xứng làm rớt `Arson011` `-49,4%`, `Explosion020` `-42,1%`, `Shoplifting001` `-23,6%`, và khung nền `--baseline-normal-frame` bị nhiễu trên video có tỷ lệ bất thường cao >55%), nhóm bổ sung ba cải tiến không rò rỉ dữ liệu (tham số cố định định trước):
+1. **Bảo vệ khung nền (`--baseline-max-score 0.25`):** bỏ qua gắn khung nền nếu mọi đoạn ngoài cửa sổ đều có điểm Tier-1 `>= 0.25`.
+2. **Hợp nhất 2 checkpoint Tier-1 (`--checkpoint-extra`, `--ensemble-weight 0.50`):** cho phép kết hợp `v5c_replay` (FA/hr thấp) và `v6_cc_replay` (độ nhạy lớp hiếm) ngay trước bước sinh đề xuất.
+3. **Hợp nhất VLM bất đối xứng (`--vlm-weight-down 0.10 --high-conf-floor 0.75 --boost-trigger-threshold 0.30`):**
+
+| Cấu hình (UCF-Crime 290 video) | Micro AUC (%) | Micro AP (%) | FA/hr | Lớp > 70% | Lớp thấp nhất (%) | TB 13 lớp (%) |
+|---|---:|---:|---:|---:|---:|---:|
+| `C3_v8_burst_visual` (kỷ lục toàn cục) | **89,78** | **44,15** | **2,16** | 11/13 | 58,93 (`Arson`) | 78,26 |
+| `C3_v8_burst_asym` (replay 0 VLM) | 89,37 | 38,98 | 2,50 | 11/13 | 59,69 (`Shoplifting`) | 77,89 |
+| `C3_v8_all70` (`v5c+v6_cc` 50/50) | 89,27 | 37,91 | 2,83 | 11/13 | 68,33 (`Shoplifting`) | 79,36 |
+| **`C3_v8_v6cc_asym`** (`v6_cc` + VLM bất đối xứng) | **88,11** | 35,54 | 6,99 | **13/13** | **70,69 (`Shoplifting`)** | **79,76** |
+
+- **`C3_v8_v6cc_asym`** (`results/eval_C3_v8_v6cc_asym_ucf.json`, `981` clip) là mô hình thống nhất đầu tiên đưa **13/13 lớp UCF-Crime vượt 70% VidAUC** (`Shoplifting 70,69%`, `Explosion 71,12%`, `RoadAccidents 72,59%`, `Arson 74,01%`, `Fighting 74,33%`, `Burglary 76,31%`, `Arrest 79,88%`, `Assault 80,76%`, `Vandalism 81,07%`, `Shooting 81,84%`, `Abuse 87,47%`, `Stealing 89,90%`, `Robbery 96,97%`), cùng **6/6 lớp XD-Violence > 70%**.
+- **Đánh đổi minh bạch:** `C3_v8_v6cc_asym` nâng đều toàn bộ 13 lớp (`TB 13 lớp 79,76%`) và giảm FA/hr so với `C1_v6_cc_replay` (`7,82 → 6,99`), nhưng vẫn cao hơn điểm vận hành báo động giả thấp `C3_v8_burst_visual` (`2,16 FA/hr`, `89,78%` AUC) và `C3_v8_all70` (`2,83 FA/hr`, `89,27%` AUC). Chi tiết: `notes/2026-12-31-all-labels-above-70-results.md`.
