@@ -32,8 +32,11 @@ lấy mẫu theo **video** (`n_bootstraps=1000`, `seed=42`), và đã kiểm tra
 | `C1_v5b_distill` | MIL v5 (4-Expert MoE + SOP + distill 241 video yếu, Tier-1) | 87.53 `[82.27, 91.45]` | 34.56 | 75.93 | **2.16** | 67.95 | 49.58 |
 | `C1_v5c_replay` | MIL v5c (distill toàn bộ 687 `train_kb` + replay, Tier-1) | 88.90 `[84.33, 92.41]` | 37.85 | 76.26 | 2.50 | 78.21 | 41.40 |
 | `C3_v3b_replay` | MIL v3b + `Qwen3SoftVerifier` hợp nhất mềm (`cctv`) | 89.19 `[84.93, 92.52]` | 39.45 | 73.60 | 7.49 | **93.59** | 67.86 |
-| **`C3_v3b_ens_max`** | **MIL v3b + ensemble VLM (AUC/AP cao nhất)** | **89.72** `[85.14, 93.07]` | **41.97** | 77.59 | 7.49 | **93.59** | 67.86 |
-| **`C3_v5c_replay_sym`** | **MIL v5c + `cctv_subtle_v2` (962 clip, giảm 3.2× FA/hr)** | 89.20 `[84.59, 92.72]` | 41.49 | **78.31** | 2.33 | 78.85 | 43.05 |
+| `C3_v3b_ens_max` | MIL v3b + ensemble VLM (1.953 clip) | 89.72 `[85.14, 93.07]` | 41.97 | 77.59 | 7.49 | **93.59** | 67.86 |
+| `C3_v5c_replay_sym` | MIL v5c + `cctv_subtle_v2` (962 clip, giảm 3.2× FA/hr) | 89.20 `[84.59, 92.72]` | 41.49 | **78.31** | 2.33 | 78.85 | 43.05 |
+| **`C3_v8_burst_visual`** | **MIL v5c + burst-zoom + Motion-ROI 2× + CLAHE (962 clip, kỷ lục AUC/AP)** | **89.78** `[85.02, 93.34]` | **44.15** | 74.27 | **2.16** | 80.13 | 48.79 |
+| `C3_v8_all70` | Ensemble `v5c + v6_cc` (50/50) + guarded asym VLM (1.035 clip, TB 13 lớp 79.36%) | 89.27 `[84.83, 92.79]` | 37.91 | 76.70 | 2.83 | 82.05 | 48.85 |
+| **`C3_v8_v6cc_asym`** | **MIL `v6_cc` + guarded asym VLM (981 clip, 13/13 lớp > 70%, TB 13 lớp 79.76%)** | 88.11 `[83.43, 91.97]` | 35.54 | 76.54 | 6.99 | 80.13 | 44.72 |
 
 - **Mốc zero-shot (`A4c` → `A6`):** tầng 2 lọc cứng **đổi báo động giả lấy recall** — dập 99% báo động
   giả (`20.64 → 0.17` FA/hour) và nâng window precision lên gần gấp đôi (`28.0% → 49.6%`), nhưng làm mất
@@ -122,7 +125,7 @@ danh sách cảnh báo kèm lực lượng ứng cứu) và tab **Overview** (b�
 | `results/` | Kết quả đã tính sẵn: `ablation_A*.json`, `run_A4c/` (290 + windows), `verify/` (307), `eval_C1/C2/C3/D1*.json`, `figures/` (9 hình `01..09`), `vlm_typing_eval*.json` |
 | `report/` | Báo cáo tiếng Việt: chương `01`–`04`, `04b-trained.md`, `04c-v3b-and-datastec.md`, `05-ket-luan.md`, `06-phu-luc.md`, `refs.md` |
 | `notes/` | Nhật ký thí nghiệm, giao thức đăng ký trước, phân tích lỗi và kế hoạch thực thi |
-| `tests/` | `tests/vad_suite/` — 1.031 test chạy trên CPU, không cần GPU hay tải model |
+| `tests/` | `tests/vad_suite/` — 1.038 test chạy trên CPU, không cần GPU hay tải model |
 
 ## Kết quả chi tiết
 
@@ -141,11 +144,11 @@ danh sách cảnh báo kèm lực lượng ứng cứu) và tab **Overview** (b�
     `Robbery (-15.01%)`, `Abuse (-7.32%)`; `Shoplifting` còn thấp (`61.73%` VidAUC).
   - `C2` FAISS RAG đạt **85.68%** AUC trên UCF-Crime và **91.27%** AUC (`62.12%` AP) trên XD-Violence
     (unified KB).
-  - `Data_stec` `D1_v7` (nghiên cứu tình huống vệ sinh dữ liệu & chuyển giao miền): kiểm toán `scripts/audit_datastec_hygiene.py`
+  - `Data_stec` `D1_v7–v8` (nghiên cứu tình huống vệ sinh dữ liệu & chuyển giao miền): kiểm toán `scripts/audit_datastec_hygiene.py`
     khử sạch **42** clip trùng lặp (`12` nhãn mâu thuẫn), tách **169** clip ngoài phạm vi và nhóm **28** clip bảo vệ
     cùng buổi quay vào Group-CV; trên tập đơn miền sạch **`smarthome_ring` (`n=237` clip độc nhất, nhãn gốc SmartHome-Bench)**,
-    hệ thống đạt **75.42%** zero-shot video AUC và **83.54%** 5-fold Group-CV OOF Acc (`Normal 0.9249`, `Stealing 0.7356`,
-    `Unauthorized_Access 0.3200`). Chi tiết: `notes/2026-12-29-datastec-hygiene-results.md`.
+    hệ thống đạt **85.27%** zero-shot video AUC (`v5c_replay`, `+9.85%` so với `v2` `75.42%`) và **83.12–83.54%** 5-fold Group-CV OOF Acc (`Normal 0.9249`, `Stealing 0.7126–0.7356`,
+    `Unauthorized_Access 0.3200`). Chi tiết: `notes/2026-12-29-datastec-hygiene-results.md` & `report/v8_research_progress_report.md`.
 
 ## Clip demo
 
@@ -207,6 +210,9 @@ python scripts/make_figures.py
 - `report/README.md` — cấu trúc báo cáo, trạng thái từng chương, lệnh xuất PDF/DOCX bằng Pandoc.
 - `report/04-thuc-nghiem.md` — thực nghiệm zero-shot (`A0`–`A6`), typing và chỉ số vận hành.
 - `report/04c-v3b-and-datastec.md` — kết quả MIL v3b, XD-Violence, chẩn đoán theo lớp và `Data_stec` `D1`.
+- `report/v8_research_progress_report.md` — báo cáo tổng hợp tiến độ nghiên cứu v7–v8 mới nhất (kỷ lục `89.78%` AUC / `44.15%` AP, `13/13` lớp UCF-Crime > 70%, XD-Violence `94.89%` / `82.41%` AP, `Data_stec` `85.27%`).
+- `notes/2026-12-31-all-labels-above-70-results.md` — kết quả & phân tích từng lớp khi đẩy toàn bộ **13/13 lớp UCF-Crime > 70% VidAUC** (`C3_v8_v6cc_asym`, `C3_v8_all70`, `C3_v8_burst_asym`).
+- `notes/2026-12-30-v8-per-class-80-results.md` — nhật ký thí nghiệm v8 (`C3_v8_burst_visual`, `C1_v6_cc`, `D1_v8`).
 - `notes/2026-12-22-v5-research-results.md` — tổng hợp đầy đủ kết quả nâng cấp v5 (4-Expert MoE, chưng cất nhãn giả VLM-to-MIL `v5b`/`v5c`, VERA GraphRAG, `Data_stec` debias/peak-zoom).
 - `notes/a6-protocol.md` — giao thức đánh giá tầng 2, commit **trước** khi có verdict.
 - `notes/a6-handcheck.md` — kiểm tay 20 cửa sổ (precision 6/10, mẫu nhỏ, không kiểm được bỏ sót).
