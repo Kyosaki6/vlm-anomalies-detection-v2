@@ -235,9 +235,11 @@ def test_validate_extra_checkpoint_compat_rejects_mismatch():
         )
 
 
-def test_dual_checkpoint_forwards_extra_domain_id_and_debias_independently(tmp_path: Path):
+def test_dual_checkpoint_forwards_extra_domain_id_and_debias_independently(tmp_path: Path, monkeypatch):
+    import scripts.eval_c3_soft_vlm as mod
+
     probs = np.full(20, 0.2, dtype=np.float32)
-    probs[4:10] = 0.8
+    probs[4:8] = 0.8
     seen_extra_domain: list[int | None] = []
 
     class _SpyExtraModel(_FixedScoreModel):
@@ -250,6 +252,22 @@ def test_dual_checkpoint_forwards_extra_domain_id_and_debias_independently(tmp_p
     model_p, rag, grag, verifier, rows, vpaths, anns, cache_dir, _ = _make_fixture(tmp_path, probs, 1.0, 0.0)
     model_e = _SpyExtraModel(probs)
 
+    # Stage a dummy aux feature file so primary gets aux_feats, while vanilla model_e (aux_dim=0) must get None
+    aux_dir = tmp_path / "aux_kin"
+    aux_dir.mkdir()
+    np.save(aux_dir / "Shoplifting001_x264_kin.npy", np.ones((20, 4), dtype=np.float32))
+
+    recorded_calls: list[dict[str, object]] = []
+    orig_score = mod.score_embeddings_mil
+
+    def spy_score_embeddings_mil(m, embs, **kwargs):
+        recorded_calls.append({"is_extra": m is model_e, **kwargs})
+        # Strip aux_feats when forwarding to _FixedScoreModel (which has no aux_feats parameter)
+        clean_kwargs = {k: v for k, v in kwargs.items() if k not in ("aux_feats", "person_feats")}
+        return orig_score(m, embs, **clean_kwargs)
+
+    monkeypatch.setattr(mod, "score_embeddings_mil", spy_score_embeddings_mil)
+
     evaluate_c3_soft_vlm(
         model=model_p, model_extra=model_e, extra_weight=0.5,
         domain_id=0, domain_id_extra=2, debias_beta=0.5, debias_beta_extra=0.0,
@@ -258,6 +276,15 @@ def test_dual_checkpoint_forwards_extra_domain_id_and_debias_independently(tmp_p
         model_id="test-model", sample_fps=2.0, cache_dir=cache_dir,
         verdict_cache_path=tmp_path / "v_dom.jsonl",
         weights=(0.5, 0.0, 0.5), trigger_threshold=0.95,
+        aux_feature_dirs=[aux_dir], aux_dims=[4],
         clip_loader=lambda vp, ts: ["f"] * len(ts), n_bootstraps=10,
     )
     assert seen_extra_domain == [2]
+    primary_call = next(c for c in recorded_calls if not c["is_extra"])
+    extra_call = next(c for c in recorded_calls if c["is_extra"])
+    assert primary_call["debias_beta"] == pytest.approx(0.5)
+    assert extra_call["debias_beta"] == pytest.approx(0.0)
+    assert extra_call["domain_id"] == 2
+    assert primary_call["aux_feats"] is not None
+    assert extra_call["aux_feats"] is None
+    assert extra_call["person_feats"] is None

@@ -79,7 +79,7 @@ Three targeted fixes implemented from per-video forensics of `C3_v8_burst_visual
 | Vandalism | 5 | 78.85 | 78.26 | 86.74 | 81.04 | 82.48 | **81.07** |
 
 ### XD-Violence Status (Already 6/6 > 70% VidAUC)
-On `xd_test.csv` (799 videos), `C1_v5c_distill_all_xd` achieves `94.89%` Micro AUC / `82.41%` Micro AP / `2.49 FA/hr` with **6/6 classes > 70% VidAUC**: `Fighting 89.84%`, `Abuse 88.55%`, `Explosion 86.37%`, `Riot 85.04%`, `Shooting 84.48%`, `RoadAccidents 71.83%`.
+On `xd_test.csv` (799 videos), `C1_v5c_distill_all_xd` (`results/eval_C1_v5c_distill_all_xd.json`) achieves `94.89%` Micro AUC / `82.41%` Micro AP / `2.49 FA/hr` with **6/6 classes strictly > 70% VidAUC**: `Fighting 88.19%`, `Explosion 86.37%`, `Riot 83.85%`, `Shooting 80.67%`, `Abuse 79.04%`, `RoadAccidents 71.83%` (and `eval_C1_v6_cc_replay_xd.json` / `eval_C1_v6a_replay_xd.json` are also individually 6/6 > 70%).
 
 ## 4. Forensic Target Video Recovery (VidAUC %)
 | Video | `C1_v5c` | `C1_v6_cc` | `C3_v8_burst` | `C3_v8_asym` | `C3_v8_all70` | **`C3_v8_v6cc_asym`** | Gain vs `v8_burst` |
