@@ -168,3 +168,96 @@ def test_baseline_max_score_skips_contaminated_baseline_and_guards_cache_meta(tm
             baseline_normal_frame=True, baseline_max_score=None,
             clip_loader=lambda vp, ts: [fake_img] * len(ts), n_bootstraps=10,
         )
+
+
+def test_dual_checkpoint_ensemble_blends_tier1_scores_and_triggers_windows(tmp_path: Path):
+    # Primary model misses the event (max 0.20), extra model catches it (peak 0.90)
+    # Annotation in _make_fixture is frames [60, 120] -> snippets [4..8] at 2 fps (30 fps video)
+    probs_primary = np.full(20, 0.10, dtype=np.float32)
+    probs_primary[4:8] = 0.20
+    probs_extra = np.full(20, 0.10, dtype=np.float32)
+    probs_extra[4:8] = 0.90
+
+    model_p, rag, grag, verifier, rows, vpaths, anns, cache_dir, calls = _make_fixture(
+        tmp_path, probs_primary, 4.0, -4.0
+    )
+    model_e = _FixedScoreModel(probs_extra)
+
+    # Blended peak = 0.5 * 0.20 + 0.5 * 0.90 = 0.55 >= 0.50 -> triggers VLM clip!
+    res = evaluate_c3_soft_vlm(
+        model=model_p, model_extra=model_e, extra_weight=0.5,
+        rag_store=rag, graphrag=grag, verifier=verifier,
+        test_rows=rows, video_paths=vpaths, annotations=anns,
+        model_id="test-model", sample_fps=2.0, cache_dir=cache_dir,
+        verdict_cache_path=tmp_path / "v_ens.jsonl",
+        weights=(0.5, 0.0, 0.5), trigger_threshold=0.5,
+        debias_beta=0.0, debias_beta_extra=0.0,
+        clip_loader=lambda vp, ts: ["f"] * len(ts), n_bootstraps=10,
+    )
+    assert res["clips_evaluated"] >= 1
+    assert calls["n"] >= 1
+    assert res["weights"]["ensemble_weight"] == pytest.approx(0.5)
+    assert res["auc_micro"] > 0.95
+
+
+def test_dual_checkpoint_ensemble_rejects_invalid_weight_and_incompatible_ckpt(tmp_path: Path):
+    probs = np.full(20, 0.1, dtype=np.float32)
+    model_p, rag, grag, verifier, rows, vpaths, anns, cache_dir, _ = _make_fixture(tmp_path, probs, 1.0, 0.0)
+    model_e = _FixedScoreModel(probs)
+
+    for bad in (0.0, 1.0, -0.2, 1.2, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="extra_weight"):
+            evaluate_c3_soft_vlm(
+                model=model_p, model_extra=model_e, extra_weight=bad,
+                rag_store=rag, graphrag=grag, verifier=verifier,
+                test_rows=rows, video_paths=vpaths, annotations=anns,
+                model_id="test-model", sample_fps=2.0, cache_dir=cache_dir,
+                verdict_cache_path=tmp_path / "v_bad_ens.jsonl",
+                weights=(0.5, 0.0, 0.5), trigger_threshold=0.5,
+                clip_loader=lambda vp, ts: ["f"] * len(ts), n_bootstraps=10,
+            )
+
+
+def test_validate_extra_checkpoint_compat_rejects_mismatch():
+    from scripts.eval_c3_soft_vlm import validate_extra_checkpoint_compat
+    from scripts.eval_temporal_mil import EvalInputError
+
+    validate_extra_checkpoint_compat(
+        {"model_id": "siglip2", "fps": 2.0}, {"model_id": "siglip2", "fps": 2.0}
+    )
+    with pytest.raises(EvalInputError, match="model_id"):
+        validate_extra_checkpoint_compat(
+            {"model_id": "siglip2", "fps": 2.0}, {"model_id": "clip", "fps": 2.0}
+        )
+    with pytest.raises(EvalInputError, match="fps"):
+        validate_extra_checkpoint_compat(
+            {"model_id": "siglip2", "fps": 2.0}, {"model_id": "siglip2", "fps": 1.0}
+        )
+
+
+def test_dual_checkpoint_forwards_extra_domain_id_and_debias_independently(tmp_path: Path):
+    probs = np.full(20, 0.2, dtype=np.float32)
+    probs[4:10] = 0.8
+    seen_extra_domain: list[int | None] = []
+
+    class _SpyExtraModel(_FixedScoreModel):
+        num_domains = 3
+
+        def forward(self, x: torch.Tensor, mask=None, domain_ids=None):
+            seen_extra_domain.append(None if domain_ids is None else int(domain_ids[0].item()))
+            return super().forward(x, mask=mask, domain_ids=domain_ids)
+
+    model_p, rag, grag, verifier, rows, vpaths, anns, cache_dir, _ = _make_fixture(tmp_path, probs, 1.0, 0.0)
+    model_e = _SpyExtraModel(probs)
+
+    evaluate_c3_soft_vlm(
+        model=model_p, model_extra=model_e, extra_weight=0.5,
+        domain_id=0, domain_id_extra=2, debias_beta=0.5, debias_beta_extra=0.0,
+        rag_store=rag, graphrag=grag, verifier=verifier,
+        test_rows=rows, video_paths=vpaths, annotations=anns,
+        model_id="test-model", sample_fps=2.0, cache_dir=cache_dir,
+        verdict_cache_path=tmp_path / "v_dom.jsonl",
+        weights=(0.5, 0.0, 0.5), trigger_threshold=0.95,
+        clip_loader=lambda vp, ts: ["f"] * len(ts), n_bootstraps=10,
+    )
+    assert seen_extra_domain == [2]

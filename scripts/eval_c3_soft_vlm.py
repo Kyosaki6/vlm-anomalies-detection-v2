@@ -160,6 +160,22 @@ def append_verdict_cache(path: Path, verdict: SoftClipVerdict) -> None:
         )
 
 
+def validate_extra_checkpoint_compat(primary_cfg: dict[str, Any], extra_cfg: dict[str, Any]) -> None:
+    """Ensure primary and extra Tier-1 checkpoints share the same embedder model_id and sample fps."""
+    mid_p = str(primary_cfg.get("model_id", "google/siglip2-so400m-patch14-384"))
+    mid_e = str(extra_cfg.get("model_id", "google/siglip2-so400m-patch14-384"))
+    if mid_p != mid_e:
+        raise EvalInputError(
+            f"Incompatible --checkpoint-extra model_id: primary={mid_p!r} vs extra={mid_e!r}"
+        )
+    fps_p = float(primary_cfg.get("fps", 2.0))
+    fps_e = float(extra_cfg.get("fps", 2.0))
+    if abs(fps_p - fps_e) > 1e-6:
+        raise EvalInputError(
+            f"Incompatible --checkpoint-extra fps: primary={fps_p} vs extra={fps_e}"
+        )
+
+
 def evaluate_c3_soft_vlm(
     model,
     rag_store: MultimodalRAGStore,
@@ -196,6 +212,10 @@ def evaluate_c3_soft_vlm(
     dataset: str = "ucf_crime",
     allowed_sources: list[str] | None = None,
     domain_id: int | None = None,
+    model_extra: Any = None,
+    extra_weight: float = 0.5,
+    debias_beta_extra: float | None = None,
+    domain_id_extra: int | None = None,
     max_peaks: int = 1,
     adaptive_clip_zoom: bool = False,
     adaptive_burst_zoom: bool = False,
@@ -237,6 +257,11 @@ def evaluate_c3_soft_vlm(
         or not (math.isfinite(float(baseline_max_score)) and 0.0 < float(baseline_max_score) <= 1.0)
     ):
         raise ValueError(f"baseline_max_score must be finite and in (0, 1], got {baseline_max_score!r}")
+    if model_extra is not None and (
+        isinstance(extra_weight, bool)
+        or not (math.isfinite(float(extra_weight)) and 0.0 < float(extra_weight) < 1.0)
+    ):
+        raise ValueError(f"extra_weight must be finite and in (0, 1), got {extra_weight!r}")
 
     all_cache_paths = [verdict_cache_path, *extra_verdict_caches]
     cache_meta_path = verdict_cache_path.with_name(verdict_cache_path.name + ".meta.json")
@@ -303,6 +328,21 @@ def evaluate_c3_soft_vlm(
             aux_feats=aux_arr,
             person_feats=pc_arr,
         )
+        if model_extra is not None:
+            extra_aux = aux_arr if int(getattr(model_extra, "aux_dim", 0) or 0) > 0 else None
+            extra_pc = pc_arr if int(getattr(model_extra, "person_crop_dim", 0) or 0) > 0 else None
+            s_temp_extra = score_embeddings_mil(
+                model_extra,
+                embs,
+                device=device,
+                debias_beta=(debias_beta if debias_beta_extra is None else debias_beta_extra),
+                return_aligned=False,
+                domain_id=domain_id_extra,
+                aux_feats=extra_aux,
+                person_feats=extra_pc,
+            )
+            ew = float(extra_weight)
+            s_temp = ((1.0 - ew) * s_temp + ew * s_temp_extra).astype(np.float32)
         s_rag = rag_store.score_contrastive(aligned, k=rag_k, alpha=rag_alpha, allowed_sources=allowed_sources)
         s_c2 = fuse_temp_rag(s_temp, s_rag, w1=w1, w2=w2) if (w1 + w2) > 0 else s_temp
 
@@ -462,6 +502,7 @@ def evaluate_c3_soft_vlm(
             "adaptive_decay": bool(adaptive_decay),
             "contrast_gate_margin": contrast_gate_margin,
             "boost_trigger_threshold": boost_trigger_threshold,
+            "ensemble_weight": (float(extra_weight) if model_extra is not None else None),
             "verdict_merge": verdict_merge if extra_verdict_caches else None,
             "n_verdict_caches": len(all_cache_paths),
         },
@@ -477,6 +518,17 @@ def main(argv: list[str] | None = None) -> int:
 
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--checkpoint", default="checkpoints/temporal_mil_so400m.pt")
+    p.add_argument(
+        "--checkpoint-extra",
+        default=None,
+        help="Optional second Tier-1 TemporalMIL checkpoint to blend with --checkpoint before proposal generation",
+    )
+    p.add_argument(
+        "--ensemble-weight",
+        type=float,
+        default=0.5,
+        help="Weight for --checkpoint-extra in (0, 1); primary --checkpoint gets (1 - ensemble_weight)",
+    )
     p.add_argument("--rag-dir", default="index/rag_so400m")
     p.add_argument("--test-manifest", default="manifests/ucf_test.csv")
     p.add_argument("--annotations", default=str(DEFAULT_ANNOTATIONS))
@@ -554,6 +606,16 @@ def main(argv: list[str] | None = None) -> int:
     beta = float(beta_by_ds.get(args.dataset, ckpt_cfg.get("debias_beta", 0.5)))
     dom_map = ckpt_cfg.get("domain_to_idx", {})
     domain_id = int(dom_map.get(args.dataset, 0)) if dom_map else None
+    model_extra = None
+    beta_extra = None
+    domain_id_extra = None
+    if args.checkpoint_extra:
+        model_extra, extra_cfg = load_mil_checkpoint(args.checkpoint_extra, device=dev)
+        validate_extra_checkpoint_compat(ckpt_cfg, extra_cfg)
+        beta_by_ds_extra = extra_cfg.get("debias_beta_by_dataset", {})
+        beta_extra = float(beta_by_ds_extra.get(args.dataset, extra_cfg.get("debias_beta", 0.5)))
+        dom_map_extra = extra_cfg.get("domain_to_idx", {})
+        domain_id_extra = int(dom_map_extra.get(args.dataset, 0)) if dom_map_extra else None
     allowed = [s.strip() for s in args.allowed_sources.split(",") if s.strip()] if args.allowed_sources else None
 
     rag_store = MultimodalRAGStore.load(args.rag_dir)
@@ -619,6 +681,10 @@ def main(argv: list[str] | None = None) -> int:
         dataset=args.dataset,
         allowed_sources=allowed,
         domain_id=domain_id,
+        model_extra=model_extra,
+        extra_weight=args.ensemble_weight,
+        debias_beta_extra=beta_extra,
+        domain_id_extra=domain_id_extra,
         max_peaks=args.max_peaks,
         adaptive_clip_zoom=args.adaptive_clip_zoom,
         adaptive_burst_zoom=args.adaptive_burst_zoom,
