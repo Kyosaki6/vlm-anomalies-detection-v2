@@ -202,6 +202,7 @@ def evaluate_c3_soft_vlm(
     motion_roi_zoom: bool = False,
     low_light_clahe: bool = False,
     baseline_normal_frame: bool = False,
+    baseline_max_score: float | None = None,
     aux_feature_dirs: Sequence[str | Path] | None = None,
     aux_dims: Sequence[int] | None = None,
     aux_mean: Sequence[float] | np.ndarray | None = None,
@@ -231,6 +232,11 @@ def evaluate_c3_soft_vlm(
         raise ValueError(
             f"boost_trigger_threshold must be in (0, trigger_threshold={trigger_threshold}), got {boost_trigger_threshold}"
         )
+    if baseline_max_score is not None and (
+        isinstance(baseline_max_score, bool)
+        or not (math.isfinite(float(baseline_max_score)) and 0.0 < float(baseline_max_score) <= 1.0)
+    ):
+        raise ValueError(f"baseline_max_score must be finite and in (0, 1], got {baseline_max_score!r}")
 
     all_cache_paths = [verdict_cache_path, *extra_verdict_caches]
     cache_meta_path = verdict_cache_path.with_name(verdict_cache_path.name + ".meta.json")
@@ -242,6 +248,7 @@ def evaluate_c3_soft_vlm(
         "motion_roi_zoom": bool(motion_roi_zoom),
         "low_light_clahe": bool(low_light_clahe),
         "baseline_normal_frame": bool(baseline_normal_frame),
+        "baseline_max_score": (float(baseline_max_score) if baseline_max_score is not None else None),
         "adaptive_clip_zoom": bool(adaptive_clip_zoom),
         "adaptive_burst_zoom": bool(adaptive_burst_zoom),
         "max_peaks": int(max_peaks),
@@ -339,7 +346,12 @@ def evaluate_c3_soft_vlm(
                         base_img = None
                         if baseline_normal_frame:
                             base_ts = pick_baseline_normal_timestamp(
-                                s_c2, sample_fps, plan.start_s, plan.end_s, video_duration_s=dur_s
+                                s_c2,
+                                sample_fps,
+                                plan.start_s,
+                                plan.end_s,
+                                video_duration_s=dur_s,
+                                max_baseline_score=baseline_max_score,
                             )
                             if base_ts is not None:
                                 try:
@@ -480,6 +492,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--motion-roi-zoom", action="store_true", help="Composite full frame + 2x zoomed active-motion ROI for Qwen3-VL")
     p.add_argument("--low-light-clahe", action="store_true", help="Apply LAB CLAHE enhancement to dark CCTV frames (luma < 45)")
     p.add_argument("--baseline-normal-frame", action="store_true", help="Prepend same-camera lowest-score baseline frame as Image 1")
+    p.add_argument(
+        "--baseline-max-score",
+        type=float,
+        default=None,
+        help="Skip prepending baseline normal frame unless min outside Tier-1 score < this guard (e.g. 0.25)",
+    )
     p.add_argument("--cache-dir", default=str(DEFAULT_CACHE_DIR))
     p.add_argument(
         "--aux-feature-dirs",
@@ -607,6 +625,7 @@ def main(argv: list[str] | None = None) -> int:
         motion_roi_zoom=args.motion_roi_zoom,
         low_light_clahe=args.low_light_clahe,
         baseline_normal_frame=args.baseline_normal_frame,
+        baseline_max_score=args.baseline_max_score,
         aux_feature_dirs=aux_dirs_list,
         aux_dims=ckpt_aux_dims,
         aux_mean=ckpt_cfg.get("aux_mean"),

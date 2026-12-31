@@ -144,3 +144,46 @@ def test_adaptive_high_fps_timestamps_rejects_invalid_and_non_finite_inputs():
             adaptive_high_fps_timestamps(0.0, 10.0, peak_s=5.0, duration_s=bad)
         with pytest.raises(ValueError):
             adaptive_high_fps_timestamps(0.0, 10.0, peak_s=5.0, duration_s=20.0, burst_half_s=bad)
+
+
+def test_pick_baseline_normal_timestamp_respects_max_baseline_score_and_nan():
+    # High-anomaly video (like Arson011): all outside scores >= 0.40 -> returns None when guard=0.25
+    high_scores = np.array([0.45, 0.50, 0.90, 0.95, 0.85, 0.40, 0.42], dtype=np.float64)
+    assert (
+        pick_baseline_normal_timestamp(
+            high_scores, sample_fps=1.0, clip_start_s=2.0, clip_end_s=5.0, max_baseline_score=0.25
+        )
+        is None
+    )
+    # Without guard (default None), still picks the lowest outside score (index 5 -> 5.5s)
+    assert (
+        pick_baseline_normal_timestamp(
+            high_scores, sample_fps=1.0, clip_start_s=2.0, clip_end_s=5.0
+        )
+        == pytest.approx(5.5)
+    )
+    # With one clean normal snippet (0.10) and a NaN outside snippet -> ignores NaN, picks 0.10 (index 6 -> 6.5s)
+    mixed = np.array([float("nan"), 0.50, 0.90, 0.95, 0.85, 0.40, 0.10], dtype=np.float64)
+    assert (
+        pick_baseline_normal_timestamp(
+            mixed, sample_fps=1.0, clip_start_s=2.0, clip_end_s=5.0, max_baseline_score=0.25
+        )
+        == pytest.approx(6.5)
+    )
+    # All outside scores NaN -> returns None
+    all_nan_out = np.array([float("nan"), float("nan"), 0.9, 0.9, float("nan")], dtype=np.float64)
+    assert (
+        pick_baseline_normal_timestamp(
+            all_nan_out, sample_fps=1.0, clip_start_s=2.0, clip_end_s=4.0, max_baseline_score=0.25
+        )
+        is None
+    )
+
+
+def test_pick_baseline_normal_timestamp_rejects_invalid_max_baseline_score():
+    scores = np.array([0.1, 0.9, 0.1], dtype=np.float64)
+    for bad in (0.0, -0.1, 1.5, float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError, match="max_baseline_score"):
+            pick_baseline_normal_timestamp(
+                scores, sample_fps=1.0, clip_start_s=1.0, clip_end_s=2.0, max_baseline_score=bad
+            )

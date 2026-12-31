@@ -155,8 +155,19 @@ def pick_baseline_normal_timestamp(
     clip_end_s: float,
     margin_s: float = 2.0,
     video_duration_s: float | None = None,
+    max_baseline_score: float | None = None,
 ) -> float | None:
-    """Pick timestamp of lowest-scoring snippet outside [clip_start_s - margin, clip_end_s + margin]."""
+    """Pick timestamp of lowest-scoring snippet outside [clip_start_s - margin, clip_end_s + margin].
+
+    When ``max_baseline_score`` is provided, returns ``None`` if no finite outside snippet
+    scores strictly below ``max_baseline_score`` (prevents attaching an anomaly frame as a
+    "normal" reference on majority-anomaly videos).
+    """
+    if max_baseline_score is not None:
+        if isinstance(max_baseline_score, bool) or not (
+            math.isfinite(float(max_baseline_score)) and 0.0 < float(max_baseline_score) <= 1.0
+        ):
+            raise ValueError(f"max_baseline_score must be finite and in (0, 1], got {max_baseline_score!r}")
     scores = np.asarray(snippet_scores, dtype=np.float64).reshape(-1)
     if scores.size == 0 or sample_fps <= 0.0:
         return None
@@ -167,7 +178,13 @@ def pick_baseline_normal_timestamp(
     if not np.any(outside):
         return None
     cand_idxs = np.flatnonzero(outside)
+    finite_mask = np.isfinite(scores[cand_idxs])
+    cand_idxs = cand_idxs[finite_mask]
+    if cand_idxs.size == 0:
+        return None
     best_idx = int(cand_idxs[int(np.argmin(scores[cand_idxs]))])
+    if max_baseline_score is not None and float(scores[best_idx]) >= float(max_baseline_score):
+        return None
     ts = float(times[best_idx])
     if video_duration_s is not None and math.isfinite(video_duration_s) and video_duration_s > 0.0:
         ts = min(ts, max(0.0, float(video_duration_s) - 0.5 / float(sample_fps)))

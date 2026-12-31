@@ -124,3 +124,47 @@ def test_boost_trigger_threshold_rejects_invalid_values(tmp_path: Path):
                 weights=(0.8, 0.0, 0.2), trigger_threshold=0.5, boost_trigger_threshold=bad,
                 clip_loader=lambda vp, ts: ["f"] * len(ts), n_bootstraps=10,
             )
+
+
+def test_baseline_max_score_skips_contaminated_baseline_and_guards_cache_meta(tmp_path: Path):
+    from PIL import Image
+
+    # Every snippet >= 0.40 (majority-anomaly video)
+    probs = np.full(20, 0.42, dtype=np.float32)
+    probs[6:14] = 0.85
+    model, rag, grag, verifier, rows, vpaths, anns, cache_dir, _ = _make_fixture(tmp_path, probs, 2.0, -2.0)
+
+    seen_has_base: list[bool] = []
+    orig_score = verifier.score_clip
+
+    def spy_score(frames, context_packet="", has_baseline_frame=False):
+        seen_has_base.append(bool(has_baseline_frame))
+        return orig_score(frames, context_packet=context_packet, has_baseline_frame=has_baseline_frame)
+
+    verifier.score_clip = spy_score  # type: ignore[method-assign]
+    fake_img = Image.fromarray(np.zeros((32, 32, 3), dtype=np.uint8))
+
+    vcache = tmp_path / "v_guard.jsonl"
+    res = evaluate_c3_soft_vlm(
+        model=model, rag_store=rag, graphrag=grag, verifier=verifier,
+        test_rows=rows, video_paths=vpaths, annotations=anns,
+        model_id="test-model", sample_fps=2.0, cache_dir=cache_dir,
+        verdict_cache_path=vcache,
+        weights=(0.5, 0.0, 0.5), trigger_threshold=0.5,
+        baseline_normal_frame=True, baseline_max_score=0.25,
+        clip_loader=lambda vp, ts: [fake_img] * len(ts), n_bootstraps=10,
+    )
+    assert res["clips_evaluated"] >= 1
+    assert seen_has_base and all(b is False for b in seen_has_base)
+
+    # Reusing the same verdict cache with a different baseline_max_score must raise RuntimeError
+    with pytest.raises(RuntimeError, match="baseline_max_score"):
+        evaluate_c3_soft_vlm(
+            model=model, rag_store=rag, graphrag=grag, verifier=verifier,
+            test_rows=rows, video_paths=vpaths, annotations=anns,
+            model_id="test-model", sample_fps=2.0, cache_dir=cache_dir,
+            verdict_cache_path=vcache,
+            weights=(0.5, 0.0, 0.5), trigger_threshold=0.5,
+            baseline_normal_frame=True, baseline_max_score=None,
+            clip_loader=lambda vp, ts: [fake_img] * len(ts), n_bootstraps=10,
+        )
